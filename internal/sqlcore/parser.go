@@ -8,6 +8,28 @@ import (
 
 // Parse 把一条 SQL 语句解析成语法树。只支持这个子集，其余明确报错，
 // 不做「静默忽略」——客户端应当立刻知道哪条不支持。
+// FirstKeyword 返回语句的第一个关键字（小写）。HTTP 这类无状态通道需要先认出
+// BEGIN/COMMIT/SAVEPOINT 这类控制语句，不该在上层再手写一套词法猜测。
+func FirstKeyword(src string) string {
+	toks, err := Lex(src)
+	if err != nil || len(toks) == 0 {
+		return ""
+	}
+	if toks[0].Kind != TokKeyword && toks[0].Kind != TokIdent {
+		return ""
+	}
+	return strings.ToLower(toks[0].Text)
+}
+
+// IsTxKeyword 判断关键字是不是事务控制语句的开头（需要真实连接/会话才能用）。
+func IsTxKeyword(kw string) bool {
+	switch kw {
+	case "begin", "start", "commit", "end", "rollback", "savepoint", "release", "abort":
+		return true
+	}
+	return false
+}
+
 func Parse(src string) (Stmt, error) {
 	toks, err := Lex(src)
 	if err != nil {
@@ -36,8 +58,8 @@ func (p *Parser) peekAt(n int) Token {
 	return Token{Kind: TokEOF}
 }
 
-// parseSubSelect 解析已经看到 "(" 的子查询：吞掉左括号，解析 SELECT，吞掉右括号。
-func (p *Parser) parseSubSelect() (*SelectStmt, error) {
+// parseSubSelect 解析已经看到 "(" 的子查询：吞掉左括号，解析 SELECT（可含 UNION），吞掉右括号。
+func (p *Parser) parseSubSelect() (Stmt, error) {
 	if err := p.expectPunct("("); err != nil {
 		return nil, err
 	}
@@ -45,18 +67,29 @@ func (p *Parser) parseSubSelect() (*SelectStmt, error) {
 	if err != nil {
 		return nil, err
 	}
-	sel, ok := st.(*SelectStmt)
-	if !ok {
-		return nil, p.errf("only SELECT is allowed in a subquery")
+	if _, ok := st.(*SelectStmt); !ok {
+		if _, ok := st.(*UnionStmt); !ok {
+			return nil, p.errf("only SELECT is allowed in a subquery")
+		}
 	}
 	if err := p.expectPunct(")"); err != nil {
 		return nil, err
 	}
-	return sel, nil
+	return st, nil
 }
 
-// parseWindowSpec 解析 OVER 后面的窗口定义：PARTITION BY 列 [ORDER BY 列]。
+// parseWindowSpec 解析 OVER 后面的窗口定义：名字 / (PARTITION BY 列 [ORDER BY 列] [帧])。
 func (p *Parser) parseWindowSpec() (*WindowSpec, error) {
+	// OVER w：引用 WINDOW 子句里定义过的命名窗口
+	if p.peek().Kind == TokIdent || p.peek().Kind == TokKeyword {
+		if !(p.peek().Kind == TokPunct) {
+			name, err := p.ident()
+			if err != nil {
+				return nil, err
+			}
+			return &WindowSpec{Name: name}, nil
+		}
+	}
 	if err := p.expectPunct("("); err != nil {
 		return nil, err
 	}
@@ -99,10 +132,70 @@ func (p *Parser) parseWindowSpec() (*WindowSpec, error) {
 			break
 		}
 	}
+	// 帧：ROWS BETWEEN ... AND ... / RANGE BETWEEN ... AND ...
+	if p.isKw("rows") || p.isKw("range") {
+		unit := strings.ToLower(p.peek().Text)
+		p.i++
+		fr, err := p.parseFrame(unit)
+		if err != nil {
+			return nil, err
+		}
+		spec.Frame = fr
+	}
 	if err := p.expectPunct(")"); err != nil {
 		return nil, err
 	}
 	return spec, nil
+}
+
+// parseFrame 解析 BETWEEN start AND end（ROWS/RANGE 已消费）。
+func (p *Parser) parseFrame(unit string) (*FrameSpec, error) {
+	if err := p.expectKw("between"); err != nil {
+		return nil, err
+	}
+	start, err := p.parseFrameBound()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.expectKw("and"); err != nil {
+		return nil, err
+	}
+	end, err := p.parseFrameBound()
+	if err != nil {
+		return nil, err
+	}
+	return &FrameSpec{Unit: unit, Start: start, End: end}, nil
+}
+
+// parseFrameBound 解析帧端点。
+func (p *Parser) parseFrameBound() (FrameBound, error) {
+	switch {
+	case p.acceptKw("unbounded"):
+		if p.acceptKw("preceding") {
+			return FrameBound{Kind: "unbounded_preceding"}, nil
+		}
+		if p.acceptKw("following") {
+			return FrameBound{Kind: "unbounded_following"}, nil
+		}
+		return FrameBound{}, p.errf("expected PRECEDING or FOLLOWING after UNBOUNDED")
+	case p.isKw("current"):
+		p.i++
+		if err := p.expectKw("row"); err != nil {
+			return FrameBound{}, err
+		}
+		return FrameBound{Kind: "current"}, nil
+	}
+	n, err := p.intLit()
+	if err != nil {
+		return FrameBound{}, p.errf("expected frame bound")
+	}
+	if p.acceptKw("preceding") {
+		return FrameBound{Kind: "preceding", N: n}, nil
+	}
+	if p.acceptKw("following") {
+		return FrameBound{Kind: "following", N: n}, nil
+	}
+	return FrameBound{}, p.errf("expected PRECEDING or FOLLOWING")
 }
 
 // ParseExpr 解析一个独立表达式。CHECK 约束以文本形式落盘，写入时靠它还原。
@@ -221,6 +314,25 @@ func (p *Parser) parseStmt() (Stmt, error) {
 	switch strings.ToLower(t.Text) {
 	case "select":
 		return p.parseSelect()
+	case "with":
+		return p.parseWith()
+	case "alter":
+		return p.parseAlter()
+	case "savepoint":
+		p.i++
+		name, err := p.ident()
+		if err != nil {
+			return nil, err
+		}
+		return &SavepointStmt{Kind: "save", Name: name}, nil
+	case "release":
+		p.i++
+		p.acceptKw("savepoint")
+		name, err := p.ident()
+		if err != nil {
+			return nil, err
+		}
+		return &SavepointStmt{Kind: "release", Name: name}, nil
 	case "insert":
 		return p.parseInsert()
 	case "update":
@@ -251,6 +363,15 @@ func (p *Parser) parseStmt() (Stmt, error) {
 	case "rollback":
 		p.i++
 		p.acceptKw("transaction")
+		p.acceptKw("work")
+		if p.acceptKw("to") {
+			p.acceptKw("savepoint")
+			name, err := p.ident()
+			if err != nil {
+				return nil, err
+			}
+			return &SavepointStmt{Kind: "rollback", Name: name}, nil
+		}
 		return &RollbackStmt{}, nil
 	case "set":
 		// SET 的语法太杂（SET x = y / SET x TO y / SET TIME ZONE ...），
@@ -313,11 +434,17 @@ func (p *Parser) parseCreate() (Stmt, error) {
 		return p.parseCreateIndex()
 	}
 	if p.acceptKw("unique") {
-		// 二级索引在引擎里是等值键，天然唯一化，UNIQUE 只是把它说清楚。
 		if err := p.expectKw("index"); err != nil {
 			return nil, err
 		}
-		return p.parseCreateIndex()
+		st, err := p.parseCreateIndex()
+		if err != nil {
+			return nil, err
+		}
+		if ci, ok := st.(*CreateIndexStmt); ok {
+			ci.Unique = true
+		}
+		return st, nil
 	}
 	if err := p.expectKw("table"); err != nil {
 		return nil, fmt.Errorf("%w", err)
@@ -331,6 +458,73 @@ func (p *Parser) parseCreate() (Stmt, error) {
 	}
 	st := &CreateTableStmt{Name: name}
 	for {
+		// 表级约束：FOREIGN KEY (a, b) REFERENCES t(x, y) [ON DELETE ...]
+		// 也接受 CONSTRAINT name FOREIGN KEY ...
+		if p.isKw("constraint") || p.isKw("foreign") {
+			if p.acceptKw("constraint") {
+				if _, err := p.ident(); err != nil {
+					return nil, err
+				}
+			}
+			if err := p.expectKw("foreign"); err != nil {
+				return nil, err
+			}
+			if err := p.expectKw("key"); err != nil {
+				return nil, err
+			}
+			if err := p.expectPunct("("); err != nil {
+				return nil, err
+			}
+			var cols []string
+			for {
+				c, err := p.ident()
+				if err != nil {
+					return nil, err
+				}
+				cols = append(cols, c)
+				if p.acceptPunct(",") {
+					continue
+				}
+				break
+			}
+			if err := p.expectPunct(")"); err != nil {
+				return nil, err
+			}
+			if err := p.expectKw("references"); err != nil {
+				return nil, err
+			}
+			parent, err := p.ident()
+			if err != nil {
+				return nil, err
+			}
+			if err := p.expectPunct("("); err != nil {
+				return nil, err
+			}
+			var refCols []string
+			for {
+				c, err := p.ident()
+				if err != nil {
+					return nil, err
+				}
+				refCols = append(refCols, c)
+				if p.acceptPunct(",") {
+					continue
+				}
+				break
+			}
+			if err := p.expectPunct(")"); err != nil {
+				return nil, err
+			}
+			fk := FKDef{Name: table_fk_name(name, cols), Cols: cols, RefTable: parent, RefCols: refCols}
+			if err := p.parseFKAction(&fk); err != nil {
+				return nil, err
+			}
+			st.FKs = append(st.FKs, fk)
+			if p.acceptPunct(",") {
+				continue
+			}
+			break
+		}
 		col, err := p.ident()
 		if err != nil {
 			return nil, err
@@ -340,80 +534,85 @@ func (p *Parser) parseCreate() (Stmt, error) {
 			return nil, err
 		}
 		def := ColDef{Name: col, Type: typ}
-		if p.acceptKw("primary") {
-			if err := p.expectKw("key"); err != nil {
-				return nil, err
-			}
-			if st.Primary != "" {
-				return nil, p.errf("multiple primary keys are not supported")
-			}
-			st.Primary = col
-			def.NotNull = true
-		}
-		if p.acceptKw("unique") {
-			// 列级 UNIQUE：建二级索引并在写入时强制
-			def.Unique = true
-		}
-		if p.acceptKw("not") {
-			if err := p.expectKw("null"); err != nil {
-				return nil, err
-			}
-			def.NotNull = true
-		}
-		if p.acceptKw("check") {
-			if err := p.expectPunct("("); err != nil {
-				return nil, err
-			}
-			ck, err := p.parseExpr()
-			if err != nil {
-				return nil, err
-			}
-			if err := p.expectPunct(")"); err != nil {
-				return nil, err
-			}
-			def.Check = exprString(ck)
-		}
-		if p.acceptKw("default") {
-			if _, err := p.parseExpr(); err != nil {
-				return nil, err
-			}
-		}
-		if p.acceptKw("references") {
-			parent, err := p.ident()
-			if err != nil {
-				return nil, err
-			}
-			col := ""
-			if p.acceptPunct("(") {
-				if col, err = p.ident(); err != nil {
+		// 列约束按任意顺序出现（PRIMARY KEY / UNIQUE / NOT NULL / NULL / CHECK / DEFAULT / REFERENCES），
+		// 逐个吃直到不是约束关键字为止。
+		for {
+			switch {
+			case p.acceptKw("primary"):
+				if err := p.expectKw("key"); err != nil {
+					return nil, err
+				}
+				if st.Primary != "" {
+					return nil, p.errf("multiple primary keys are not supported")
+				}
+				st.Primary = col
+				def.NotNull = true
+				continue
+			case p.acceptKw("unique"):
+				def.Unique = true
+				continue
+			case p.acceptKw("not"):
+				if err := p.expectKw("null"); err != nil {
+					return nil, err
+				}
+				def.NotNull = true
+				continue
+			case p.acceptKw("null"):
+				def.NotNull = false
+				continue
+			case p.acceptKw("check"):
+				if err := p.expectPunct("("); err != nil {
+					return nil, err
+				}
+				ck, err := p.parseExpr()
+				if err != nil {
 					return nil, err
 				}
 				if err := p.expectPunct(")"); err != nil {
 					return nil, err
 				}
-			}
-			def.Ref = parent
-			if col != "" {
-				def.Ref = parent + "." + col
-			}
-			// ON DELETE / ON UPDATE 子句：只支持默认的 RESTRICT 语义
-			for p.isKw("on") {
-				p.i++
-				if !p.acceptKw("delete") && !p.acceptKw("update") {
-					return nil, p.errf("expected DELETE or UPDATE after ON")
+				def.Check = exprString(ck)
+				continue
+			case p.acceptKw("default"):
+				de, err := p.parseExpr()
+				if err != nil {
+					return nil, err
 				}
-				switch {
-				case p.acceptKw("restrict"):
-				case p.acceptKw("no"):
-					if err := p.expectKw("action"); err != nil {
+				def.Default = exprString(de)
+				continue
+			case p.acceptKw("references"):
+				parent, err := p.ident()
+				if err != nil {
+					return nil, err
+				}
+				refCol := ""
+				if p.acceptPunct("(") {
+					if refCol, err = p.ident(); err != nil {
 						return nil, err
 					}
-				case p.acceptKw("cascade"), p.acceptKw("set"):
-					return nil, p.errf("only ON DELETE RESTRICT is supported for foreign keys")
-				default:
-					return nil, p.errf("unsupported foreign key action")
+					if err := p.expectPunct(")"); err != nil {
+						return nil, err
+					}
 				}
+				def.Ref = parent
+				if refCol != "" {
+					def.Ref = parent + "." + refCol
+				}
+				fk := FKDef{Name: fkName(name, def), Cols: []string{def.Name}, RefTable: parent, RefCols: []string{refCol}}
+				if fk.RefCols[0] == "" {
+					fk.RefCols[0] = "id"
+				}
+				if err := p.parseFKAction(&fk); err != nil {
+					return nil, err
+				}
+				def.OnDelete = fk.OnDelete
+				continue
+			case p.acceptKw("collate"):
+				return nil, p.errf("COLLATE is not supported")
+			case p.acceptKw("auto_increment"):
+				return nil, p.errf("AUTO_INCREMENT is not supported")
 			}
+			break
 		}
 		st.Cols = append(st.Cols, def)
 		if p.acceptPunct(",") {
@@ -428,6 +627,51 @@ func (p *Parser) parseCreate() (Stmt, error) {
 		st.Primary = "id"
 	}
 	return st, nil
+}
+
+// parseFKAction 解析 ON DELETE / ON UPDATE 动作。ON UPDATE 一律按 CASCADE 语义处理
+// （与 ON DELETE 共用一套传播逻辑），其余动作按名字映射。
+func (p *Parser) parseFKAction(fk *FKDef) error {
+	for p.isKw("on") {
+		p.i++
+		isDelete := p.acceptKw("delete")
+		if !isDelete {
+			if err := p.expectKw("update"); err != nil {
+				return err
+			}
+		}
+		var action string
+		switch {
+		case p.acceptKw("cascade"):
+			action = "cascade"
+		case p.acceptKw("restrict"):
+			action = "restrict"
+		case p.acceptKw("set"):
+			if p.acceptKw("null") {
+				action = "set_null"
+			} else if p.acceptKw("default") {
+				return p.errf("ON DELETE SET DEFAULT is not supported")
+			} else {
+				return p.errf("expected NULL or DEFAULT after SET")
+			}
+		case p.acceptKw("no"):
+			if err := p.expectKw("action"); err != nil {
+				return err
+			}
+			action = "restrict"
+		default:
+			return p.errf("unsupported foreign key action")
+		}
+		if isDelete {
+			fk.OnDelete = action
+		}
+	}
+	return nil
+}
+
+// table_fk_name 生成表级外键的默认名字（与 PG 的命名习惯一致：表_列1_列2_fkey）。
+func table_fk_name(table string, cols []string) string {
+	return table + "_" + strings.Join(cols, "_") + "_fkey"
 }
 
 func (p *Parser) parseType() (string, error) {
@@ -654,7 +898,224 @@ func (p *Parser) parseDelete() (Stmt, error) {
 	return st, nil
 }
 
+// parseSelect 解析一条 SELECT，包含 UNION [ALL] 链（SQL 标准：末尾 ORDER BY/LIMIT 作用于整个并集）。
 func (p *Parser) parseSelect() (Stmt, error) {
+	// WITH 也可以出现在括号里：FROM (WITH ... SELECT ...) t / IN (WITH ... SELECT ...)
+	if p.isKw("with") {
+		return p.parseWith()
+	}
+	first, err := p.parseSelectCore()
+	if err != nil {
+		return nil, err
+	}
+	if !p.isKw("union") {
+		return first, nil
+	}
+	u := &UnionStmt{Parts: []Stmt{first}}
+	// 第一段自己的 ORDER BY/LIMIT 属于并集
+	u.OrderBy, u.Limit, u.Offset = first.OrderBy, first.Limit, first.Offset
+	first.OrderBy, first.Limit, first.Offset = nil, -1, 0
+
+	for p.acceptKw("union") {
+		all := p.acceptKw("all")
+		if !all {
+			p.acceptKw("distinct")
+		}
+		var part Stmt
+		if p.peek().Kind == TokPunct && p.peek().Text == "(" && p.peekAt(1).Kind == TokKeyword && strings.EqualFold(p.peekAt(1).Text, "select") {
+			part, err = p.parseSubSelect()
+		} else {
+			part, err = p.parseSelectCore()
+		}
+		if err != nil {
+			return nil, err
+		}
+		if sub, ok := part.(*SelectStmt); ok && (len(sub.OrderBy) > 0 || sub.Limit >= 0 || sub.Offset > 0) {
+			// 未加括号的尾部 ORDER BY/LIMIT 属于整个并集
+			u.OrderBy, u.Limit, u.Offset = sub.OrderBy, sub.Limit, sub.Offset
+			sub.OrderBy, sub.Limit, sub.Offset = nil, -1, 0
+		}
+		u.Parts = append(u.Parts, part)
+		u.All = append(u.All, all)
+	}
+	if len(u.Parts) == 1 {
+		return u.Parts[0], nil
+	}
+	return u, nil
+}
+
+// parseWith 解析 WITH [RECURSIVE] name [(cols)] AS (SELECT ...) [, ...] 主体。
+// 只支持非递归 CTE：写了 RECURSIVE 会在执行阶段明确报错，不静默当成普通 CTE。
+func (p *Parser) parseWith() (Stmt, error) {
+	p.next() // with
+	st := &WithStmt{}
+	st.Recursive = p.acceptKw("recursive")
+	for {
+		name, err := p.ident()
+		if err != nil {
+			return nil, err
+		}
+		cte := CTE{Name: name}
+		if p.acceptPunct("(") {
+			for {
+				col, err := p.ident()
+				if err != nil {
+					return nil, err
+				}
+				cte.Cols = append(cte.Cols, col)
+				if p.acceptPunct(",") {
+					continue
+				}
+				break
+			}
+			if err := p.expectPunct(")"); err != nil {
+				return nil, err
+			}
+		}
+		if err := p.expectKw("as"); err != nil {
+			return nil, err
+		}
+		if err := p.expectPunct("("); err != nil {
+			return nil, err
+		}
+		body, err := p.parseSelect()
+		if err != nil {
+			return nil, err
+		}
+		if err := p.expectPunct(")"); err != nil {
+			return nil, err
+		}
+		cte.Sel = body
+		st.CTEs = append(st.CTEs, cte)
+		if p.acceptPunct(",") {
+			continue
+		}
+		break
+	}
+	if !p.isKw("select") && !(p.peek().Kind == TokPunct && p.peek().Text == "(") {
+		return nil, p.errf("WITH must be followed by a SELECT body (CTE + INSERT/UPDATE/DELETE is not supported)")
+	}
+	body, err := p.parseSelect()
+	if err != nil {
+		return nil, err
+	}
+	st.Body = body
+	return st, nil
+}
+
+// parseAlter 解析 ALTER TABLE：ADD COLUMN / DROP COLUMN / RENAME COLUMN / RENAME TO。
+func (p *Parser) parseAlter() (Stmt, error) {
+	p.next() // alter
+	if err := p.expectKw("table"); err != nil {
+		return nil, err
+	}
+	tbl, err := p.ident()
+	if err != nil {
+		return nil, err
+	}
+	st := &AlterStmt{Table: tbl}
+	switch {
+	case p.acceptKw("add"):
+		p.acceptKw("column")
+		col, err := p.ident()
+		if err != nil {
+			return nil, err
+		}
+		typ, err := p.parseType()
+		if err != nil {
+			return nil, err
+		}
+		def := ColDef{Name: col, Type: typ}
+		// 与 CREATE TABLE 一样支持任意顺序的列约束；主键不允许事后加（会改记录键）
+		for {
+			switch {
+			case p.acceptKw("not"):
+				if err := p.expectKw("null"); err != nil {
+					return nil, err
+				}
+				def.NotNull = true
+				continue
+			case p.acceptKw("null"):
+				def.NotNull = false
+				continue
+			case p.acceptKw("unique"):
+				def.Unique = true
+				continue
+			case p.acceptKw("check"):
+				if err := p.expectPunct("("); err != nil {
+					return nil, err
+				}
+				ck, err := p.parseExpr()
+				if err != nil {
+					return nil, err
+				}
+				if err := p.expectPunct(")"); err != nil {
+					return nil, err
+				}
+				def.Check = exprString(ck)
+				continue
+			case p.acceptKw("default"):
+				de, err := p.parseExpr()
+				if err != nil {
+					return nil, err
+				}
+				def.Default = exprString(de)
+				continue
+			case p.acceptKw("primary"):
+				return nil, p.errf("ALTER TABLE cannot add a primary key column; use CREATE TABLE")
+			case p.acceptKw("references"):
+				return nil, p.errf("ALTER TABLE cannot add a column with REFERENCES; add the column, then recreate the table with the constraint")
+			}
+			break
+		}
+		st.Action = "add_column"
+		st.Col = def
+		return st, nil
+	case p.acceptKw("drop"):
+		p.acceptKw("column")
+		if p.acceptKw("if") {
+			if err := p.expectKw("exists"); err != nil {
+				return nil, err
+			}
+			st.IfExists = true
+		}
+		name, err := p.ident()
+		if err != nil {
+			return nil, err
+		}
+		st.Action = "drop_column"
+		st.OldName = name
+		return st, nil
+	case p.acceptKw("rename"):
+		if p.acceptKw("to") {
+			name, err := p.ident()
+			if err != nil {
+				return nil, err
+			}
+			st.Action = "rename_table"
+			st.NewName = name
+			return st, nil
+		}
+		p.acceptKw("column")
+		old, err := p.ident()
+		if err != nil {
+			return nil, err
+		}
+		if err := p.expectKw("to"); err != nil {
+			return nil, err
+		}
+		nw, err := p.ident()
+		if err != nil {
+			return nil, err
+		}
+		st.Action = "rename_column"
+		st.OldName, st.NewName = old, nw
+		return st, nil
+	}
+	return nil, p.errf("unsupported ALTER TABLE action (supported: ADD COLUMN / DROP COLUMN / RENAME COLUMN / RENAME TO)")
+}
+
+func (p *Parser) parseSelectCore() (*SelectStmt, error) {
 	p.next() // select
 	st := &SelectStmt{Limit: -1}
 	if p.acceptKw("distinct") {
@@ -730,10 +1191,10 @@ func (p *Parser) parseSelect() (Stmt, error) {
 			p.i++
 		}
 	}
-	// 连接链：INNER / LEFT [OUTER] JOIN，可连续书写（左深树）
+	// 连接链：INNER / LEFT / RIGHT / FULL / CROSS JOIN，可连续书写（左深树）
 joinLoop:
 	for {
-		left := false
+		jn := Join{}
 		switch {
 		case p.isKw("join"):
 			p.i++
@@ -748,26 +1209,64 @@ joinLoop:
 			if err := p.expectKw("join"); err != nil {
 				return nil, err
 			}
-			left = true
-		case p.isKw("right"), p.isKw("full"):
-			return nil, p.errf("only INNER and LEFT JOIN are supported")
+			jn.Left = true
+		case p.isKw("right"):
+			p.i++
+			p.acceptKw("outer")
+			if err := p.expectKw("join"); err != nil {
+				return nil, err
+			}
+			jn.Right = true
+		case p.isKw("full"):
+			p.i++
+			p.acceptKw("outer")
+			if err := p.expectKw("join"); err != nil {
+				return nil, err
+			}
+			jn.Full = true
 		case p.isKw("cross"):
-			return nil, p.errf("CROSS JOIN is not supported, use JOIN ... ON")
+			p.i++
+			if err := p.expectKw("join"); err != nil {
+				return nil, err
+			}
+			jn.Cross = true
 		default:
 			break joinLoop
 		}
-		tbl, err := p.ident()
-		if err != nil {
-			return nil, err
-		}
-		jn := Join{Table: tbl, Left: left}
-		if p.acceptKw("as") {
-			if jn.Alias, err = p.ident(); err != nil {
+		var err error
+		if p.peek().Kind == TokPunct && p.peek().Text == "(" {
+			sub, err := p.parseSubSelect()
+			if err != nil {
 				return nil, err
 			}
-		} else if t := p.peek(); t.Kind == TokIdent && !isClauseKw(t.Text) {
-			jn.Alias = t.Text
-			p.i++
+			jn.Sub = sub
+			if p.acceptKw("as") {
+				if jn.Alias, err = p.ident(); err != nil {
+					return nil, err
+				}
+			} else if t := p.peek(); t.Kind == TokIdent && !isClauseKw(t.Text) {
+				jn.Alias = t.Text
+				p.i++
+			}
+			if jn.Alias == "" {
+				return nil, p.errf("subquery in JOIN must have an alias")
+			}
+		} else {
+			if jn.Table, err = p.ident(); err != nil {
+				return nil, err
+			}
+			if p.acceptKw("as") {
+				if jn.Alias, err = p.ident(); err != nil {
+					return nil, err
+				}
+			} else if t := p.peek(); t.Kind == TokIdent && !isClauseKw(t.Text) {
+				jn.Alias = t.Text
+				p.i++
+			}
+		}
+		if jn.Cross {
+			st.Joins = append(st.Joins, jn)
+			continue
 		}
 		if err := p.expectKw("on"); err != nil {
 			return nil, err
@@ -809,14 +1308,45 @@ joinLoop:
 		}
 		st.Having = e
 	}
+	// WINDOW w AS (...) [, w2 AS (...)]：命名窗口，OVER w 引用
+	if p.acceptKw("window") {
+		st.Windows = map[string]*WindowSpec{}
+		for {
+			name, err := p.ident()
+			if err != nil {
+				return nil, err
+			}
+			if err := p.expectKw("as"); err != nil {
+				return nil, err
+			}
+			spec, err := p.parseWindowSpec()
+			if err != nil {
+				return nil, err
+			}
+			spec.Name = ""
+			st.Windows[strings.ToLower(name)] = spec
+			if p.acceptPunct(",") {
+				continue
+			}
+			break
+		}
+	}
 	if p.acceptKw("order") {
 		if err := p.expectKw("by"); err != nil {
 			return nil, err
 		}
 		for {
-			col, err := p.qualified()
-			if err != nil {
-				return nil, err
+			// ORDER BY 1 这种按输出列序号排序的写法很常见，保留成文本交给执行器解析
+			var col string
+			if p.peek().Kind == TokNumber {
+				col = p.peek().Text
+				p.i++
+			} else {
+				c, err := p.qualified()
+				if err != nil {
+					return nil, err
+				}
+				col = c
 			}
 			key := OrderKey{Col: col}
 			if p.acceptKw("desc") {
@@ -924,7 +1454,11 @@ func (p *Parser) parseCmp() (Expr, error) {
 		}
 		return &IsNullExpr{X: l, Not: not}, nil
 	}
-	if p.acceptKw("not") {
+	if p.isKw("not") {
+		// NOT 只有在 NOT IN / NOT BETWEEN / NOT LIKE 里才是比较运算符的一部分；
+		// 其它场合（例如 DEFAULT 3 NOT NULL 里的 NOT）属于列约束，要原样留给调用方。
+		save := p.i
+		p.next()
 		if p.acceptKw("in") {
 			list, err := p.parseInList()
 			if err != nil {
@@ -942,7 +1476,7 @@ func (p *Parser) parseCmp() (Expr, error) {
 			}
 			return &BinaryExpr{Op: "notlike", L: l, R: r}, nil
 		}
-		return nil, p.errf("unexpected NOT")
+		p.i = save
 	}
 	if p.acceptKw("in") {
 		list, err := p.parseInList()
@@ -1165,6 +1699,11 @@ func (p *Parser) parsePrimary() (Expr, error) {
 				return nil, p.errf("unsupported function %q", name)
 			}
 			fe := &FuncExpr{Name: fn, Scalar: ScalarFuncs[fn]}
+			// COUNT(DISTINCT x) / SUM(DISTINCT x)：DISTINCT 写在参数前
+			if p.isKw("distinct") && AggName(fn) {
+				p.i++
+				fe.Distinct = true
+			}
 			switch {
 			case p.peek().Kind == TokPunct && p.peek().Text == ")" && (fe.Scalar || WindowName(fn)):
 				// 零参函数：version() / now() / row_number()
@@ -1176,14 +1715,19 @@ func (p *Parser) parsePrimary() (Expr, error) {
 					return nil, err
 				}
 			default:
-				arg, err := p.parseExpr()
-				if err != nil {
-					return nil, err
+				// 多参数：LAG(x, 1, 0) / LEAD(x, 2)
+				for {
+					arg, err := p.parseExpr()
+					if err != nil {
+						return nil, err
+					}
+					fe.Args = append(fe.Args, arg)
+					if p.acceptPunct(",") {
+						continue
+					}
+					break
 				}
-				fe.Arg = arg
-				if p.acceptKw("distinct") {
-					return nil, p.errf("COUNT(DISTINCT ...) is not supported")
-				}
+				fe.Arg = fe.Args[0]
 				if err := p.expectPunct(")"); err != nil {
 					return nil, err
 				}

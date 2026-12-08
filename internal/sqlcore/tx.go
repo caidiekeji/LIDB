@@ -26,11 +26,18 @@ type txWrite struct {
 	created bool
 }
 
+// savepoint 记录一个保存点：名字 + 创建时的写缓冲长度。
+type savepoint struct {
+	name string
+	mark int
+}
+
 // txState 是会话级事务状态。写入先缓冲，COMMIT 时按表分组一次性提交。
 type txState struct {
 	failed  bool
 	writes  []txWrite
 	ddlDone []string // 事务里执行过的 DDL：立即生效，回滚不撤销
+	saves   []savepoint
 }
 
 // write 是唯一的写入口：自动提交时直接落库，事务里先进缓冲。
@@ -60,6 +67,45 @@ func (s *Session) write(table, id string, doc json.RawMessage, expect int64) (ui
 		return s.db.store.Del(table, id, expect)
 	}
 	return s.db.store.Put(table, id, doc, expect)
+}
+
+// savepoint 建立一个保存点。同名保存点按 SQL 标准覆盖旧的。
+func (s *Session) doSavepoint(x *SavepointStmt) (*Result, error) {
+	if s.tx == nil {
+		return nil, fmt.Errorf("sql: SAVEPOINT can only be used inside a transaction")
+	}
+	switch x.Kind {
+	case "save":
+		for i, sp := range s.tx.saves {
+			if sp.name == x.Name {
+				s.tx.saves = s.tx.saves[:i]
+				break
+			}
+		}
+		s.tx.saves = append(s.tx.saves, savepoint{name: x.Name, mark: len(s.tx.writes)})
+		return &Result{Tag: "SAVEPOINT"}, nil
+	case "release":
+		for i := len(s.tx.saves) - 1; i >= 0; i-- {
+			if s.tx.saves[i].name == x.Name {
+				s.tx.saves = s.tx.saves[:i]
+				return &Result{Tag: "RELEASE"}, nil
+			}
+		}
+		return nil, fmt.Errorf("sql: savepoint %q does not exist", x.Name)
+	default: // rollback to savepoint
+		for i := len(s.tx.saves) - 1; i >= 0; i-- {
+			if s.tx.saves[i].name != x.Name {
+				continue
+			}
+			// 丢弃保存点之后的写缓冲；保存点本身仍然存在（PG 语义）
+			s.tx.writes = s.tx.writes[:s.tx.saves[i].mark]
+			s.tx.saves = s.tx.saves[:i+1]
+			// 回滚到保存点后事务可以继续执行（DDL 已生效，这一点在文档里写明）
+			s.tx.failed = false
+			return &Result{Tag: "ROLLBACK"}, nil
+		}
+		return nil, fmt.Errorf("sql: savepoint %q does not exist", x.Name)
+	}
 }
 
 // commit 把事务缓冲按表分组提交。每张表内部原子；跨表不是全局原子，

@@ -1,0 +1,53 @@
+name: release
+
+# 打 tag（v*）就出六平台包并挂到 GitHub Release；也可以手动触发。
+# 纯标准库、无 cgo，所以六个目标都能在 ubuntu 上交叉编译，不需要矩阵。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号（不带 v，例如 0.13.0）"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: 版本号
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            v="${{ inputs.version }}"
+          else
+            v="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: 单元测试
+        run: go test ./internal/... -count=1
+
+      - name: 交叉编译六平台
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: ./scripts/release.sh
+
+      - name: 挂到 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: v${{ steps.ver.outputs.version }}
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+          fail_on_unmatched_files: true

@@ -25,6 +25,12 @@ type DocStore interface {
 	DeleteRange(table, idPrefix string, limit int) (int, uint64, error)
 }
 
+// Counter 是可选能力：能直接数行数而不读文档。memStore 之类没实现的，
+// 执行器自动回落全表扫（慢但结果一样）。
+type Counter interface {
+	Count(table string) (int64, error)
+}
+
 // EngineStore 把引擎/分片层的文档接口适配成 SQL 执行器要的 Store。
 type EngineStore struct {
 	S DocStore
@@ -79,6 +85,19 @@ func (s EngineStore) Batch(table string, ops []WriteOp) (int, error) {
 		return 0, mapErr(err)
 	}
 	return res.Applied, nil
+}
+
+// Count 走引擎的计数快路径（不解析文档、无 TTL 时跳过逐行过期检查）。
+func (s EngineStore) Count(table string) (int64, error) {
+	switch src := s.S.(type) {
+	case *engine.Engine:
+		return src.CountRecords(table, "")
+	case interface {
+		CountRecords(table, idPrefix string) (int64, error)
+	}:
+		return src.CountRecords(table, "")
+	}
+	return 0, fmt.Errorf("count not supported by this store")
 }
 
 func (s EngineStore) ScanPage(table, after string, limit int) ([]Row, bool, error) {

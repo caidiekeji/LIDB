@@ -103,19 +103,19 @@ func TestJoinRejectsNonEquiOn(t *testing.T) {
 	}
 }
 
-func TestJoinRejectsRightFullCross(t *testing.T) {
+func TestJoinRightFullCross(t *testing.T) {
 	s := joinFixture(t)
-	for _, q := range []string{
-		`SELECT e.name FROM emps e RIGHT JOIN depts d ON e.dept_id = d.id`,
-		`SELECT e.name FROM emps e FULL JOIN depts d ON e.dept_id = d.id`,
-	} {
-		if err := execErr(t, s, q); err == nil || !strings.Contains(err.Error(), "INNER and LEFT") {
-			t.Fatalf("%s: err = %v", q, err)
-		}
-	}
-	if err := execErr(t, s, `SELECT e.name FROM emps e CROSS JOIN depts d`); err == nil || !strings.Contains(err.Error(), "CROSS") {
-		t.Fatalf("cross: err = %v", err)
-	}
+	// RIGHT JOIN：保留右表（部门），没有员工的部门也要出现
+	r := mustExec(t, s, `SELECT d.name, e.name FROM emps e RIGHT JOIN depts d ON e.dept_id = d.id ORDER BY d.id, e.name`)
+	checkRows(t, r, "技术部|张三", "技术部|李四", "市场部|王五", "空部门|NULL")
+
+	// FULL JOIN：两侧的孤儿行都保留
+	r2 := mustExec(t, s, `SELECT e.name, d.name FROM emps e FULL JOIN depts d ON e.dept_id = d.id ORDER BY e.name`)
+	checkRows(t, r2, "张三|技术部", "李四|技术部", "王五|市场部", "赵六|NULL", "NULL|空部门")
+
+	// CROSS JOIN：笛卡尔积 4×3=12 行
+	r3 := mustExec(t, s, `SELECT COUNT(*) FROM emps e CROSS JOIN depts d`)
+	checkRows(t, r3, "12")
 }
 
 func TestJoinEmptyRightSide(t *testing.T) {

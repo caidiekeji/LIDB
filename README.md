@@ -86,7 +86,7 @@ go build -o /tmp/lidb ./cmd/lidb && go build -o /tmp/replica ./cmd/replica && go
 go run ./tools/e2e -lidb /tmp/lidb -replica /tmp/replica -lidbctl /tmp/lidbctl -web web
 
 # 自家 SQL 通道验收（只用 Python 标准库，不需要任何数据库驱动）
-LIDB_KEY=<admin key> python3 scripts/sqlcheck/httpcheck.py    # 35 项
+LIDB_KEY=<admin key> python3 scripts/sqlcheck/httpcheck.py    # 94 项（含 CTE/UNION/窗口/外键级联/ALTER/会话事务）
 
 # 压测（写 + 检索混合）
 go run ./tools/loadgen -url http://127.0.0.1:9712 -token $KEY -n 3000 -dim 64 -q 1000 -c 8
@@ -99,7 +99,8 @@ go run ./tools/loadgen -url http://127.0.0.1:9712 -token $KEY -n 3000 -dim 64 -q
 | 主键点查（`WHERE id = ?`） | 9,042 QPS @ c=1；18,778 @ c=8；19,761 @ c=32，p99 7.43 ms |
 | 单条 `INSERT` | 7,701 QPS @ c=1；11,715 @ c=16 |
 | `kill -9` 后恢复 | 2 秒重启，11.8 万行压测数据 + 97 行业务数据零丢失（WAL 回放） |
-| 全表 `COUNT(*)`（11.8 万行） | 1,680 ms — 无并行扫、无覆盖索引，这是已知短板，写在这里不粉饰 |
+| 全表 `COUNT(*)`（12 万行） | **42–59 ms**（原先 1,680 ms）：根因是每行都做一次 TTL 点查，改成先探测「表有没有 TTL」再决定要不要逐行过期检查，并把计数下沉到引擎按前缀数键、多分片并行求和 |
+| 全表 `COUNT(列)`（12 万行） | 410 ms — 这条要解码文档，所以快不了；仍无并行扫、无覆盖索引，写在表格里不粉饰 |
 
 ## HTTP 接口（`Authorization: Bearer <key>`）
 
@@ -196,8 +197,9 @@ sql("INSERT INTO users (id,name,age) VALUES ($1,$2,$3)", ["u1", "alice", 30])
 print(sql("SELECT id, name FROM users WHERE age > $1", [18])["rows"])
 ```
 
-支持的语句：`CREATE TABLE`、`DROP TABLE`、`CREATE [UNIQUE] INDEX`（单列与复合）、
-`INSERT`（多行）、`UPDATE`、`DELETE`、`SELECT`、`BEGIN` / `COMMIT` / `ROLLBACK`、
+支持的语句：`CREATE TABLE`、`DROP TABLE`、`CREATE [UNIQUE] INDEX`（单列与复合）、**`ALTER TABLE`（加列/删列/改列名/改表名）**、
+`INSERT`（多行、支持 `DEFAULT`）、`UPDATE`、`DELETE`、`SELECT`、`WITH`（CTE）、`UNION` / `UNION ALL`、
+`BEGIN` / `COMMIT` / `ROLLBACK` / **`SAVEPOINT` / `RELEASE` / `ROLLBACK TO SAVEPOINT`**、
 `ANALYZE`、`EXPLAIN`，以及自省命令 `SHOW TABLES` / `DESCRIBE t`（`DESC t`、`SHOW COLUMNS FROM t` 等价）。
 
 关系能力（都能在业务查询里直接用，不是解析完就丢）：
@@ -205,19 +207,16 @@ print(sql("SELECT id, name FROM users WHERE age > $1", [18])["rows"])
 | 能力 | 说明 |
 |---|---|
 | 类型系统 | `int`、`float`、`text`、`bool`、`json`、**`decimal`**（定点，1e6 标度，加减乘除与 SUM/AVG 精确到 6 位）、**`date` / `timestamp`**（真校验：`2026-02-30` 直接报错，值规范化成 ISO 文本） |
-| 约束 | `PRIMARY KEY`、`NOT NULL`、`UNIQUE`（建二级索引判重，事务内也拦）、`CHECK (expr)`（按行求值）、`REFERENCES 父表(列)`（外键，默认且唯一行为是 RESTRICT） |
-| 连接 | `INNER JOIN` / `LEFT [OUTER] JOIN`，可连续多表（左深树），`ON` 为「列 = 列」等值条件的 `AND` 组合；谓词按引用表**分阶段下推** |
-| 子查询 | `WHERE x IN (SELECT ...)`、`EXISTS (SELECT ...)`、标量子查询 `WHERE a > (SELECT ...)`；均为**非关联**子查询，执行前物化一次 |
-| 派生表 | `FROM (SELECT ...) t` 可再与真实表 JOIN、继续 `WHERE` / `GROUP BY` / `ORDER BY` |
-| 窗口函数 | `ROW_NUMBER / RANK / DENSE_RANK / COUNT / SUM / AVG / MIN / MAX ... OVER (PARTITION BY ... ORDER BY ...)`，有 `ORDER BY` 时聚合走「起点到当前行」的累计帧 |
-| 分组 | `GROUP BY` + `HAVING`（可含聚合），`ORDER BY` 支持别名与限定名 |
-| 优化 | `ANALYZE [表]` 采集行数与各列 distinct 数；执行器据此选连接算法（主键/二级索引逐行探测 vs 右表建哈希）、走复合索引等值点查；`EXPLAIN <stmt>` 打印**真实会走的那条路径**，没有统计时显示 `est=?` 而不编数字 |
+| 约束 | `PRIMARY KEY`、`NOT NULL`、**`DEFAULT`**（INSERT 缺列时补值，`ALTER ADD COLUMN` 回填存量行）、`UNIQUE`、**`CREATE UNIQUE INDEX`（含复合，写入时真判重）**、`CHECK (expr)`（按行求值）、`REFERENCES 父表(列)` 与**表级多列外键 `FOREIGN KEY (a,b) REFERENCES t(x,y)`**，`ON DELETE RESTRICT / CASCADE / SET NULL` 都会真的沿外键图传播（`SET DEFAULT` 明确报错） |
+| 连接 | `INNER` / `LEFT` / **`RIGHT` / `FULL` / `CROSS`** JOIN，可连续多表；`ON` 为等值条件的 `AND` 组合；**外连接按书写顺序执行**（换序会改变语义，EXPLAIN 里会写明） |
+| 子查询 | `IN` / `EXISTS` / 标量子查询，**非关联的一次算完，关联的逐行绑定外层值**（按外层键值缓存，重复键不重算；内外层同名列不会串味） |
+| CTE / 集合 | `WITH a AS (...), b AS (...)`（物化成会话内临时表，被引用两次也只算一次；`WITH RECURSIVE` 明确报错）、`UNION` / `UNION ALL`（列数校验、链上出现一次非 `ALL` 就整体去重、末尾 `ORDER BY` 可用序号） |
+| 窗口函数 | `ROW_NUMBER / RANK / DENSE_RANK / COUNT / SUM / AVG / MIN / MAX / LAG / LEAD`，支持 `PARTITION BY`、**命名窗口 `WINDOW w AS (...)` + `OVER w`**、**`ROWS` / `RANGE` 帧**（`RANGE` 只支持无偏移边界，带偏移明确报错），累计帧走前缀和 |
+| 分组 | `GROUP BY` + `HAVING`（可含聚合）、`COUNT(DISTINCT col)`，`ORDER BY` 支持别名、限定名与数字序号 |
+| 优化器 | 真有一个**基于代价的连接顺序搜索**：`joinplan.go` 把 WHERE 拆成合取项、按引用表算可达边，`n ≤ 8` 时用子集 DP 枚举连接顺序，代价模型是「行处理次数」（全表扫=行数、主键点查=1/行、索引等值、哈希建表+探测+输出，选择率取两侧 distinct 倒数较大者，无统计时按 1000 行 / 10%）；>8 张表退回书写顺序；**含外连接时锁死书写顺序**；`ANALYZE` 采到的行数与 distinct 数会进入代价 |
+| 执行计划 | `EXPLAIN <stmt>` 打印**真实会走的那条路径**：`JoinOrder (a → b → c) cost=… 已按代价重排/书写顺序已是最优/含外连接保持书写顺序`、每一步用 `IndexJoin` / `HashJoin` / `SeqScan` / `Filter`、窗口与 UNION/WITH 分段，没有统计时显示 `est=?` 而不编数字 |
 
-明确不做并直接报错：`RIGHT/FULL/CROSS JOIN`、非等值 `ON`、**关联子查询**（会提示改写成 JOIN）、
-CTE（`WITH`）、`COUNT(DISTINCT …)`、`LAG/LEAD`、命名窗口、多列外键、`ON DELETE CASCADE / SET NULL`。
-`UPDATE` / `DELETE` 没有 `WHERE` 会被拒绝，避免全表误伤。
-
-举一段真实输出（示例库，`examples/demo-db.sql` 已执行过 `ANALYZE`）：
+举一段真实输出（本机实例，`examples/demo-db.sql` 已执行过 `ANALYZE`）：
 
 ```sql
 EXPLAIN SELECT c.name, SUM(o.total_amount)
@@ -226,30 +225,60 @@ WHERE c.level = 'gold' GROUP BY c.name;
 ```
 ```
 HashAggregate (group by c.name)
-  IndexJoin (INNER) ON o.user_id = c.id — 按 c 主键探测 (est=1/行)
-    SeqScan orders AS o (est=12)
-    IndexScan c ON id (逐行点查)
-    Filter c.level = 'gold'
+  JoinOrder (o → c) cost=474 — 书写顺序已是最优
+    IndexJoin (INNER) ON o.user_id = c.id — 按 c 主键探测 (est=450 cost=462)
+      SeqScan orders AS o (est=12)
+      IndexScan c ON id (逐行点查)
+      Filter c.level = 'gold'
 ```
 
-四类决策都在里面：聚合方式、连接算法（右表按主键逐行探测，不建哈希表）、扫描方式、谓词下推到哪一层。
-`WHERE order_id = ? AND channel = ?` 命中复合索引时，计划里写的是
-`IndexScan payments USING __ix_order_id_channel (复合索引等值)`。
+三表以上的顺序由 DP 选：把 `orders o JOIN employees e JOIN departments d` 写反了，计划里能直接看到
+`JoinOrder (o → e → d) cost=14 — 已按代价重排（书写顺序不是最优）`；而一旦有 `LEFT/RIGHT/FULL`，
+就会写 `保持书写顺序（含外连接，换序会改变语义）`——这两句都不是装饰，是执行器真的这么走。
+
+统计信息的用法也说清楚：`ANALYZE` 采行数 + 每列 distinct 数，选择率按 `1/distinct` 估，
+没有统计的表按 1000 行兜底。所以「小表驱动大表」这类判断在没 ANALYZE 时可能不准——
+这不是猜，是显式兜底，EXPLAIN 里 `est=?` 就是提示你该 ANALYZE 了。
+
+**事务要跨请求就必须带 `session`**（HTTP 本身无状态，假装有事务才是骗人）：
+
+```bash
+curl -s -X POST http://127.0.0.1:9712/v2/sql -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"sql":"BEGIN","session":"order-42"}'
+# …同一个 session 里 INSERT / SAVEPOINT sp1 / ROLLBACK TO SAVEPOINT sp1 / COMMIT
+```
+
+同一 `session` 名的多次请求共用一个连接级会话，空闲 2 分钟自动回收（未提交的事务回滚）；
+不带 `session` 的请求仍是「一条语句一个自动事务」，此时发 `BEGIN` 会明确报错，而不是回一个
+`BEGIN` 却什么都没开。
 
 **这一版主动砍掉了 PG/MySQL 线协议**（0.11.0 起）：不实现别人的报文，也就不承诺别人的语义与元数据，
 不再有「连上了但 `\d` 没结果」「两套凭据」这类夹生状态。要跨语言就发 HTTP，要命令行就用 `lidbctl sql`。
+
+如实标注还差什么（都是明确报错或明确不承诺，不是静默算错）：
+
+| 仍不支持 | 现状 |
+|---|---|
+| `WITH RECURSIVE` | 明确报错；递归 CTE 需要迭代执行器，没做 |
+| `RANGE` 带偏移帧（`RANGE 1 PRECEDING`） | 明确报错；`ROWS` 全支持，`RANGE` 只支持无偏移边界 |
+| 关联子查询 + `UNION` | 明确报错（一段一段绑定的语义没实现） |
+| CTE 上做 DML（`WITH … INSERT/UPDATE/DELETE`） | 明确报错 |
+| `ON DELETE SET DEFAULT`、`DEFERRABLE` 约束 | 明确报错 |
+| 并行扫、覆盖索引 | 没做。`COUNT(*)` 已用计数快路径（12 万行 42–59 ms），但 `COUNT(列)` 仍要全表解码文档（410 ms） |
+| 隔离级别选择 | 只有快照读 + 写缓冲提交，没有 `SERIALIZABLE` 之类的开关 |
 
 语义边界（都是明确的取舍，不是没做完）：
 
 | 边界 | 说明 |
 |---|---|
-| 事务范围 | 一次 HTTP 请求一条语句、一个事务；跨请求事务不支持（无状态通道上假装有事务只会骗人）。需要多语句原子性用文档批写 `/v2/tables/{t}/batch` |
+| 事务范围 | 带 `session` 才跨请求；跨分片/跨表的提交不是全局原子（逐表批写，中途失败会留下部分已提交的表） |
 | `ORDER BY` 的 NULL 位置 | 恒排在最后 |
 | DDL 在事务里 | 隐式提交且 `ROLLBACK` 不回滚（LSM 上做可回滚 DDL 代价过大，不制造假象） |
-| 跨表事务 | 不是全局原子：提交时逐表批写，中途失败会留下部分已提交的表 |
+| 默认值的回填 | `ALTER ADD COLUMN … DEFAULT x` 会重写存量行；表很大时这是一次全表写，心里要有数 |
 | 凭据 | 只有 API Key 一套（read / write / admin 三种作用域），SQL 与数据面共用 |
 
-验收脚本：`scripts/sqlcheck/httpcheck.py`（只用标准库，35 项，含只读 Key 的权限边界）。
+验收脚本：`scripts/sqlcheck/httpcheck.py`（只用标准库，94 项，含只读 Key 的权限边界、CTE/UNION/窗口/
+外键级联/ALTER/会话事务）。
 
 ## 分片
 
@@ -345,6 +374,12 @@ tools/legacyfixture/      造一个更名前的库目录，用来验 `-migrate`
 
 第一版那套 `modernc.org/sqlite` 包装（`/v1` 接口、行级 CDC、备份）已在 0.10.0 里删除：
 它只是对照用的旧实现，留着会让人误以为这个项目在包别人的数据库。
+
+## 许可
+
+Apache License 2.0（见 `LICENSE`）。选它而不是 MIT 的原因很具体：这是要被别人嵌进自己服务里的存储层，
+Apache-2.0 里带**显式专利授权**与商标条款，MIT 只有一句免责——被大公司法务审的时候差别很大。
+代价是义务也更多（保留 NOTICE、标注修改），如果你只是想随便抄一段代码，MIT 会更省事，那就自己换掉 `LICENSE`。
 
 ## 开发规则
 

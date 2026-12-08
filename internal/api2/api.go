@@ -60,8 +60,9 @@ type shardReporter interface {
 
 // App 是 v2 接口层：把自研引擎暴露成 JSON HTTP 服务。
 type App struct {
-	eng Store
-	sql *sqlcore.DB // 非空时开放 POST /v2/sql
+	eng         Store
+	sql         *sqlcore.DB // 非空时开放 POST /v2/sql
+	sqlSessions *sessionPool
 	// coord 非空表示这是集群模式的写节点：写请求要过选主栅栏。
 	coord *cluster.Coordinator
 

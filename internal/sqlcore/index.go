@@ -168,6 +168,35 @@ func (s *Session) compositeLookup(table string, sc *Schema, where Expr, args []V
 	return filtered, true, nil
 }
 
+// checkUniqueExisting 确认某组列上存量数据没有重复值（建唯一索引/唯一约束时用）。
+func (s *Session) checkUniqueExisting(sc *Schema, cols []string) error {
+	rows, err := s.scanAll(sc.Table, nil, nil, false)
+	if err != nil {
+		return err
+	}
+	seen := make(map[string]string, len(rows))
+	for _, r := range rows {
+		vals := sc.typedVals(r.Doc)
+		key, ok := compositeValue(vals, cols)
+		if len(cols) == 1 {
+			v, has := vals[cols[0]]
+			if !has || v.IsNull() {
+				continue
+			}
+			key, ok = v.Text(), true
+		}
+		if !ok {
+			continue
+		}
+		if prev, dup := seen[key]; dup {
+			return fmt.Errorf("sql: cannot create unique index on (%s): rows %q and %q have the same value",
+				strings.Join(cols, ", "), prev, r.ID)
+		}
+		seen[key] = r.ID
+	}
+	return nil
+}
+
 // createCompositeIndex 落实一个多列索引：登记清单 + 重写历史行补派生字段。
 func (s *Session) createCompositeIndex(x *CreateIndexStmt, sc *Schema) (*Result, error) {
 	group := make([]string, len(x.Cols))
@@ -186,7 +215,16 @@ func (s *Session) createCompositeIndex(x *CreateIndexStmt, sc *Schema) (*Result,
 			return &Result{Tag: "CREATE INDEX"}, nil // 幂等：已存在就不重复建
 		}
 	}
+	// 唯一复合索引要在登记前确认存量数据不冲突，否则这条约束从第一天就是假的
+	if x.Unique {
+		if err := s.checkUniqueExisting(sc, group); err != nil {
+			return nil, err
+		}
+	}
 	sc.Indexes = append(sc.Indexes, group)
+	if x.Unique {
+		sc.UniqueIdx = append(sc.UniqueIdx, group)
+	}
 	if err := s.saveSchema(sc); err != nil {
 		return nil, err
 	}

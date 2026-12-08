@@ -307,9 +307,61 @@ func (e *Engine) ListPage(table, idPrefix, after string, limit int) (Page, error
 	return e.scanRecordPage(table, head, start, end, limit)
 }
 
+// tableHasTTL 判断这张表是否有过 TTL 写入。没有就不必为每一行做一次
+// 「查过期时间」的点查——这是全表扫描里最大的一笔冤枉开销（每行多一次读）。
+func (e *Engine) tableHasTTL(table string) bool {
+	kv, err := e.db.NewSnapshot().Scan(ttlPrefix+table+"|", prefixEnd(ttlPrefix+table+"|"), 1)
+	return err == nil && len(kv) > 0
+}
+
+// CountRecords 只数行数，不读文档内容：用于 COUNT(*) 这类不关心具体值的查询。
+// 仍然是一次顺序扫，但省掉了「每行查一次过期时间」与 JSON 拷贝。
+func (e *Engine) CountRecords(table, idPrefix string) (int64, error) {
+	if !validName(table) {
+		return 0, fmt.Errorf("%w: bad table name", ErrInvalid)
+	}
+	snap := e.db.NewSnapshot()
+	head := recPrefix + table + "|"
+	end := prefixEnd(head + idPrefix)
+	if end == "" {
+		end = prefixEnd(head)
+	}
+	hasTTL := e.tableHasTTL(table)
+	var n int64
+	from := head + idPrefix
+	for {
+		kv, err := snap.Scan(from, end, 2000)
+		if err != nil {
+			return 0, err
+		}
+		if len(kv) == 0 {
+			break
+		}
+		for _, p := range kv {
+			if hasTTL {
+				id := strings.TrimPrefix(p.Key, head)
+				exp, err := e.expired(table, id)
+				if err != nil {
+					return 0, err
+				}
+				if exp {
+					continue
+				}
+			}
+			n++
+		}
+		from = idAfter(kv[len(kv)-1].Key)
+		if len(kv) < 2000 {
+			break
+		}
+	}
+	return n, nil
+}
+
 // scanRecordPage 扫记录区间并在读路径过滤过期项。
 func (e *Engine) scanRecordPage(table, head, start, end string, limit int) (Page, error) {
 	snap := e.db.NewSnapshot()
+	hasTTL := e.tableHasTTL(table)
 	out := make([]Record, 0, limit)
 	from := head + start
 	if start == "" {
@@ -329,12 +381,14 @@ func (e *Engine) scanRecordPage(table, head, start, end string, limit int) (Page
 		}
 		for _, p := range kv {
 			id := strings.TrimPrefix(p.Key, head)
-			exp, err := e.expired(table, id)
-			if err != nil {
-				return Page{}, err
-			}
-			if exp {
-				continue
+			if hasTTL {
+				exp, err := e.expired(table, id)
+				if err != nil {
+					return Page{}, err
+				}
+				if exp {
+					continue
+				}
 			}
 			if len(out) == limit {
 				return Page{Records: out, More: true}, nil

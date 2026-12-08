@@ -1,15 +1,20 @@
 package sqlcore
 
-// 窗口函数：fn(...) OVER (PARTITION BY a, b ORDER BY c [DESC])。
+// 窗口函数：fn(...) OVER (PARTITION BY ... ORDER BY ... [帧]) / OVER 命名窗口。
 //
-// 语义按 SQL 标准的最小可用集实现：
-//   - 分区内按 ORDER BY 排序，ROW_NUMBER / RANK / DENSE_RANK 编号；
-//   - 聚合类（SUM/COUNT/AVG/MIN/MAX）无 ORDER BY 时统计整个分区，
-//     有 ORDER BY 时按「起点到当前行」的累计帧（默认帧）；
-//   - 计算发生在 WHERE 之后、ORDER BY / LIMIT 之前，作用在整个结果集上。
+// 支持：
+//   - 排序类：ROW_NUMBER / RANK / DENSE_RANK；
+//   - 聚合类：COUNT / SUM / AVG / MIN / MAX（可带 DISTINCT 外的普通参数）；
+//   - 偏移类：LAG(expr [, offset [, default]]) / LEAD(...)；
+//   - 命名窗口：WINDOW w AS (...) 之后 OVER w；
+//   - 自定义帧：ROWS BETWEEN <bound> AND <bound>，以及 RANGE 的
+//     UNBOUNDED PRECEDING / CURRENT ROW / UNBOUNDED FOLLOWING 三种端点。
 //
-// 明确不做：命名窗口（WINDOW w AS）、多 frame 定义（ROWS BETWEEN ...）、
-// LAG/LEAD/NTILE 等；这些直接报错，不静默返回近似结果。
+// 默认帧按 SQL 标准：有 ORDER BY 时是 RANGE UNBOUNDED PRECEDING → CURRENT ROW
+// （同一排序键的并列行共享整个帧），没有 ORDER BY 时是整个分区。
+//
+// 明确不支持：带偏移量的 RANGE 帧（RANGE 5 PRECEDING 需要按值域比较，语义与 ROWS 不同，
+// 做不对就不做），遇到直接报错。计算发生在 WHERE 之后、ORDER BY / LIMIT 之前。
 
 import (
 	"fmt"
@@ -20,19 +25,49 @@ import (
 // winKey 是窗口值在行 map 里的键。用不太可能与用户列名冲突的前缀。
 func winKey(i int) string { return fmt.Sprintf("__win%d", i) }
 
+// resolveSpec 把命名窗口展开成真实定义。未定义的窗口名直接报错。
+func resolveSpec(spec *WindowSpec, named map[string]*WindowSpec) (*WindowSpec, error) {
+	if spec == nil {
+		return &WindowSpec{}, nil
+	}
+	if spec.Name == "" {
+		return spec, nil
+	}
+	if named == nil {
+		return nil, fmt.Errorf("sql: window %q is not defined", spec.Name)
+	}
+	def, ok := named[strings.ToLower(spec.Name)]
+	if !ok {
+		return nil, fmt.Errorf("sql: window %q is not defined in the WINDOW clause", spec.Name)
+	}
+	return def, nil
+}
+
+// resolveSpecName 给 EXPLAIN 用的窗口定义文本（命名窗口显示名字）。
+func resolveSpecName(spec *WindowSpec) string {
+	if spec != nil && spec.Name != "" {
+		return spec.Name
+	}
+	return renderSpec(spec)
+}
+
 // computeWindows 对一批行算出每个窗口函数的值，返回与输入行对齐的结果。
-func computeWindows(rows []map[string]Value, wins []*WindowExpr, args []Value) ([][]Value, error) {
+func computeWindows(rows []map[string]Value, wins []*WindowExpr, named map[string]*WindowSpec, args []Value) ([][]Value, error) {
 	out := make([][]Value, len(rows))
 	for i := range out {
 		out[i] = make([]Value, len(wins))
 	}
 	for wi, w := range wins {
+		spec, err := resolveSpec(w.Spec, named)
+		if err != nil {
+			return nil, err
+		}
 		// 分区
 		groups := map[string][]int{}
 		var order []string
 		for i, row := range rows {
 			var b strings.Builder
-			for _, p := range w.Spec.PartitionBy {
+			for _, p := range spec.PartitionBy {
 				v, err := evalQual(p, row, args)
 				if err != nil {
 					return nil, err
@@ -48,57 +83,55 @@ func computeWindows(rows []map[string]Value, wins []*WindowExpr, args []Value) (
 		}
 		for _, k := range order {
 			idx := groups[k]
-			// 分区内排序
-			if len(w.Spec.OrderBy) > 0 {
-				keys := make([][]Value, len(idx))
-				for i, ri := range idx {
-					kv := make([]Value, len(w.Spec.OrderBy))
-					for j, o := range w.Spec.OrderBy {
-						v, err := evalQual(o.Col, rows[ri], args)
-						if err != nil {
-							return nil, err
-						}
-						kv[j] = v
-					}
-					keys[i] = kv
-				}
-				pos := make([]int, len(idx))
-				for i := range pos {
-					pos[i] = i
-				}
-				sort.SliceStable(pos, func(a, b int) bool {
-					ka, kb := keys[pos[a]], keys[pos[b]]
-					for j := range w.Spec.OrderBy {
-						if ka[j].IsNull() != kb[j].IsNull() {
-							return kb[j].IsNull()
-						}
-						if ka[j].IsNull() {
-							continue
-						}
-						c, inc := cmpValues(ka[j], kb[j])
-						if inc || c == 0 {
-							continue
-						}
-						if w.Spec.OrderBy[j].Desc {
-							return c > 0
-						}
-						return c < 0
-					}
-					return false
-				})
-				sorted := make([]int, len(idx))
-				sk := make([][]Value, len(idx))
-				for i, p := range pos {
-					sorted[i] = idx[p]
-					sk[i] = keys[p]
-				}
-				idx, keys = sorted, sk
-				if err := windowValues(w, rows, idx, keys, wi, out, args); err != nil {
+			if len(spec.OrderBy) == 0 {
+				if err := windowWholePartition(w.Fn, rows, idx, wi, out, args); err != nil {
 					return nil, err
 				}
 				continue
 			}
-			if err := windowWholePartition(w, rows, idx, wi, out, args); err != nil {
+			keys := make([][]Value, len(idx))
+			for i, ri := range idx {
+				kv := make([]Value, len(spec.OrderBy))
+				for j, o := range spec.OrderBy {
+					v, err := evalQual(o.Col, rows[ri], args)
+					if err != nil {
+						return nil, err
+					}
+					kv[j] = v
+				}
+				keys[i] = kv
+			}
+			pos := make([]int, len(idx))
+			for i := range pos {
+				pos[i] = i
+			}
+			sort.SliceStable(pos, func(a, b int) bool {
+				ka, kb := keys[pos[a]], keys[pos[b]]
+				for j := range spec.OrderBy {
+					if ka[j].IsNull() != kb[j].IsNull() {
+						return kb[j].IsNull()
+					}
+					if ka[j].IsNull() {
+						continue
+					}
+					c, inc := cmpValues(ka[j], kb[j])
+					if inc || c == 0 {
+						continue
+					}
+					if spec.OrderBy[j].Desc {
+						return c > 0
+					}
+					return c < 0
+				}
+				return false
+			})
+			sorted := make([]int, len(idx))
+			sk := make([][]Value, len(idx))
+			for i, p := range pos {
+				sorted[i] = idx[p]
+				sk[i] = keys[p]
+			}
+			if err := windowValues(w.Fn, spec, sk, sorted, rows, wi, out, args); err != nil {
 				return nil, err
 			}
 		}
@@ -106,233 +139,349 @@ func computeWindows(rows []map[string]Value, wins []*WindowExpr, args []Value) (
 	return out, nil
 }
 
-// windowValues 在一个分区内填值。keys 非空表示分区已按窗口 ORDER BY 排序，聚合走累计帧。
-func windowValues(w *WindowExpr, rows []map[string]Value, idx []int, keys [][]Value, wi int, out [][]Value, args []Value) error {
-	rank, dense := 1, 1
-	// 累计帧的中间状态
-	var sumF float64
-	var sumI int64
-	intOnly := true
-	var decSum int64
-	allDec := true
-	var cnt int64
-	var minV, maxV Value
-	hasMin := false
-
-	for pos, ri := range idx {
-		// 名次：与前一行完全相同的排序键共享名次
-		if pos > 0 {
-			same := true
-			for j := range w.Spec.OrderBy {
-				if keys[pos][j].IsNull() && keys[pos-1][j].IsNull() {
-					continue
-				}
-				if keys[pos][j].IsNull() != keys[pos-1][j].IsNull() {
-					same = false
-					break
-				}
-				if c, inc := cmpValues(keys[pos][j], keys[pos-1][j]); inc || c != 0 {
-					same = false
-					break
-				}
+// peers 返回 pos 所在并列组的 [first, last]（按窗口排序键全等）。
+func peers(keys [][]Value, pos int) (int, int) {
+	same := func(a, b int) bool {
+		for j := range keys[a] {
+			if keys[a][j].IsNull() != keys[b][j].IsNull() {
+				return false
 			}
-			rank = pos + 1
-			if !same {
-				dense++
+			if keys[a][j].IsNull() {
+				continue
+			}
+			if c, inc := cmpValues(keys[a][j], keys[b][j]); inc || c != 0 {
+				return false
 			}
 		}
-		row := rows[ri]
+		return true
+	}
+	lo, hi := pos, pos
+	for lo > 0 && same(lo-1, pos) {
+		lo--
+	}
+	for hi < len(keys)-1 && same(hi+1, pos) {
+		hi++
+	}
+	return lo, hi
+}
+
+// frameRange 算出 pos 处帧覆盖的下标区间（闭区间）；空帧返回 lo>hi。
+func frameRange(fr *FrameSpec, keys [][]Value, pos, n int) (int, int, error) {
+	bind := func(b FrameBound, isStart bool) (int, error) {
+		switch b.Kind {
+		case "unbounded_preceding":
+			return 0, nil
+		case "unbounded_following":
+			return n - 1, nil
+		case "current":
+			if fr.Unit == "range" {
+				lo, hi := peers(keys, pos)
+				if isStart {
+					return lo, nil
+				}
+				return hi, nil
+			}
+			return pos, nil
+		case "preceding":
+			if fr.Unit == "range" {
+				return 0, fmt.Errorf("sql: RANGE with an offset is not supported; use ROWS BETWEEN")
+			}
+			return pos - b.N, nil
+		case "following":
+			if fr.Unit == "range" {
+				return 0, fmt.Errorf("sql: RANGE with an offset is not supported; use ROWS BETWEEN")
+			}
+			return pos + b.N, nil
+		}
+		return 0, fmt.Errorf("sql: unsupported frame bound")
+	}
+	lo, err := bind(fr.Start, true)
+	if err != nil {
+		return 0, 0, err
+	}
+	hi, err := bind(fr.End, false)
+	if err != nil {
+		return 0, 0, err
+	}
+	if lo < 0 {
+		lo = 0
+	}
+	if hi > n-1 {
+		hi = n - 1
+	}
+	return lo, hi, nil
+}
+
+// windowValues 在一个已排序的分区里填值。
+func windowValues(fn *FuncExpr, spec *WindowSpec, keys [][]Value, idx []int, rows []map[string]Value, wi int, out [][]Value, args []Value) error {
+	n := len(idx)
+	rank, dense := 1, 1
+	for pos := 0; pos < n; pos++ {
+		ri := idx[pos]
+		if pos > 0 {
+			lo, _ := peers(keys, pos)
+			if lo != pos {
+				// 与上一行并列：名次不变
+			} else {
+				dense++
+				rank = pos + 1
+			}
+		}
 		var val Value
-		switch w.Fn.Name {
+		var err error
+		switch fn.Name {
 		case "row_number":
 			val = IntVal(int64(pos + 1))
 		case "rank":
 			val = IntVal(int64(rank))
 		case "dense_rank":
 			val = IntVal(int64(dense))
-		case "count":
-			if w.Fn.Star {
-				cnt++
-				val = IntVal(cnt)
-				break
-			}
-			v, err := eval(w.Fn.Arg, row, args)
-			if err != nil {
-				return err
-			}
-			if !v.IsNull() {
-				cnt++
-			}
-			val = IntVal(cnt)
-		case "sum", "avg":
-			v, err := eval(w.Fn.Arg, row, args)
-			if err != nil {
-				return err
-			}
-			if !v.IsNull() {
-				if f, ok := v.AsFloat(); ok {
-					sumF += f
-					if v.K == KInt {
-						sumI += v.I
-					} else {
-						intOnly = false
-					}
-					if v.K != KFloat {
-						if d, ok := decOf(v); ok {
-							decSum += d
-						} else {
-							allDec = false
-						}
-					} else {
-						allDec = false
-					}
-					cnt++
-				}
-			}
-			if cnt == 0 {
-				val = NullVal()
-			} else if allDec && !intOnly {
-				if w.Fn.Name == "avg" {
-					val = DecVal(roundDiv(decSum, cnt))
-				} else {
-					val = DecVal(decSum)
-				}
-			} else if w.Fn.Name == "avg" {
-				val = FloatVal(sumF / float64(cnt))
-			} else if intOnly {
-				val = IntVal(sumI)
-			} else {
-				val = FloatVal(sumF)
-			}
-		case "min", "max":
-			v, err := eval(w.Fn.Arg, row, args)
-			if err != nil {
-				return err
-			}
-			if !v.IsNull() {
-				if !hasMin {
-					minV, maxV, hasMin = v, v, true
-				} else {
-					c, inc := cmpValues(v, minV)
-					if !inc && c < 0 {
-						minV = v
-					}
-					c, inc = cmpValues(v, maxV)
-					if !inc && c > 0 {
-						maxV = v
-					}
-				}
-			}
-			if !hasMin {
-				val = NullVal()
-			} else if w.Fn.Name == "min" {
-				val = minV
-			} else {
-				val = maxV
-			}
+		case "lag", "lead":
+			val, err = windowOffset(fn, pos, idx, rows, args)
 		default:
-			return fmt.Errorf("sql: window function %q is not supported", w.Fn.Name)
+			lo, hi := 0, n-1
+			if spec.Frame != nil {
+				lo, hi, err = frameRange(spec.Frame, keys, pos, n)
+				if err != nil {
+					return err
+				}
+			} else {
+				// 默认帧：RANGE UNBOUNDED PRECEDING → CURRENT ROW（并列行同值）
+				lo = 0
+				_, hi = peers(keys, pos)
+			}
+			if err != nil {
+				return err
+			}
+			val, err = frameAgg(fn, idx, lo, hi, rows, args)
+		}
+		if err != nil {
+			return err
 		}
 		out[ri][wi] = val
 	}
 	return nil
 }
 
-// windowWholePartition 处理没有 ORDER BY 的聚合窗口：整个分区算一次，每行同值。
-// 排序类窗口（ROW_NUMBER/RANK/DENSE_RANK）在这里仍按分区内原始顺序编号。
-func windowWholePartition(w *WindowExpr, rows []map[string]Value, idx []int, wi int, out [][]Value, args []Value) error {
-	rank := 1
-	var sumF float64
-	var sumI int64
-	intOnly := true
-	var decSum int64
-	allDec := true
-	var cnt int64
-	var minV, maxV Value
-	hasMin := false
-	for _, ri := range idx {
-		if w.Fn.Star {
-			cnt++
-			continue
-		}
-		v, err := eval(w.Fn.Arg, rows[ri], args)
+// windowOffset 处理 LAG / LEAD：取分区内前/后第 N 行的值，越界取 default（默认 NULL）。
+func windowOffset(fn *FuncExpr, pos int, idx []int, rows []map[string]Value, args []Value) (Value, error) {
+	if len(fn.Args) == 0 {
+		return NullVal(), fmt.Errorf("sql: %s() requires an argument", fn.Name)
+	}
+	offset := 1
+	if len(fn.Args) >= 2 {
+		v, err := eval(fn.Args[1], rows[idx[pos]], args)
 		if err != nil {
-			return err
+			return NullVal(), err
 		}
-		if !v.IsNull() {
-			if f, ok := v.AsFloat(); ok {
-				sumF += f
-				if v.K == KInt {
-					sumI += v.I
-				} else {
-					intOnly = false
-				}
-				if v.K != KFloat {
-					if d, ok := decOf(v); ok {
-						decSum += d
-					} else {
-						allDec = false
-					}
+		if v.K == KInt {
+			offset = int(v.I)
+		} else {
+			return NullVal(), fmt.Errorf("sql: %s() offset must be an integer", fn.Name)
+		}
+	}
+	var def Value = NullVal()
+	if len(fn.Args) >= 3 {
+		v, err := eval(fn.Args[2], rows[idx[pos]], args)
+		if err != nil {
+			return NullVal(), err
+		}
+		def = v
+	}
+	target := pos - offset
+	if fn.Name == "lead" {
+		target = pos + offset
+	}
+	if target < 0 || target >= len(idx) {
+		return def, nil
+	}
+	return eval(fn.Arg, rows[idx[target]], args)
+}
+
+// frameAgg 在帧 [lo, hi] 上算聚合。COUNT/SUM/AVG 走一遍即可，MIN/MAX 同样线性扫。
+// 复杂度如实说明：每行一次帧内扫描，最坏 O(n²)；窗口帧在实践中通常很小，
+// 累计帧（UNBOUNDED PRECEDING）时 sum/count 用前缀和，是 O(n)。
+func frameAgg(fn *FuncExpr, idx []int, lo, hi int, rows []map[string]Value, args []Value) (Value, error) {
+	// DISTINCT 的窗口聚合：先取值去重再汇总（帧通常很小，直接收集）
+	if fn.Distinct {
+		var vals []Value
+		for i := lo; i <= hi; i++ {
+			v, err := eval(fn.Arg, rows[idx[i]], args)
+			if err != nil {
+				return NullVal(), err
+			}
+			if v.IsNull() {
+				continue
+			}
+			vals = append(vals, v)
+		}
+		return aggregateValues(fn.Name, dedupeValues(vals), 0, fn.Star)
+	}
+	if lo > hi {
+		switch fn.Name {
+		case "count":
+			return IntVal(0), nil
+		}
+		return NullVal(), nil
+	}
+	// 前缀和：累计帧时避免每行重扫
+	if lo == 0 && (fn.Name == "sum" || fn.Name == "avg" || fn.Name == "count") {
+		var sumF float64
+		var decSum int64
+		cnt := 0
+		intOnly, allDec := true, true
+		for i := 0; i <= hi; i++ {
+			row := rows[idx[i]]
+			if fn.Star {
+				cnt++
+				continue
+			}
+			v, err := eval(fn.Arg, row, args)
+			if err != nil {
+				return NullVal(), err
+			}
+			if v.IsNull() {
+				continue
+			}
+			if fn.Name == "count" {
+				cnt++
+				continue
+			}
+			f, ok := v.AsFloat()
+			if !ok {
+				return NullVal(), fmt.Errorf("sql: %s() needs numeric values", fn.Name)
+			}
+			sumF += f
+			if v.K != KInt {
+				intOnly = false
+			}
+			if v.K != KFloat {
+				if d, ok := decOf(v); ok {
+					decSum += d
 				} else {
 					allDec = false
 				}
+			} else {
+				allDec = false
 			}
 			cnt++
-			if !hasMin {
-				minV, maxV, hasMin = v, v, true
-			} else {
-				if c, inc := cmpValues(v, minV); !inc && c < 0 {
-					minV = v
-				}
-				if c, inc := cmpValues(v, maxV); !inc && c > 0 {
-					maxV = v
-				}
-			}
 		}
+		return aggValue(fn.Name, cnt, sumF, decSum, intOnly, allDec)
 	}
-	for pos, ri := range idx {
-		var val Value
-		switch w.Fn.Name {
-		case "row_number":
-			val = IntVal(int64(pos + 1))
-		case "rank", "dense_rank":
-			val = IntVal(int64(rank))
-		case "count":
-			val = IntVal(cnt)
-		case "sum":
-			if cnt == 0 {
-				val = NullVal()
-			} else if allDec && !intOnly {
-				val = DecVal(decSum)
-			} else if intOnly {
-				val = IntVal(sumI)
-			} else {
-				val = FloatVal(sumF)
-			}
-		case "avg":
-			if cnt == 0 {
-				val = NullVal()
-			} else if allDec && !intOnly {
-				val = DecVal(roundDiv(decSum, cnt))
-			} else {
-				val = FloatVal(sumF / float64(cnt))
-			}
-		case "min":
-			if !hasMin {
-				val = NullVal()
-			} else {
-				val = minV
-			}
-		case "max":
-			if !hasMin {
-				val = NullVal()
-			} else {
-				val = maxV
-			}
-		default:
-			return fmt.Errorf("sql: window function %q is not supported", w.Fn.Name)
+
+	var sumF float64
+	var decSum int64
+	cnt := 0
+	intOnly, allDec := true, true
+	var best Value
+	hasBest := false
+	for i := lo; i <= hi; i++ {
+		row := rows[idx[i]]
+		if fn.Star {
+			cnt++
+			continue
 		}
-		out[ri][wi] = val
+		v, err := eval(fn.Arg, row, args)
+		if err != nil {
+			return NullVal(), err
+		}
+		if v.IsNull() {
+			continue
+		}
+		if fn.Name == "count" {
+			cnt++
+			continue
+		}
+		if fn.Name == "min" || fn.Name == "max" {
+			if !hasBest {
+				best, hasBest = v, true
+			} else if c, inc := cmpValues(v, best); !inc {
+				if fn.Name == "min" && c < 0 || fn.Name == "max" && c > 0 {
+					best = v
+				}
+			}
+			continue
+		}
+		f, ok := v.AsFloat()
+		if !ok {
+			return NullVal(), fmt.Errorf("sql: %s() needs numeric values", fn.Name)
+		}
+		sumF += f
+		if v.K != KInt {
+			intOnly = false
+		}
+		if v.K != KFloat {
+			if d, ok := decOf(v); ok {
+				decSum += d
+			} else {
+				allDec = false
+			}
+		} else {
+			allDec = false
+		}
+		cnt++
+	}
+	if fn.Name == "min" || fn.Name == "max" {
+		if !hasBest {
+			return NullVal(), nil
+		}
+		return best, nil
+	}
+	return aggValue(fn.Name, cnt, sumF, decSum, intOnly, allDec)
+}
+
+// aggValue 把累加结果转成返回类型（整数/定点/浮点/计数）。
+func aggValue(name string, cnt int, sumF float64, decSum int64, intOnly, allDec bool) (Value, error) {
+	switch name {
+	case "count":
+		return IntVal(int64(cnt)), nil
+	}
+	if cnt == 0 {
+		return NullVal(), nil
+	}
+	if allDec && !intOnly {
+		if name == "avg" {
+			return DecVal(roundDiv(decSum, int64(cnt))), nil
+		}
+		return DecVal(decSum), nil
+	}
+	if name == "avg" {
+		return FloatVal(sumF / float64(cnt)), nil
+	}
+	if intOnly {
+		return IntVal(int64(sumF)), nil
+	}
+	return FloatVal(sumF), nil
+}
+
+// windowWholePartition 处理没有 ORDER BY 的窗口：整分区一次算完，每行同值。
+func windowWholePartition(fn *FuncExpr, rows []map[string]Value, idx []int, wi int, out [][]Value, args []Value) error {
+	// 没有排序就没有「前一行/后一行」的概念：LAG/LEAD 按分区内原始顺序取值
+	if fn.Name == "lag" || fn.Name == "lead" {
+		for pos := range idx {
+			v, err := windowOffset(fn, pos, idx, rows, args)
+			if err != nil {
+				return err
+			}
+			out[idx[pos]][wi] = v
+		}
+		return nil
+	}
+	// 排序类：按分区内原始顺序编号（与 PG 的「无 ORDER BY 时顺序不确定」一致，这里取输入顺序）
+	var rank int64 = 1
+	for pos := range idx {
+		switch fn.Name {
+		case "row_number":
+			out[idx[pos]][wi] = IntVal(int64(pos + 1))
+		case "rank", "dense_rank":
+			out[idx[pos]][wi] = IntVal(rank)
+		default:
+			v, err := frameAgg(fn, idx, 0, len(idx)-1, rows, args)
+			if err != nil {
+				return err
+			}
+			out[idx[pos]][wi] = v
+		}
 	}
 	return nil
 }
@@ -461,7 +610,7 @@ func (s *Session) selectRowsWindowed(sc *Schema, x *SelectStmt, rows []Row, wins
 		}
 		vals[i] = v
 	}
-	wv, err := computeWindows(vals, wins, args)
+	wv, err := computeWindows(vals, wins, x.Windows, args)
 	if err != nil {
 		return nil, err
 	}

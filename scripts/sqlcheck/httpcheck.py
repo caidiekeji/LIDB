@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """LIDB 自家 SQL 通道的验收脚本：只用标准库，不需要任何数据库驱动。
 
-覆盖：建表/插入/查询/聚合/排序/类型、SHOW TABLES 与 DESCRIBE 自省、事务语义
-（HTTP 是单语句单事务，不承诺跨请求事务）、错误分类、只读 Key 的权限边界。
+覆盖：建表/插入/查询/聚合/排序/类型、SHOW TABLES 与 DESCRIBE 自省、错误分类、
+只读 Key 的权限边界；关系能力（CTE/UNION/关联子查询/窗口与帧/命名窗口/LAG-LEAD/
+RIGHT-FULL-CROSS/多列外键与级联/ALTER TABLE/唯一复合索引/代价优化器与 EXPLAIN）；
+以及会话事务（带 session 字段时 BEGIN/SAVEPOINT/ROLLBACK TO 跨请求有效）。
 
 用法：
   LIDB_ADDR=http://127.0.0.1:9712 LIDB_KEY=<admin key> python3 scripts/sqlcheck/httpcheck.py
@@ -29,11 +31,16 @@ def check(name, cond, detail=""):
         print(f"FAIL  {name}  {detail}")
 
 
-def sql(statement, params=None, key=None):
-    """返回 (结果字典, 错误信息)。HTTP 200 才有结果，其余都是错误。"""
+def sql(statement, params=None, key=None, session=None):
+    """返回 (结果字典, 错误信息)。HTTP 200 才有结果，其余都是错误。
+
+    session：同一会话名的多次调用共用一个连接级会话，事务/保存点才跨请求有效。
+    """
     body = {"sql": statement}
     if params is not None:
         body["params"] = params
+    if session:
+        body["session"] = session
     req = urllib.request.Request(
         ADDR + "/v2/sql",
         data=json.dumps(body).encode(),
@@ -52,8 +59,8 @@ def sql(statement, params=None, key=None):
         raise SystemExit(f"连不上 {ADDR}：{e}")
 
 
-def ok(name, statement, params=None):
-    res, err = sql(statement, params)
+def ok(name, statement, params=None, session=None):
+    res, err = sql(statement, params, session=session)
     check(name, err is None, err or "")
     return res
 
@@ -110,6 +117,96 @@ check("更新行数", r is not None and r.get("affected", 0) in (0, 1), str(r))
 r = ok("删除", "DELETE FROM sqlcheck_users WHERE id = 'n1'")
 check("删除后计数", ok("计数", "SELECT COUNT(*) FROM sqlcheck_users")["rows"][0][0] == 3)
 
+# ---- 关系能力：CTE / UNION / 子查询 / 窗口 / 外键 / ALTER ----
+ok("建部门表", "CREATE TABLE sqlcheck_dept (id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT)")
+ok("建员工表", "CREATE TABLE sqlcheck_emp (id TEXT PRIMARY KEY, name TEXT NOT NULL, dept_id TEXT, salary INT)")
+ok("插入部门", "INSERT INTO sqlcheck_dept (id,name,parent_id) VALUES ('d1','技术部',''),('d2','平台组','d1'),('d3','市场部','')")
+ok("插入员工", "INSERT INTO sqlcheck_emp (id,name,dept_id,salary) VALUES "
+   "('e1','张三','d1',30000),('e2','李四','d1',28000),('e3','王五','d2',26000),('e4','赵六','d3',20000)")
+
+r = ok("CTE", "WITH cnt AS (SELECT dept_id, COUNT(*) n FROM sqlcheck_emp GROUP BY dept_id) "
+     "SELECT c.dept_id, c.n FROM cnt c WHERE c.n >= 2 ORDER BY c.dept_id")
+check("CTE 结果", r and r["rows"] == [["d1", 2]], str(r and r["rows"]))
+
+r = ok("UNION", "SELECT dept_id FROM sqlcheck_emp UNION SELECT id FROM sqlcheck_dept")
+check("UNION 去重", r and len(r["rows"]) == len({x[0] for x in r["rows"]}), str(r and r["rows"]))
+
+r = ok("COUNT(DISTINCT)", "SELECT COUNT(DISTINCT dept_id) FROM sqlcheck_emp")
+check("COUNT(DISTINCT) 值", r and r["rows"][0][0] == 3, str(r and r["rows"]))
+
+r = ok("关联子查询", "SELECT e.name, (SELECT COUNT(*) FROM sqlcheck_emp x WHERE x.dept_id = e.dept_id) peers "
+     "FROM sqlcheck_emp e WHERE e.id = 'e1'")
+check("关联子查询按行求值", r and r["rows"][0][1] == 2, str(r and r["rows"]))
+
+r = ok("LAG/LEAD", "SELECT name, LAG(salary) OVER (PARTITION BY dept_id ORDER BY salary DESC) prev "
+     "FROM sqlcheck_emp WHERE dept_id = 'd1' ORDER BY salary DESC")
+check("LAG 首行为 NULL", r and r["rows"][0][1] is None and r["rows"][1][1] == 30000, str(r and r["rows"]))
+
+r = ok("命名窗口 + ROWS 帧", "SELECT name, SUM(salary) OVER w run FROM sqlcheck_emp "
+     "WHERE dept_id = 'd1' WINDOW w AS (PARTITION BY dept_id ORDER BY salary DESC "
+     "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) ORDER BY salary DESC")
+check("累计和", r and [x[1] for x in r["rows"]] == [30000, 58000], str(r and r["rows"]))
+
+r = ok("RIGHT JOIN", "SELECT d.name, e.name FROM sqlcheck_emp e RIGHT JOIN sqlcheck_dept d ON d.id = e.dept_id "
+     "WHERE d.id = 'd3'")
+check("RIGHT JOIN 保留右表", r and r["rows"] == [["市场部", "赵六"]], str(r and r["rows"]))
+
+r = ok("FULL JOIN", "SELECT d.id FROM sqlcheck_emp e FULL JOIN sqlcheck_dept d ON d.id = e.dept_id "
+     "WHERE e.id IS NULL ORDER BY d.id")
+check("FULL JOIN 补空行", r and r["rows"] == [], str(r and r["rows"]))
+
+r = ok("CROSS JOIN", "SELECT COUNT(*) FROM sqlcheck_dept a CROSS JOIN sqlcheck_dept b")
+check("CROSS JOIN 行数", r and r["rows"][0][0] == 9, str(r and r["rows"]))
+
+r = ok("EXPLAIN 带代价与顺序", "EXPLAIN SELECT e.name, d.name FROM sqlcheck_emp e JOIN sqlcheck_dept d ON d.id = e.dept_id")
+plan = "\n".join(x[0] for x in (r or {}).get("rows", []))
+check("EXPLAIN 含 JoinOrder/cost", "JoinOrder" in plan and "cost=" in plan, plan[:200])
+
+# 多列外键与级联
+ok("建租户表", "CREATE TABLE sqlcheck_acc (id TEXT PRIMARY KEY, tenant TEXT NOT NULL)")
+ok("唯一复合索引", "CREATE UNIQUE INDEX sqlcheck_acc_t ON sqlcheck_acc (tenant, id)")
+ok("建子表（级联）", "CREATE TABLE sqlcheck_post (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, acc TEXT NOT NULL, "
+   "CONSTRAINT sqlcheck_post_fk FOREIGN KEY (tenant, acc) REFERENCES sqlcheck_acc (tenant, id) ON DELETE CASCADE)")
+ok("插入租户", "INSERT INTO sqlcheck_acc (id,tenant) VALUES ('a1','t1')")
+ok("插入子行", "INSERT INTO sqlcheck_post (id,tenant,acc) VALUES ('p1','t1','a1')")
+_, err = sql("INSERT INTO sqlcheck_post (id,tenant,acc) VALUES ('p2','t2','a1')")
+check("复合外键不匹配被拒", err is not None and "foreign key" in err, str(err))
+_, err = sql("INSERT INTO sqlcheck_acc (id,tenant) VALUES ('a1','t9')")
+check("唯一复合索引生效", err is not None and "unique" in err, str(err))
+r = ok("级联删除", "DELETE FROM sqlcheck_acc WHERE id = 'a1'")
+r = ok("级联后子表为空", "SELECT COUNT(*) FROM sqlcheck_post")
+check("CASCADE 删掉了子行", r and r["rows"][0][0] == 0, str(r and r["rows"]))
+
+# ALTER TABLE
+ok("加列带默认值", "ALTER TABLE sqlcheck_emp ADD COLUMN level INT DEFAULT 1 NOT NULL")
+r = ok("存量行已回填默认值", "SELECT level FROM sqlcheck_emp WHERE id = 'e1'")
+check("DEFAULT 回填", r and r["rows"][0][0] == 1, str(r and r["rows"]))
+ok("改列名", "ALTER TABLE sqlcheck_emp RENAME COLUMN salary TO pay")
+r = ok("改列名后仍可查", "SELECT pay FROM sqlcheck_emp WHERE id = 'e1'")
+check("RENAME 生效", r and r["rows"][0][0] == 30000, str(r and r["rows"]))
+ok("删列", "ALTER TABLE sqlcheck_emp DROP COLUMN level")
+_, err = sql("SELECT level FROM sqlcheck_emp")
+check("删列后不可查", err is not None, str(err))
+_, err = sql("ALTER TABLE sqlcheck_emp DROP COLUMN id")
+check("删主键列被拒", err is not None and "primary key" in err, str(err))
+
+# ---- 会话事务与保存点 ----
+_, err = sql("BEGIN")
+check("无 session 的 BEGIN 被拒", err is not None and "session" in err, str(err))
+ok("会话 BEGIN", "BEGIN", session="sqlcheck-tx")
+ok("会话写入 A", "INSERT INTO sqlcheck_dept (id,name,parent_id) VALUES ('t1','临时A','')", session="sqlcheck-tx")
+ok("会话 SAVEPOINT", "SAVEPOINT sp1", session="sqlcheck-tx")
+ok("会话写入 B", "INSERT INTO sqlcheck_dept (id,name,parent_id) VALUES ('t2','临时B','')", session="sqlcheck-tx")
+ok("会话 ROLLBACK TO", "ROLLBACK TO SAVEPOINT sp1", session="sqlcheck-tx")
+ok("会话 COMMIT", "COMMIT", session="sqlcheck-tx")
+r = ok("保存点回滚生效", "SELECT id FROM sqlcheck_dept WHERE id IN ('t1','t2') ORDER BY id")
+check("只留下保存点之前的那行", r and r["rows"] == [["t1"]], str(r and r["rows"]))
+ok("再开事务", "BEGIN", session="sqlcheck-tx2")
+ok("写入 C", "INSERT INTO sqlcheck_dept (id,name,parent_id) VALUES ('t3','临时C','')", session="sqlcheck-tx2")
+ok("整体回滚", "ROLLBACK", session="sqlcheck-tx2")
+r = ok("回滚后不残留", "SELECT COUNT(*) FROM sqlcheck_dept WHERE id = 't3'")
+check("ROLLBACK 生效", r and r["rows"][0][0] == 0, str(r and r["rows"]))
+
 # ---- 只读 Key 不能写 ----
 if READ_KEY:
     _, err = sql("INSERT INTO sqlcheck_users (id) VALUES ('ro')", key=READ_KEY)
@@ -119,6 +216,8 @@ if READ_KEY:
 else:
     print("SKIP  只读 Key 用例（未设置 LIDB_READ_KEY）")
 
+for t in ["sqlcheck_post", "sqlcheck_acc", "sqlcheck_emp", "sqlcheck_dept"]:
+    ok("清理 " + t, "DROP TABLE " + t)
 ok("清理", "DROP TABLE sqlcheck_users")
 print(f"\n{passed} 项通过，{failed} 项失败")
 raise SystemExit(1 if failed else 0)

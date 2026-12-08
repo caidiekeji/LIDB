@@ -97,7 +97,60 @@ func (s *Session) validateConstraints(sc *Schema, vals map[string]Value, selfID 
 			return fmt.Errorf("sql: duplicate key value violates unique constraint %q", uniqueName(sc.Table, c.Name))
 		}
 	}
+
+	// UNIQUE（复合）：整组值唯一，任一列为 NULL 时按 SQL 标准跳过
+	for _, group := range sc.UniqueIdx {
+		key, ok := compositeValue(vals, group)
+		if !ok {
+			continue
+		}
+		dup, err := s.compositeUniqueConflict(sc, group, key, selfID)
+		if err != nil {
+			return err
+		}
+		if dup {
+			return fmt.Errorf("sql: duplicate key value violates unique constraint %q", sc.Table+"_"+strings.Join(group, "_")+"_key")
+		}
+	}
 	return nil
+}
+
+// compositeUniqueConflict 判断复合唯一索引上是否已有同键行（排除 selfID）。
+func (s *Session) compositeUniqueConflict(sc *Schema, group []string, key, selfID string) (bool, error) {
+	if s.tx != nil {
+		for _, w := range s.tx.writes {
+			if w.table != sc.Table || w.op.Del || w.op.ID == selfID {
+				continue
+			}
+			vals := docValues(w.op.Doc)
+			if k, ok := compositeValue(vals, group); ok && k == key {
+				return true, nil
+			}
+		}
+	}
+	rows, err := s.scanByField(sc.Table, compositeField(group), TextVal(key))
+	if err != nil {
+		// 索引不可用时退化为全表检查：不能因为索引缺失就放过重复
+		all, serr := s.scanAll(sc.Table, nil, nil, false)
+		if serr != nil {
+			return false, serr
+		}
+		for _, r := range all {
+			if r.ID == selfID {
+				continue
+			}
+			if k, ok := compositeValue(sc.typedVals(r.Doc), group); ok && k == key {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	for _, r := range rows {
+		if r.ID != selfID {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // uniqueConflict 判断某列上是否已存在同值行（排除 selfID）。索引可用时走索引，否则全表扫。

@@ -10,7 +10,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-VERSION="${VERSION:-0.9.0}"
+VERSION="${VERSION:-$(cat VERSION 2>/dev/null || echo 0.0.0)}"
 OUT="dist"
 LDFLAGS="-s -w -X main.Version=${VERSION}"
 
@@ -55,6 +55,7 @@ for t in $targets; do
   # 管理台是静态文件，各平台共用同一份
   cp -r web "$dir/web"
   cp USAGE.md "$dir/USAGE.md" 2>/dev/null || true
+  cp LICENSE "$dir/LICENSE" 2>/dev/null || true
 
   if [ "$os" = "windows" ]; then
     python3 - "$dir" "$OUT/$name.zip" <<'PY'

@@ -10,15 +10,17 @@ type (
 		IfNotEx map[string]ColDef // 按列名索引，保持声明顺序用 Cols
 		Cols    []ColDef
 		Primary string
+		FKs     []FKDef // 表级外键（支持多列）
 	}
 	DropTableStmt struct {
 		Name     string
 		IfExists bool
 	}
 	CreateIndexStmt struct {
-		Name  string
-		Table string
-		Cols  []string
+		Name   string
+		Table  string
+		Cols   []string
+		Unique bool // CREATE UNIQUE INDEX：写入时强制唯一
 	}
 	InsertStmt struct {
 		Table string
@@ -38,23 +40,70 @@ type (
 		Distinct bool
 		Items    []SelectItem
 		Table    string
-		FromSub  *SelectStmt // 派生表：FROM (SELECT ...) x，此时 Table/Alias 存别名
-		Alias    string      // 基表别名
-		Joins    []Join      // 左深连接链，按书写顺序
+		FromSub  Stmt   // 派生表：FROM (SELECT ...) x，此时 Table/Alias 存别名；也可能是 UNION
+		Alias    string // 基表别名
+		Joins    []Join // 左深连接链，按书写顺序
 		Where    Expr
 		GroupBy  []string
 		Having   Expr // 分组后的过滤，表达式里可含聚合
 		OrderBy  []OrderKey
 		Limit    int // -1 表示未指定
 		Offset   int
+		// Windows 是 WINDOW 子句里定义的命名窗口：OVER w 按名字取这里的定义。
+		Windows map[string]*WindowSpec
 	}
 
-	// Join 是一条连接子句。目前只支持等值连接：ON 必须是若干「列 = 列」用 AND 串起来。
+	// Join 是一条连接子句。ON 必须是若干「列 = 列」用 AND 串起来（CROSS 没有 ON）。
 	Join struct {
 		Table string
 		Alias string
 		Left  bool // LEFT [OUTER] JOIN
+		Right bool // RIGHT [OUTER] JOIN
+		Full  bool // FULL [OUTER] JOIN
+		Cross bool // CROSS JOIN：笛卡尔积，没有 ON
+		Sub   Stmt // 连接的是派生表/UNION 时，这里存子查询
 		On    Expr
+	}
+
+	// UnionStmt 是集合运算：SELECT ... UNION [ALL] SELECT ...，可继续链式书写。
+	// Parts 至少两段；All[i] 表示 Parts[i] 与 Parts[i+1] 之间是不是 UNION ALL。
+	UnionStmt struct {
+		Parts   []Stmt
+		All     []bool
+		OrderBy []OrderKey
+		Limit   int
+		Offset  int
+	}
+
+	// CTE 是 WITH 子句里的一条公共表表达式。
+	CTE struct {
+		Name string
+		Cols []string // 可选的列名列表：WITH t(a, b) AS (...)
+		Sel  Stmt
+	}
+	// WithStmt 是 WITH ... 前缀 + 主体语句（SELECT 或集合运算）。
+	WithStmt struct {
+		Recursive bool
+		CTEs      []CTE
+		Body      Stmt
+	}
+
+	// AlterStmt 是 ALTER TABLE：本子集只支持增删改列与改表名。
+	// Action 取值：add_column / drop_column / rename_column / rename_table。
+	AlterStmt struct {
+		Table    string
+		Action   string
+		Col      ColDef
+		OldName  string
+		NewName  string
+		IfExists bool
+	}
+
+	// SavepointStmt 对应 SAVEPOINT / RELEASE SAVEPOINT / ROLLBACK TO SAVEPOINT。
+	// Kind 取值：save / release / rollback。
+	SavepointStmt struct {
+		Kind string
+		Name string
 	}
 	BeginStmt    struct{}
 	CommitStmt   struct{}
@@ -74,12 +123,23 @@ type (
 )
 
 type ColDef struct {
-	Name    string
-	Type    string // 归一化后的类型名：int / float / text / bool / json
-	NotNull bool
-	Unique  bool
-	Check   string // 列级 CHECK 的原文（表达式序列化后落盘，写入时重新解析求值）
-	Ref     string // 外键：引用的 "表.列"，空表示没有外键
+	Name     string
+	Type     string // 归一化后的类型名：int / float / text / decimal / date / timestamp / bool / json
+	NotNull  bool
+	Unique   bool
+	Check    string // 列级 CHECK 的原文（表达式序列化后落盘，写入时重新解析求值）
+	Default  string // 列级 DEFAULT 的原文；INSERT 缺这一列时按它补值，ALTER ADD COLUMN 时回填存量行
+	Ref      string // 列级外键：引用的 "表.列"，空表示没有外键
+	OnDelete string // 列级外键的删除动作：restrict（默认）/ cascade / set_null
+}
+
+// FKDef 是表级外键（支持多列）。OnDelete 取值 restrict / cascade / set_null。
+type FKDef struct {
+	Name     string   `json:"name"`
+	Cols     []string `json:"cols"`
+	RefTable string   `json:"refTable"`
+	RefCols  []string `json:"refCols"`
+	OnDelete string   `json:"onDelete,omitempty"`
 }
 
 type Assign struct {
@@ -114,6 +174,10 @@ func (*DescribeStmt) stmt()    {}
 func (*NoopStmt) stmt()        {}
 func (*AnalyzeStmt) stmt()     {}
 func (*ExplainStmt) stmt()     {}
+func (*UnionStmt) stmt()       {}
+func (*WithStmt) stmt()        {}
+func (*AlterStmt) stmt()       {}
+func (*SavepointStmt) stmt()   {}
 
 // 表达式
 type (
@@ -147,17 +211,35 @@ type (
 		Not bool
 	}
 	FuncExpr struct {
-		Name   string // count / sum / avg / min / max，或 Scalar 为真时的内置标量函数
-		Arg    Expr   // COUNT(*) 时为 nil
-		Star   bool
-		Scalar bool // 标量函数（version/now/current_schema 等）
+		Name     string // count / sum / avg / min / max / lag / lead，或 Scalar 为真时的内置标量函数
+		Arg      Expr   // 第一个参数；COUNT(*) 时为 nil
+		Args     []Expr // 全部参数（LAG/LEAD 的 offset、default 也在这里）
+		Star     bool
+		Distinct bool // COUNT(DISTINCT x) / SUM(DISTINCT x)
+		Scalar   bool // 标量函数（version/now/current_schema 等）
 	}
 	// SubqueryExpr 是表达式位置上的 (SELECT ...)，标量语义：取一行一列。
-	SubqueryExpr struct{ Sel *SelectStmt }
+	SubqueryExpr struct{ Sel Stmt }
 	// ExistsExpr 是 EXISTS (SELECT ...)。
 	ExistsExpr struct {
-		Sel *SelectStmt
+		Sel Stmt
 		Not bool
+	}
+	// BoundInExpr 是已经物化好的 IN (SELECT ...)：Rows 是子查询的结果集。
+	// 用节点而不是「拼成一串字面量」的原因：子查询返回几万行时，拼 AST 会把内存打爆。
+	BoundInExpr struct {
+		X    Expr
+		Rows [][]Value
+		Not  bool
+	}
+	// ClosureExpr 是「关联子查询」的运行时载体：内层引用了外层列，只能逐行求值。
+	// 解析/改写阶段把关联子查询包成它，eval 时按当前行调用 Fn 拿到值。
+	// 之所以做成闭包而不是在执行器里特判，是为了让所有已经支持三值逻辑/IN/BETWEEN 的
+	// 求值路径原样复用，不会出现「关联子查询在 HAVING 里就失效」这类漏洞。
+	ClosureExpr struct {
+		Fn    func(row map[string]Value) (Value, error)
+		Text  string     // 原文，供 EXPLAIN 打印
+		Outer []*ColExpr // 捕获的外层列：谓词下推与合法性检查必须能看到它们
 	}
 	// WindowExpr 是 fn(...) OVER (PARTITION BY ... ORDER BY ...)。
 	WindowExpr struct {
@@ -165,8 +247,23 @@ type (
 		Spec *WindowSpec
 	}
 	WindowSpec struct {
+		Name        string // 命名窗口引用：OVER w
 		PartitionBy []string
 		OrderBy     []OrderKey
+		Frame       *FrameSpec // nil 表示默认帧
+	}
+
+	// FrameSpec 是窗口帧定义：ROWS|RANGE BETWEEN start AND end。
+	FrameSpec struct {
+		Unit  string // rows / range
+		Start FrameBound
+		End   FrameBound
+	}
+	// FrameBound 是帧的一个端点。Kind 取值：
+	// unbounded_preceding / preceding / current / following / unbounded_following。
+	FrameBound struct {
+		Kind string
+		N    int
 	}
 )
 
@@ -182,6 +279,8 @@ func (*FuncExpr) expr()     {}
 func (*SubqueryExpr) expr() {}
 func (*ExistsExpr) expr()   {}
 func (*WindowExpr) expr()   {}
+func (*ClosureExpr) expr()  {}
+func (*BoundInExpr) expr()  {}
 
 // AggName 判断函数名是否是聚合函数，解析阶段用它校验位置是否合法。
 func AggName(name string) bool {
@@ -205,10 +304,11 @@ var ScalarFuncs = map[string]bool{
 }
 
 // WindowName 判断函数能否当窗口函数用。窗口聚合只支持这几个，
-// 排序类窗口（ROW_NUMBER / RANK / DENSE_RANK）按 PARTITION BY + ORDER BY 编号。
+// 排序类窗口（ROW_NUMBER / RANK / DENSE_RANK）按 PARTITION BY + ORDER BY 编号，
+// LAG/LEAD 取分区内前/后第 N 行的值。
 func WindowName(name string) bool {
 	switch name {
-	case "row_number", "rank", "dense_rank", "count", "sum", "avg", "min", "max":
+	case "row_number", "rank", "dense_rank", "count", "sum", "avg", "min", "max", "lag", "lead":
 		return true
 	}
 	return false

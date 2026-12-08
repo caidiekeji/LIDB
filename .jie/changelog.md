@@ -1,3 +1,12 @@
+2026-12-09 0.13.0 连接顺序真优化：新增 `internal/sqlcore/joinplan.go`——把 WHERE 拆成合取项、按引用表算可达边，`n ≤ 8` 用子集 DP 枚举连接顺序，代价模型是「行处理次数」（全表扫=行数、主键点查=1/行、索引等值、哈希建表+探测+输出，选择率取两侧 distinct 倒数较大者，无统计按 1000 行/10%）；>8 表退回书写顺序；含外连接时锁书写顺序。EXPLAIN 增 JoinOrder + cost + 三种说明（已重排/已最优/外连接保持）
+2026-12-09 0.13.0 CTE 与集合操作：`WITH a AS (...), b AS (...) …` 物化成会话内临时表（被引用两次只算一次、可链式引用、可再 JOIN；`WITH RECURSIVE` 与 CTE 上做 DML 明确报错）；`UNION` / `UNION ALL` 统一入口 `runQuery`，列数校验、链上出现一次非 ALL 就整体去重、末尾 ORDER BY 支持列名与序号
+2026-12-09 0.13.0 关联子查询：新增 `correlate.go`，内层引用外层列时包成闭包，逐行把外层列绑成常量后走正常执行器，按外层键值缓存；`ClosureExpr.Outer` 让谓词下推看得到外层依赖。修掉「内外层同名列被一起替换成常量」的真 bug（`x.dept_id = e.dept_id` 曾整体变成 `'d1'='d1'`，结果是全表计数）——现在只替换外层那一侧
+2026-12-09 0.13.0 窗口函数补全：命名窗口 `WINDOW w AS (...)` + `OVER w`（未定义报错）、`ROWS` 帧全支持、`RANGE` 帧（无偏移边界，带偏移明确报错）、`LAG/LEAD`（含 offset 与 default）、`COUNT(DISTINCT)`；累计帧改前缀和 O(n)，`peers` 处理并列组
+2026-12-09 0.13.0 连接与约束：`RIGHT` / `FULL` / `CROSS JOIN`（哈希路径用 matched[] 补未匹配行，CROSS 有行数保护）；表级多列外键 `FOREIGN KEY (a,b) REFERENCES t(x,y)`，`ON DELETE RESTRICT / CASCADE / SET NULL` 沿外键图递归传播（深度上限 32 防环，改父键也传播）；`CREATE UNIQUE INDEX` 单列/复合都真判重（存量校验 + 写入强制），复合唯一索引用 `Schema.UniqueIdx`
+2026-12-09 0.13.0 ALTER TABLE：ADD / DROP / RENAME COLUMN、RENAME TO；`DEFAULT` 补齐（INSERT 缺列按默认值补、ALTER ADD COLUMN 回填存量行）；删主键列/索引列/被外键引用列/被 CHECK 引用列明确拒绝，表非空加 NOT NULL 无默认值拒绝
+2026-12-09 0.13.0 保存点与会话事务：`SAVEPOINT / RELEASE / ROLLBACK TO SAVEPOINT` 落进写缓冲；`/v2/sql` 新增 `session` 字段——同一会话名跨请求共用一个连接级会话，事务与保存点才真的有效，空闲 2 分钟回收并回滚；不带 session 时发 BEGIN 直接报错（原先会回一个 BEGIN 却什么都没开，属于谎报）
+2026-12-09 0.13.0 修 4 个真 bug：① 每行 TTL 点查导致全表 COUNT 1.68s → 先探 TTL 再逐行检查 + 引擎按前缀数键 + 多分片并行求和，12 万行降到 42–59ms；② 外连接把 WHERE 谓词下推到基础扫描，`FULL JOIN … WHERE e.id IS NULL` 会漏掉所有被补空的行 → 含外连接时谓词一律放到连接之后；③ 空串连接键直接打到引擎报 `bad table or id` → 当匹配不到处理；④ JOIN+GROUP BY 的 `ORDER BY t.col` 被拒（`p.name` 认不出来）→ 先剥限定名再比，限定名必须是本查询的表
+2026-12-09 0.13.0 许可与发布口径：加 Apache-2.0 LICENSE（专利授权 + 商标条款，比 MIT 更适合被嵌入的存储层）；release.sh 修 `os` 变量截取与默认版本号（改读 VERSION 文件），包内附 LICENSE；httpcheck 从 35 项扩到 94 项（CTE/UNION/关联子查询/窗口帧/命名窗口/LAG/外连接/CROSS/多列外键级联/唯一复合索引/ALTER/会话事务/EXPLAIN 代价）
 2026-12-09 0.12.0 关系能力补齐：JOIN（INNER/LEFT、多表、谓词分阶段下推）、非关联子查询（IN/EXISTS/标量）、派生表、窗口函数（ROW_NUMBER/RANK/DENSE_RANK + 聚合窗口含累计帧）、HAVING、多列（复合）索引（派生字段 + 单字段索引，超长键写入即报错）
 2026-12-09 0.12.0 约束真正强制：NOT NULL / UNIQUE（唯一列自动建索引、事务内也判重）/ CHECK（按行求值）/ REFERENCES 外键（RESTRICT，删父行与改被引用键都反查子表）；DESCRIBE 增 constraints 列（PRI/UNI/NN/CHECK/FK->t.c）
 2026-12-09 0.12.0 类型系统：DECIMAL 变定点（1e6 标度，加减乘除与 SUM/AVG 精确，文档以定点串落盘、读回按列类型还原，避免 float64 末位误差）；DATE/TIMESTAMP 真校验并规范成 ISO（2026-02-30 直接报错）

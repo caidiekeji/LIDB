@@ -47,12 +47,23 @@ func TestScalarSubquery(t *testing.T) {
 	checkRows(t, r2, "4")
 }
 
-func TestCorrelatedSubqueryRejected(t *testing.T) {
+func TestCorrelatedSubquery(t *testing.T) {
 	s := winFixture(t)
-	err := execErr(t, s, `SELECT name FROM emps e WHERE EXISTS (SELECT id FROM orders o WHERE o.emp_id = e.id)`)
-	if err == nil {
-		t.Fatal("correlated subquery must be rejected explicitly")
-	}
+	// 有订单的员工
+	r := mustExec(t, s, `SELECT e.name FROM emps e WHERE EXISTS (SELECT id FROM orders o WHERE o.emp_id = e.id) ORDER BY e.name`)
+	checkRows(t, r, "张三", "李四", "王五")
+
+	// 没有订单的员工
+	r2 := mustExec(t, s, `SELECT e.name FROM emps e WHERE NOT EXISTS (SELECT id FROM orders o WHERE o.emp_id = e.id)`)
+	checkRows(t, r2, "赵六")
+
+	// 关联标量子查询：每个员工自己的订单总额
+	r3 := mustExec(t, s, `SELECT e.name, (SELECT SUM(o.amount) FROM orders o WHERE o.emp_id = e.id) AS total FROM emps e ORDER BY e.name`)
+	checkRows(t, r3, "张三|300", "李四|300", "王五|400", "赵六|NULL")
+
+	// 关联 IN：金额大于该员工平均订单额的订单数
+	r4 := mustExec(t, s, `SELECT e.name FROM emps e WHERE (SELECT COUNT(*) FROM orders o WHERE o.emp_id = e.id) >= 2`)
+	checkRows(t, r4, "张三")
 }
 
 func TestDerivedTable(t *testing.T) {
@@ -108,4 +119,24 @@ func TestHaving(t *testing.T) {
 	// 连接上的 HAVING
 	r = mustExec(t, s, `SELECT d.name, COUNT(*) AS n FROM emps e JOIN depts d ON e.dept_id = d.id GROUP BY d.name HAVING COUNT(*) > 1`)
 	checkRows(t, r, "技术部|2")
+}
+
+// 内外层同名列：绑定外层列时不能把内层同名列一起换成常量。
+func TestCorrelatedSubquerySameColumnName(t *testing.T) {
+	s := winFixture(t)
+	r := mustExec(t, s, `SELECT e.name, (SELECT COUNT(*) FROM emps x WHERE x.dept_id = e.dept_id) AS peers FROM emps e ORDER BY e.name`)
+	names := map[string]string{}
+	for _, row := range r.Rows {
+		names[row[0].Text()] = row[1].Text()
+	}
+	if names["张三"] != "2" || names["赵六"] != "1" {
+		t.Fatalf("peers = %v, want 张三=2 赵六=1", names)
+	}
+	// 内层不带限定名的自有列也不能被外层值顶掉
+	r2 := mustExec(t, s, `SELECT e.name, (SELECT COUNT(*) FROM orders WHERE emp_id = e.id) AS n FROM emps e ORDER BY e.name`)
+	for _, row := range r2.Rows {
+		if row[0].Text() == "赵六" && row[1].Text() != "0" {
+			t.Fatalf("赵六 orders = %v, want 0", row[1])
+		}
+	}
 }

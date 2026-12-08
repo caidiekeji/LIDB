@@ -151,6 +151,32 @@ func eval(e Expr, row map[string]Value, args []Value) (Value, error) {
 			return NullVal(), nil
 		}
 		return BoolVal(x.Not), nil
+	case *BoundInExpr:
+		v, err := eval(x.X, row, args)
+		if err != nil {
+			return NullVal(), err
+		}
+		if v.IsNull() {
+			return NullVal(), nil
+		}
+		sawNull := false
+		for _, r := range x.Rows {
+			if len(r) == 0 {
+				continue
+			}
+			rv := r[0]
+			if rv.IsNull() {
+				sawNull = true
+				continue
+			}
+			if c, inc := cmpValues(v, rv); !inc && c == 0 {
+				return BoolVal(!x.Not), nil
+			}
+		}
+		if sawNull {
+			return NullVal(), nil
+		}
+		return BoolVal(x.Not), nil
 	case *BetweenExpr:
 		v, err := eval(x.X, row, args)
 		if err != nil {
@@ -192,6 +218,11 @@ func eval(e Expr, row map[string]Value, args []Value) (Value, error) {
 			return evalScalar(x.Name, x.Arg, row, args)
 		}
 		return NullVal(), fmt.Errorf("sql: aggregate %s() is not allowed here", x.Name)
+	case *ClosureExpr:
+		if x.Fn == nil {
+			return NullVal(), nil
+		}
+		return x.Fn(row)
 	}
 	return NullVal(), fmt.Errorf("sql: cannot evaluate expression")
 }
@@ -643,103 +674,114 @@ func evalGroupBool(e Expr, rows []Row, sc *Schema, first map[string]Value, args 
 	return t, known, nil
 }
 
-// evalAgg 在分组内计算聚合。COUNT/SUM/AVG 对 NULL 的处理遵循 SQL 标准（忽略 NULL）。
+// evalAgg 在分组内计算聚合。COUNT/SUM/AVG 对 NULL 的处理遵循 SQL 标准（忽略 NULL），
+// 带 DISTINCT 时先按值去重再聚合。
 func evalAgg(e Expr, rows []Row, sc *Schema) (Value, error) {
 	switch x := e.(type) {
 	case *FuncExpr:
-		switch x.Name {
-		case "count":
-			if x.Star {
-				return IntVal(int64(len(rows))), nil
+		if x.Name == "count" && x.Star {
+			return IntVal(int64(len(rows))), nil
+		}
+		vals := make([]Value, 0, len(rows))
+		for _, r := range rows {
+			v, err := eval(x.Arg, sc.typedVals(r.Doc), nil)
+			if err != nil {
+				return NullVal(), err
 			}
-			var n int64
-			for _, r := range rows {
-				v, err := eval(x.Arg, sc.typedVals(r.Doc), nil)
-				if err != nil {
-					return NullVal(), err
-				}
-				if !v.IsNull() {
-					n++
-				}
+			if v.IsNull() {
+				continue
 			}
-			return IntVal(n), nil
-		case "sum", "avg":
-			var sum float64
-			var decSum int64
-			var n int64
-			allInt, allDec := true, true
-			for _, r := range rows {
-				v, err := eval(x.Arg, sc.typedVals(r.Doc), nil)
-				if err != nil {
-					return NullVal(), err
-				}
-				if v.IsNull() {
-					continue
-				}
-				f, ok := v.AsFloat()
-				if !ok {
-					return NullVal(), fmt.Errorf("sql: %s() needs numeric values", x.Name)
-				}
-				if v.K != KInt {
-					allInt = false
-				}
-				// 定点列求和走定点累加，避免 float64 末位误差累积
-				if v.K != KFloat {
-					if d, ok := decOf(v); ok {
-						decSum += d
-					} else {
-						allDec = false
-					}
+			vals = append(vals, v)
+		}
+		if x.Distinct {
+			vals = dedupeValues(vals)
+		}
+		return aggregateValues(x.Name, vals, len(rows), x.Star)
+	}
+	return NullVal(), fmt.Errorf("sql: aggregate expression is not supported")
+}
+
+// dedupeValues 按值的 JSON 表示去重，保留首次出现的顺序（DISTINCT 用）。
+func dedupeValues(vals []Value) []Value {
+	seen := make(map[string]struct{}, len(vals))
+	out := vals[:0]
+	for _, v := range vals {
+		k := string(v.JSON())
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, v)
+	}
+	return out
+}
+
+// aggregateValues 把一组非 NULL 值汇总成一个结果。total 是分组原始行数（COUNT(*) 用）。
+// 数值类型按「全整数→整数、含定点且无浮点→定点、否则浮点」处理，保证金额不丢精度。
+func aggregateValues(name string, vals []Value, total int, star bool) (Value, error) {
+	switch name {
+	case "count":
+		if star {
+			return IntVal(int64(total)), nil
+		}
+		return IntVal(int64(len(vals))), nil
+	case "sum", "avg":
+		if len(vals) == 0 {
+			return NullVal(), nil
+		}
+		var sumF float64
+		var sumI int64
+		var decSum int64
+		intOnly, allDec := true, true
+		for _, v := range vals {
+			f, ok := v.AsFloat()
+			if !ok {
+				return NullVal(), fmt.Errorf("sql: %s() needs numeric values", name)
+			}
+			sumF += f
+			if v.K == KInt {
+				sumI += v.I
+			} else {
+				intOnly = false
+			}
+			if v.K != KFloat {
+				if d, ok := decOf(v); ok {
+					decSum += d
 				} else {
 					allDec = false
 				}
-				sum += f
-				n++
+			} else {
+				allDec = false
 			}
-			if n == 0 {
-				return NullVal(), nil
-			}
-			if x.Name == "sum" {
-				if allDec && !allInt {
-					return DecVal(decSum), nil
-				}
-				if allInt {
-					return IntVal(int64(sum)), nil
-				}
-				return FloatVal(sum), nil
-			}
-			if allDec && !allInt {
-				return DecVal(roundDiv(decSum, n)), nil
-			}
-			return FloatVal(sum / float64(n)), nil
-		default: // min / max
-			var best Value
-			found := false
-			for _, r := range rows {
-				v, err := eval(x.Arg, sc.typedVals(r.Doc), nil)
-				if err != nil {
-					return NullVal(), err
-				}
-				if v.IsNull() {
-					continue
-				}
-				if !found {
-					best, found = v, true
-					continue
-				}
-				c, inc := cmpValues(v, best)
-				if inc {
-					continue
-				}
-				if (x.Name == "min" && c < 0) || (x.Name == "max" && c > 0) {
-					best = v
-				}
-			}
-			if !found {
-				return NullVal(), nil
-			}
-			return best, nil
 		}
+		if allDec && !intOnly {
+			if name == "avg" {
+				return DecVal(roundDiv(decSum, int64(len(vals)))), nil
+			}
+			return DecVal(decSum), nil
+		}
+		if name == "avg" {
+			return FloatVal(sumF / float64(len(vals))), nil
+		}
+		if intOnly {
+			return IntVal(sumI), nil
+		}
+		return FloatVal(sumF), nil
+	case "min", "max":
+		if len(vals) == 0 {
+			return NullVal(), nil
+		}
+		best := vals[0]
+		for _, v := range vals[1:] {
+			c, inc := cmpValues(v, best)
+			if inc {
+				continue
+			}
+			if name == "min" && c < 0 || name == "max" && c > 0 {
+				best = v
+			}
+		}
+		return best, nil
 	}
-	return NullVal(), fmt.Errorf("sql: aggregate expression is not supported")
+	return NullVal(), fmt.Errorf("sql: aggregate %s() is not supported", name)
 }

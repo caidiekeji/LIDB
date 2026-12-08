@@ -86,8 +86,8 @@ func (s *Session) loadJoinCtx(x *SelectStmt, args []Value) (*joinCtx, error) {
 
 	// 派生表：先把子查询跑出来，再把结果当成一张「内存表」参与后续 JOIN，
 	// 列类型按结果值推断（文本/整数/浮点），没有主键。
-	addDerived := func(sub *SelectStmt, alias string) error {
-		res, err := s.selectRows(sub, args)
+	addDerived := func(sub Stmt, alias string) error {
+		res, err := s.runQuery(sub, args)
 		if err != nil {
 			return err
 		}
@@ -135,6 +135,13 @@ func (s *Session) loadJoinCtx(x *SelectStmt, args []Value) (*joinCtx, error) {
 		return nil, err
 	}
 	for _, jn := range x.Joins {
+		if jn.Sub != nil {
+			label := jn.Alias
+			if err := addDerived(jn.Sub, label); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if err := add(jn.Table, jn.Alias); err != nil {
 			return nil, err
 		}
@@ -312,267 +319,259 @@ func walkCols(e Expr) []*ColExpr {
 	return out
 }
 
-// joinConds 解析 ON：只接受「列 = 列」用 AND 组合的等值条件。
-// 返回右表的列名与左表在合并视图里的键。
-func (c *joinCtx) joinConds(on Expr, right int) (rightCols []string, leftKeys []string, err error) {
-	for _, conj := range splitConjuncts(on) {
-		b, ok := conj.(*BinaryExpr)
-		if !ok || b.Op != "=" {
-			return nil, nil, fmt.Errorf("sql: JOIN ON only supports equality between two columns")
-		}
-		lc, okL := b.L.(*ColExpr)
-		rc, okR := b.R.(*ColExpr)
-		if !okL || !okR {
-			return nil, nil, fmt.Errorf("sql: JOIN ON only supports column = column")
-		}
-		lt, lcol, err := c.resolve(lc)
-		if err != nil {
-			return nil, nil, err
-		}
-		rt, rcol, err := c.resolve(rc)
-		if err != nil {
-			return nil, nil, err
-		}
-		switch {
-		case rt == right && lt != right:
-			rightCols = append(rightCols, rcol)
-			leftKeys = append(leftKeys, c.mkey(lt, lcol))
-		case lt == right && rt != right:
-			rightCols = append(rightCols, lcol)
-			leftKeys = append(leftKeys, c.mkey(rt, rcol))
-		default:
-			return nil, nil, fmt.Errorf("sql: JOIN ON must compare a column of %q with a column already joined",
-				c.tables[right].key)
-		}
+// joinRows 执行连接链：先出计划（顺序 + 每步算法 + 谓词分配），再按计划跑。
+func (s *Session) joinRows(ctx *joinCtx, x *SelectStmt, args []Value) ([]*jRow, error) {
+	p, err := ctx.makePlan(x, args)
+	if err != nil {
+		return nil, err
 	}
-	if len(rightCols) == 0 {
-		return nil, nil, fmt.Errorf("sql: JOIN requires an ON condition")
-	}
-	return rightCols, leftKeys, nil
+	return s.runPlan(ctx, p, args)
 }
 
-// joinRows 执行连接链，返回连接完成后、尚未投影的行。
-func (s *Session) joinRows(ctx *joinCtx, x *SelectStmt, args []Value) ([]*jRow, error) {
-	conjuncts := splitConjuncts(x.Where)
-	stages := make([]int, len(conjuncts))
-	for i, c := range conjuncts {
-		st, err := ctx.stageOf(c)
-		if err != nil {
-			return nil, err
-		}
-		stages[i] = st
-	}
-
-	// 基表：只涉及基表的谓词下推给它，能走主键/二级索引
-	var basePred []Expr
-	for i, c := range conjuncts {
-		if stages[i] == 0 {
-			basePred = append(basePred, c)
-		}
-	}
+// runPlan 按计划逐步执行。
+func (s *Session) runPlan(ctx *joinCtx, p *plan, args []Value) ([]*jRow, error) {
+	first := p.steps[0]
+	t := ctx.tables[first.tab]
+	pred := andAll(first.preds)
 	rows := make([]*jRow, 0, 64)
-	if ctx.tables[0].rows != nil {
-		// 派生表基表：行已在内存里，谓词直接对行求值
-		pred := andAll(basePred)
-		for _, vals := range ctx.tables[0].rows {
+	if t.rows != nil {
+		for _, vals := range t.rows {
 			if pred != nil {
-				t, known, err := evalBool(pred, vals, args)
+				ok, known, err := evalBool(pred, vals, args)
 				if err != nil {
 					return nil, err
 				}
-				if !known || !t {
+				if !known || !ok {
 					continue
 				}
 			}
 			per := make([]map[string]Value, len(ctx.tables))
-			per[0] = vals
+			per[first.tab] = vals
 			rows = append(rows, ctx.newRow(per))
 		}
 	} else {
-		baseRows, err := s.match(x.Table, ctx.tables[0].sc, andAll(basePred), args, true)
+		baseRows, err := s.match(t.name, t.sc, pred, args, true)
 		if err != nil {
 			return nil, err
 		}
 		for _, r := range baseRows {
-			vals := ctx.tables[0].sc.typedVals(r.Doc)
-			lower := make(map[string]Value, len(vals)+1)
-			for k, v := range vals {
-				lower[strings.ToLower(k)] = v
-			}
-			if _, ok := lower["id"]; !ok {
-				lower["id"] = TextVal(r.ID)
-			}
 			per := make([]map[string]Value, len(ctx.tables))
-			per[0] = lower
+			per[first.tab] = lowerDocVals(t.sc, r)
 			rows = append(rows, ctx.newRow(per))
 		}
 	}
-
-	for i, jn := range x.Joins {
-		right := i + 1
-		rightRows, err := s.scanTable(right, ctx)
+	for _, step := range p.steps[1:] {
+		next, err := s.applyJoin(ctx, rows, step, args)
 		if err != nil {
 			return nil, err
-		}
-		rightCols, leftKeys, err := ctx.joinConds(jn.On, right)
-		if err != nil {
-			return nil, err
-		}
-
-		method := ctx.chooseJoinMethod(right, rightCols)
-
-		next := make([]*jRow, 0, len(rows))
-		if method == "pk" || method == "index" {
-			// 索引探测连接：左表每一行拿连接键直接去右表取，右表不建哈希也不全表扫。
-			// 同一个键在左表重复出现时复用探测结果，避免对索引重复打点。
-			cache := make(map[string][]map[string]Value, len(rows))
-			probe := func(kv Value) ([]map[string]Value, error) {
-				if kv.IsNull() {
-					return nil, nil
-				}
-				ck := string(kv.JSON())
-				if hit, ok := cache[ck]; ok {
-					return hit, nil
-				}
-				var got []Row
-				var err error
-				if method == "pk" {
-					r, gerr := s.get(ctx.tables[right].name, kv.Text())
-					if errors.Is(gerr, ErrNotFound) {
-						cache[ck] = nil
-						return nil, nil
-					}
-					if gerr != nil {
-						return nil, gerr
-					}
-					got = []Row{r}
-				} else {
-					got, err = s.scanByField(ctx.tables[right].name, rightCols[0], kv)
-					if err != nil {
-						return nil, err
-					}
-				}
-				out := make([]map[string]Value, 0, len(got))
-				for _, r := range got {
-					vals := ctx.tables[right].sc.typedVals(r.Doc)
-					lower := make(map[string]Value, len(vals)+1)
-					for k, v := range vals {
-						lower[strings.ToLower(k)] = v
-					}
-					if _, ok := lower["id"]; !ok {
-						lower["id"] = TextVal(r.ID)
-					}
-					// 二级索引是前缀语义，等值语义要自己再比一次
-					if eq, known, eerr := evalBool(&BinaryExpr{Op: "=", L: &ColExpr{Name: rightCols[0]}, R: &LitExpr{V: kv}}, lower, nil); eerr != nil || !known || !eq {
-						continue
-					}
-					out = append(out, lower)
-				}
-				cache[ck] = out
-				return out, nil
-			}
-			for _, lr := range rows {
-				hits, err := probe(lr.m[leftKeys[0]])
-				if err != nil {
-					return nil, err
-				}
-				if len(hits) == 0 && jn.Left {
-					per := make([]map[string]Value, len(ctx.tables))
-					copy(per, lr.per)
-					per[right] = nullRow(ctx.tables[right].cols)
-					next = append(next, ctx.newRow(per))
-					continue
-				}
-				for _, rr := range hits {
-					per := make([]map[string]Value, len(ctx.tables))
-					copy(per, lr.per)
-					per[right] = rr
-					next = append(next, ctx.newRow(per))
-				}
-			}
-		} else {
-			// 右侧建哈希表：键 = 连接列的值
-			buckets := make(map[string][]map[string]Value, len(rightRows))
-			for _, rr := range rightRows {
-				var b strings.Builder
-				null := false
-				for _, col := range rightCols {
-					v, ok := rr[strings.ToLower(col)]
-					if !ok || v.IsNull() {
-						null = true
-						break
-					}
-					b.Write(v.JSON())
-					b.WriteByte(0x1f)
-				}
-				if null {
-					continue // NULL 不参与等值匹配，符合 SQL 语义
-				}
-				k := b.String()
-				buckets[k] = append(buckets[k], rr)
-			}
-
-			next = make([]*jRow, 0, len(rows))
-			for _, lr := range rows {
-				var b strings.Builder
-				null := false
-				for _, k := range leftKeys {
-					v, ok := lr.m[k]
-					if !ok || v.IsNull() {
-						null = true
-						break
-					}
-					b.Write(v.JSON())
-					b.WriteByte(0x1f)
-				}
-				matched := false
-				if !null {
-					for _, rr := range buckets[b.String()] {
-						per := make([]map[string]Value, len(ctx.tables))
-						copy(per, lr.per)
-						per[right] = rr
-						next = append(next, ctx.newRow(per))
-						matched = true
-					}
-				}
-				if !matched && jn.Left {
-					per := make([]map[string]Value, len(ctx.tables))
-					copy(per, lr.per)
-					per[right] = nullRow(ctx.tables[right].cols)
-					next = append(next, ctx.newRow(per))
-				}
-			}
-		}
-		// 这一阶段能求值的谓词立刻过滤，减少后续行数
-		var keep []Expr
-		for j, c := range conjuncts {
-			if stages[j] == right {
-				keep = append(keep, c)
-			}
-		}
-		if len(keep) > 0 {
-			filtered := next[:0]
-			for _, r := range next {
-				ok := true
-				for _, c := range keep {
-					t, known, err := evalBool(c, r.m, args)
-					if err != nil {
-						return nil, err
-					}
-					if !known || !t {
-						ok = false
-						break
-					}
-				}
-				if ok {
-					filtered = append(filtered, r)
-				}
-			}
-			next = filtered
 		}
 		rows = next
 	}
 	return rows, nil
+}
+
+// lowerDocVals 把文档读成「小写列名 -> 值」，id 列始终可用。
+func lowerDocVals(sc *Schema, r Row) map[string]Value {
+	vals := sc.typedVals(r.Doc)
+	lower := make(map[string]Value, len(vals)+1)
+	for k, v := range vals {
+		lower[strings.ToLower(k)] = v
+	}
+	if _, ok := lower["id"]; !ok {
+		lower["id"] = TextVal(r.ID)
+	}
+	return lower
+}
+
+// applyJoin 把第 step.tab 张表并进来。
+func (s *Session) applyJoin(ctx *joinCtx, rows []*jRow, step joinStep, args []Value) ([]*jRow, error) {
+	right := step.tab
+	tn := ctx.tables[right]
+	n := len(ctx.tables)
+
+	// 空左集合：左外/内连接都没有结果；右外/全外要把右表整表补出来
+	if len(rows) == 0 && step.kind != "right" && step.kind != "full" {
+		return nil, nil
+	}
+
+	leftKeys := make([]string, len(step.edges))
+	for i, e := range step.edges {
+		leftKeys[i] = ctx.mkey(e.tab, e.col)
+	}
+	rightCols := make([]string, len(step.edges))
+	for i, e := range step.edges {
+		rightCols[i] = e.ncol
+	}
+
+	next := make([]*jRow, 0, len(rows))
+	emit := func(lr *jRow, rr map[string]Value) {
+		per := make([]map[string]Value, n)
+		if lr != nil {
+			copy(per, lr.per)
+		}
+		per[right] = rr
+		next = append(next, ctx.newRow(per))
+	}
+
+	switch step.method {
+	case "cross":
+		rightRows, err := s.scanTable(right, ctx)
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(rows))*int64(len(rightRows)) > int64(maxScanRows)*4 {
+			return nil, fmt.Errorf("sql: CROSS JOIN would produce %d rows, exceeds the safety limit; add an ON condition",
+				int64(len(rows))*int64(len(rightRows)))
+		}
+		for _, lr := range rows {
+			for _, rr := range rightRows {
+				emit(lr, rr)
+			}
+		}
+	case "pk", "index":
+		// 索引探测：左表每行拿连接键直接去右表取，右表不建哈希也不全表扫
+		cache := make(map[string][]map[string]Value, len(rows))
+		probe := func(kv Value) ([]map[string]Value, error) {
+			if kv.IsNull() {
+				return nil, nil
+			}
+			// 空串不是合法主键：直接当作「匹配不到」，不要把它当查询键打到引擎上
+			if step.method == "pk" && kv.Text() == "" {
+				return nil, nil
+			}
+			ck := string(kv.JSON())
+			if hit, ok := cache[ck]; ok {
+				return hit, nil
+			}
+			var got []Row
+			if step.method == "pk" {
+				r, err := s.get(tn.name, kv.Text())
+				if errors.Is(err, ErrNotFound) {
+					cache[ck] = nil
+					return nil, nil
+				}
+				if err != nil {
+					return nil, err
+				}
+				got = []Row{r}
+			} else {
+				rows, err := s.scanByField(tn.name, rightCols[0], kv)
+				if err != nil {
+					return nil, err
+				}
+				got = rows
+			}
+			out := make([]map[string]Value, 0, len(got))
+			for _, r := range got {
+				lower := lowerDocVals(tn.sc, r)
+				// 二级索引是前缀语义，等值语义要自己再比一次
+				if eq, known, err := evalBool(&BinaryExpr{Op: "=", L: &ColExpr{Name: rightCols[0]}, R: &LitExpr{V: kv}}, lower, nil); err != nil || !known || !eq {
+					continue
+				}
+				out = append(out, lower)
+			}
+			cache[ck] = out
+			return out, nil
+		}
+		nulls := nullRow(tn.cols)
+		for _, lr := range rows {
+			hits, err := probe(lr.m[leftKeys[0]])
+			if err != nil {
+				return nil, err
+			}
+			if len(hits) == 0 {
+				if step.kind == "left" {
+					emit(lr, nulls)
+				}
+				continue
+			}
+			for _, rr := range hits {
+				emit(lr, rr)
+			}
+		}
+	default:
+		// 哈希连接：右侧建表
+		rightRows, err := s.scanTable(right, ctx)
+		if err != nil {
+			return nil, err
+		}
+		buckets := make(map[string][]int, len(rightRows))
+		for ri, rr := range rightRows {
+			k, ok := joinKey(rr, rightCols)
+			if !ok {
+				continue // NULL 不参与等值匹配，符合 SQL 语义
+			}
+			buckets[k] = append(buckets[k], ri)
+		}
+		matched := make([]bool, len(rightRows))
+		nulls := nullRow(tn.cols)
+		for _, lr := range rows {
+			k, ok := joinKey(lr.m, leftKeys)
+			hit := false
+			if ok {
+				for _, ri := range buckets[k] {
+					matched[ri] = true
+					emit(lr, rightRows[ri])
+					hit = true
+				}
+			}
+			if !hit && (step.kind == "left" || step.kind == "full") {
+				emit(lr, nulls)
+			}
+		}
+		if step.kind == "right" || step.kind == "full" {
+			for ri, rr := range rightRows {
+				if matched[ri] {
+					continue
+				}
+				emit(nil, rr)
+			}
+		}
+	}
+
+	// 这一阶段就能求值的谓词立刻过滤，减少后续行数
+	if len(step.preds) > 0 {
+		filtered := next[:0]
+		for _, r := range next {
+			ok := true
+			for _, c := range step.preds {
+				t, known, err := evalBool(c, r.m, args)
+				if err != nil {
+					return nil, err
+				}
+				if !known || !t {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				filtered = append(filtered, r)
+			}
+		}
+		next = filtered
+	}
+	return next, nil
+}
+
+// joinKey 拼连接键；任一列缺失/为 NULL 时返回 ok=false。
+func joinKey(vals map[string]Value, cols []string) (string, bool) {
+	if len(cols) == 1 {
+		v, ok := vals[cols[0]]
+		if !ok || v.IsNull() {
+			return "", false
+		}
+		return string(v.JSON()), true
+	}
+	var b strings.Builder
+	for _, c := range cols {
+		v, ok := vals[c]
+		if !ok || v.IsNull() {
+			return "", false
+		}
+		b.Write(v.JSON())
+		b.WriteByte(0x1f)
+	}
+	return b.String(), true
 }
 
 // outCol 是投影里的一列：要么是某张表的某一列（SELECT * 展开），要么是一个表达式。
@@ -668,7 +667,7 @@ func (s *Session) selectJoin(x *SelectStmt, args []Value) (*Result, error) {
 		for i, r := range rows {
 			maps[i] = r.m
 		}
-		wv, err := computeWindows(maps, wins, args)
+		wv, err := computeWindows(maps, wins, x.Windows, args)
 		if err != nil {
 			return nil, err
 		}
@@ -918,8 +917,17 @@ func (c *joinCtx) aggregate(x *SelectStmt, rows []*jRow, cols []outCol, args []V
 		idx := make([]int, len(x.OrderBy))
 		for i, o := range x.OrderBy {
 			idx[i] = -1
+			// 输出列名是裸列名，所以 ORDER BY t.col 要先把限定名剥掉再比；
+			// 但限定名必须真的是这次连接里的表，写成别的表名要报错而不是当裸列。
+			want := o.Col
+			if q, col := splitQual(want); q != "" {
+				if _, _, err := c.resolve(&ColExpr{Qual: q, Name: col}); err != nil {
+					return nil, err
+				}
+				want = col
+			}
 			for ci, n := range names {
-				if strings.EqualFold(n, o.Col) {
+				if strings.EqualFold(n, want) || strings.EqualFold(n, o.Col) {
 					idx[i] = ci
 					break
 				}
@@ -950,99 +958,24 @@ func (c *joinCtx) aggregate(x *SelectStmt, rows []*jRow, cols []outCol, args []V
 func evalAggJoin(e Expr, rows []*jRow, args []Value) (Value, error) {
 	switch x := e.(type) {
 	case *FuncExpr:
-		switch x.Name {
-		case "count":
-			if x.Star {
-				return IntVal(int64(len(rows))), nil
-			}
-			var n int64
-			for _, r := range rows {
-				v, err := eval(x.Arg, r.m, args)
-				if err != nil {
-					return NullVal(), err
-				}
-				if !v.IsNull() {
-					n++
-				}
-			}
-			return IntVal(n), nil
-		case "sum", "avg":
-			var sum float64
-			var decSum int64
-			var n int64
-			isInt, isDec := true, true
-			for _, r := range rows {
-				v, err := eval(x.Arg, r.m, args)
-				if err != nil {
-					return NullVal(), err
-				}
-				if v.IsNull() {
-					continue
-				}
-				f, ok := v.AsFloat()
-				if !ok {
-					return NullVal(), fmt.Errorf("sql: %s() needs numeric values", x.Name)
-				}
-				if v.K != KInt {
-					isInt = false
-				}
-				if v.K != KFloat {
-					if d, ok := decOf(v); ok {
-						decSum += d
-					} else {
-						isDec = false
-					}
-				} else {
-					isDec = false
-				}
-				sum += f
-				n++
-			}
-			if n == 0 {
-				return NullVal(), nil
-			}
-			if isDec && !isInt {
-				if x.Name == "avg" {
-					return DecVal(roundDiv(decSum, n)), nil
-				}
-				return DecVal(decSum), nil
-			}
-			if x.Name == "avg" {
-				return FloatVal(sum / float64(n)), nil
-			}
-			if isInt {
-				return IntVal(int64(sum)), nil
-			}
-			return FloatVal(sum), nil
-		case "min", "max":
-			var best Value
-			found := false
-			for _, r := range rows {
-				v, err := eval(x.Arg, r.m, args)
-				if err != nil {
-					return NullVal(), err
-				}
-				if v.IsNull() {
-					continue
-				}
-				if !found {
-					best, found = v, true
-					continue
-				}
-				cmp, inc := cmpValues(v, best)
-				if inc {
-					continue
-				}
-				if x.Name == "min" && cmp < 0 || x.Name == "max" && cmp > 0 {
-					best = v
-				}
-			}
-			if !found {
-				return NullVal(), nil
-			}
-			return best, nil
+		if x.Name == "count" && x.Star {
+			return IntVal(int64(len(rows))), nil
 		}
-		return NullVal(), fmt.Errorf("sql: aggregate %s() is not allowed here", x.Name)
+		vals := make([]Value, 0, len(rows))
+		for _, r := range rows {
+			v, err := eval(x.Arg, r.m, args)
+			if err != nil {
+				return NullVal(), err
+			}
+			if v.IsNull() {
+				continue
+			}
+			vals = append(vals, v)
+		}
+		if x.Distinct {
+			vals = dedupeValues(vals)
+		}
+		return aggregateValues(x.Name, vals, len(rows), x.Star)
 	case *UnaryExpr:
 		v, err := evalAggJoin(x.X, rows, args)
 		if err != nil {
@@ -1066,10 +999,15 @@ func evalAggJoin(e Expr, rows []*jRow, args []Value) (Value, error) {
 		}
 		return eval(&BinaryExpr{Op: x.Op, L: &LitExpr{V: l}, R: &LitExpr{V: r}}, nil, args)
 	}
-	if HasAgg(e) {
-		return NullVal(), fmt.Errorf("sql: unsupported aggregate expression")
+	if !HasAgg(e) {
+		// 不含聚合的表达式（例如常量、标量函数）直接按组内首行求值
+		var sample map[string]Value
+		if len(rows) > 0 {
+			sample = rows[0].m
+		}
+		return eval(e, sample, args)
 	}
-	return NullVal(), fmt.Errorf("sql: expression is not grouped")
+	return NullVal(), fmt.Errorf("sql: unsupported aggregate expression")
 }
 
 // evalHavingValue 在连接后的分组里求值（HAVING）：聚合按组算，普通列取组内首行。

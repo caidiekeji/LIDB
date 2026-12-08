@@ -95,6 +95,12 @@
         <button class="chip" data-sql="SELECT status, COUNT(*) AS n FROM orders GROUP BY status HAVING COUNT(*) &gt; 1 ORDER BY n DESC">HAVING</button>
         <button class="chip" data-sql="ANALYZE">ANALYZE（采集统计）</button>
         <button class="chip" data-sql="EXPLAIN SELECT e.name, d.name FROM employees e JOIN departments d ON e.dept_id = d.id WHERE d.city = '杭州'">EXPLAIN 执行计划</button>
+        <button class="chip" data-sql="WITH cnt AS (SELECT dept_id, COUNT(*) AS n FROM employees GROUP BY dept_id) SELECT d.name, cnt.n FROM departments d JOIN cnt ON cnt.dept_id = d.id ORDER BY cnt.n DESC">CTE（WITH）</button>
+        <button class="chip" data-sql="SELECT status FROM orders UNION SELECT status FROM employees">UNION 去重</button>
+        <button class="chip" data-sql="SELECT d.name, (SELECT COUNT(*) FROM employees x WHERE x.dept_id = d.id) AS peers FROM departments d ORDER BY peers DESC">关联子查询</button>
+        <button class="chip" data-sql="SELECT o.id, o.total_amount, LAG(o.total_amount) OVER (PARTITION BY o.status ORDER BY o.total_amount) AS prev, SUM(o.total_amount) OVER (ORDER BY o.total_amount ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run FROM orders o LIMIT 8">LAG + ROWS 帧</button>
+        <button class="chip" data-sql="SELECT d.name AS dept, e.name AS emp FROM departments d FULL JOIN employees e ON e.dept_id = d.id ORDER BY d.name, e.name LIMIT 10">FULL JOIN 双向补空</button>
+        <button class="chip" data-sql="EXPLAIN SELECT e.name, d.name, p.name AS parent FROM employees e JOIN departments d ON d.id = e.dept_id JOIN departments p ON p.id = d.parent_id">EXPLAIN 连接顺序与代价</button>
         <button class="chip" data-sql="DESCRIBE payments">DESCRIBE payments（约束/外键）</button>
         <button class="chip" data-sql="SELECT version()">version()</button>
       </div>

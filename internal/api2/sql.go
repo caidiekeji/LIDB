@@ -3,12 +3,19 @@ package api2
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
 
 	"github.com/caidiekeji/LIDB/internal/engine"
 	"github.com/caidiekeji/LIDB/internal/sqlcore"
+)
+
+var (
+	errSQLDisabled = errors.New("sql: interface disabled")
+	errNoSessionTx = errors.New("sql: 事务语句（BEGIN/COMMIT/SAVEPOINT…）需要会话：请在请求体里带 session 字段，" +
+		"同一 session 的多次请求才会共用同一个事务；不带 session 的请求是每条语句一个自动事务")
 )
 
 // WithSQL 挂上 SQL 执行器，开启 POST /v2/sql。
@@ -18,18 +25,26 @@ import (
 // 鉴权复用同一套 API Key，不额外维护一份数据库账号。
 func (a *App) WithSQL(db *sqlcore.DB) *App {
 	a.sql = db
+	a.sqlSessions = newSessionPool()
+	a.sqlSessions.bindDB(db)
 	return a
 }
 
 type sqlRequest struct {
 	SQL    string `json:"sql"`
 	Params []any  `json:"params"`
+	// Session 是可选的会话名：带上它，同一会话名的多次请求共用一个连接级会话，
+	// BEGIN / SAVEPOINT / ROLLBACK TO 才有跨请求的语义（HTTP 本身无状态）。
+	Session string `json:"session,omitempty"`
 }
 
 // sqlExec 执行一条语句并返回 JSON 结果集。
 //
-// 一次请求一条语句、一条语句一个事务：HTTP 是无状态通道，
-// 跨请求的事务只会制造「以为开着事务其实没开」的错觉，所以不支持。
+// 两种模式：
+//   - 不带 session：一条语句一个自动事务，事务控制语句直接报错，
+//     不会返回「BEGIN」却什么都没开（那是谎报）；
+//   - 带 session：同一会话名复用同一个 Session，事务与保存点跨请求有效，
+//     空闲 2 分钟自动回收（未提交的事务回滚）。
 func (a *App) sqlExec(w http.ResponseWriter, r *http.Request) {
 	if a.sql == nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]string{"code": "not_found", "message": "SQL 接口未启用"}})
@@ -52,7 +67,7 @@ func (a *App) sqlExec(w http.ResponseWriter, r *http.Request) {
 	for _, p := range body.Params {
 		params = append(params, jsonToValue(p))
 	}
-	res, err := a.sql.Session().Exec(body.SQL, params)
+	res, err := a.execSQL(body, params)
 	if err != nil {
 		a.errs.Add(1)
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]string{"code": "sql_error", "message": err.Error()}})
@@ -77,6 +92,24 @@ func (a *App) sqlExec(w http.ResponseWriter, r *http.Request) {
 		"tag":      res.Tag,
 		"affected": affected,
 	})
+}
+
+// execSQL 按有没有 session 走两条路。
+func (a *App) execSQL(body sqlRequest, params []sqlcore.Value) (*sqlcore.Result, error) {
+	if id := sessionID(body.Session); id != "" {
+		e := a.sqlSessions.acquire(id)
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		ss := a.sqlSessions.open(e)
+		if ss == nil {
+			return nil, errSQLDisabled
+		}
+		return ss.Exec(body.SQL, params)
+	}
+	if sqlcore.IsTxKeyword(sqlcore.FirstKeyword(body.SQL)) {
+		return nil, errNoSessionTx
+	}
+	return a.sql.Session().Exec(body.SQL, params)
 }
 
 // jsonToValue 把 JSON 标量转成 SQL 值。数字按字面量判断整数还是浮点。

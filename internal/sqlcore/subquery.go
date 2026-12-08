@@ -1,10 +1,12 @@
 package sqlcore
 
-// 子查询：本引擎只实现非关联（uncorrelated）子查询——主查询开始前算一次，
-// 结果物化成值集合，再参与外层过滤/投影。这是能保证语义正确的做法。
+// 子查询分两类：
+//   - 非关联：主查询开始前算一次，结果物化成值（标量）或值集合（IN/EXISTS），
+//     再参与外层过滤/投影。这是最省的算法。
+//   - 关联（内层引用外层列）：包成闭包，外层每行按当前值重新绑定再执行；
+//     关联识别/绑定/按外层键缓存见 correlate.go。
 //
-// 关联子查询（内层引用外层列）会直接报错，不会静默逐行重算、更不会算错：
-// 报错信息里明确说「correlated subqueries are not supported」。
+// 两条路都不静默算错：关联子查询嵌到中间层、UNION 里的关联子查询都明确报错。
 
 import (
 	"fmt"
@@ -12,7 +14,7 @@ import (
 )
 
 // scalarSubquery 执行标量子查询：必须一行一列；零行给 NULL，多行报错。
-func (s *Session) scalarSubquery(sel *SelectStmt, args []Value) (Value, error) {
+func (s *Session) scalarSubquery(sel Stmt, args []Value) (Value, error) {
 	res, err := s.runSubquery(sel, args)
 	if err != nil {
 		return NullVal(), err
@@ -33,8 +35,8 @@ func (s *Session) scalarSubquery(sel *SelectStmt, args []Value) (Value, error) {
 }
 
 // runSubquery 执行子查询。执行失败时把「看起来像引用了外层列」的错误翻译成明确结论。
-func (s *Session) runSubquery(sel *SelectStmt, args []Value) (*Result, error) {
-	res, err := s.selectRows(sel, args)
+func (s *Session) runSubquery(sel Stmt, args []Value) (*Result, error) {
+	res, err := s.runQuery(sel, args)
 	if err != nil {
 		if _, ok := err.(*ErrNoColumn); ok {
 			return nil, fmt.Errorf("sql: correlated subqueries are not supported (%v); rewrite it as an explicit join", err)
@@ -44,19 +46,39 @@ func (s *Session) runSubquery(sel *SelectStmt, args []Value) (*Result, error) {
 	return res, nil
 }
 
-// rewriteSubqueries 把表达式里的子查询换成一个非关联的值/集合。
+// rewriteSubqueries 把表达式里的子查询换成值/集合：非关联的一次算完，
+// 关联的（内层引用了外层列）包成闭包，逐行按当前行求值。
 func (s *Session) rewriteSubqueries(e Expr, args []Value) (Expr, error) {
 	if e == nil {
 		return nil, nil
 	}
 	switch x := e.(type) {
 	case *SubqueryExpr:
+		if refs := s.stmtCorrelatedRefs(x.Sel); len(refs) > 0 {
+			return s.correlatedClosure(x.Sel, refs, args, "scalar subquery", "(correlated subquery)", func(st Stmt, a []Value) (Value, error) {
+				return s.scalarSubquery(st, a)
+			}), nil
+		}
 		v, err := s.scalarSubquery(x.Sel, args)
 		if err != nil {
 			return nil, err
 		}
 		return &LitExpr{V: v}, nil
 	case *ExistsExpr:
+		if refs := s.stmtCorrelatedRefs(x.Sel); len(refs) > 0 {
+			not := x.Not
+			return s.correlatedClosure(x.Sel, refs, args, "EXISTS subquery", "(correlated EXISTS)", func(st Stmt, a []Value) (Value, error) {
+				res, err := s.runSubquery(st, a)
+				if err != nil {
+					return NullVal(), err
+				}
+				found := len(res.Rows) > 0
+				if not {
+					found = !found
+				}
+				return BoolVal(found), nil
+			}), nil
+		}
 		res, err := s.runSubquery(x.Sel, args)
 		if err != nil {
 			return nil, err
@@ -69,32 +91,33 @@ func (s *Session) rewriteSubqueries(e Expr, args []Value) (Expr, error) {
 	case *InExpr:
 		if len(x.List) == 1 {
 			if sub, ok := x.List[0].(*SubqueryExpr); ok {
+				if refs := s.stmtCorrelatedRefs(sub.Sel); len(refs) > 0 {
+					lhs, err := s.rewriteSubqueries(x.X, args)
+					if err != nil {
+						return nil, err
+					}
+					not := x.Not
+					return s.correlatedClosure(sub.Sel, refs, args, "IN subquery", "(correlated IN)", func(st Stmt, a []Value) (Value, error) {
+						res, err := s.runSubquery(st, a)
+						if err != nil {
+							return NullVal(), err
+						}
+						return s.inSubqueryValue(lhs, res, not, nil)
+					}), nil
+				}
 				res, err := s.runSubquery(sub.Sel, args)
 				if err != nil {
 					return nil, err
 				}
-				if len(res.Columns) != 1 {
-					return nil, fmt.Errorf("sql: subquery of IN must return exactly one column, got %d", len(res.Columns))
-				}
-				list := make([]Expr, 0, len(res.Rows))
-				for _, r := range res.Rows {
-					if len(r) == 0 {
-						continue
-					}
-					list = append(list, &LitExpr{V: r[0]})
-				}
-				if len(list) == 0 {
-					// 空集合：IN 恒不成立，NOT IN 恒成立。用常量表达，避免空列表
-					if x.Not {
-						return &LitExpr{V: BoolVal(true)}, nil
-					}
-					return &LitExpr{V: BoolVal(false)}, nil
+				if len(res.Rows) == 0 {
+					// 空集合：IN 恒不成立，NOT IN 恒成立
+					return &LitExpr{V: BoolVal(x.Not)}, nil
 				}
 				l, err := s.rewriteSubqueries(x.X, args)
 				if err != nil {
 					return nil, err
 				}
-				return &InExpr{X: l, List: list, Not: x.Not}, nil
+				return &BoundInExpr{X: l, Rows: res.Rows, Not: x.Not}, nil
 			}
 		}
 		l, err := s.rewriteSubqueries(x.X, args)
@@ -145,11 +168,26 @@ func (s *Session) rewriteSubqueries(e Expr, args []Value) (Expr, error) {
 		}
 		return &IsNullExpr{X: v, Not: x.Not}, nil
 	case *FuncExpr:
-		a, err := s.rewriteSubqueries(x.Arg, args)
-		if err != nil {
-			return nil, err
+		args2 := make([]Expr, len(x.Args))
+		for i, a := range x.Args {
+			v, err := s.rewriteSubqueries(a, args)
+			if err != nil {
+				return nil, err
+			}
+			args2[i] = v
 		}
-		return &FuncExpr{Name: x.Name, Arg: a, Star: x.Star, Scalar: x.Scalar}, nil
+		n := *x
+		n.Args = args2
+		if len(args2) > 0 {
+			n.Arg = args2[0]
+		} else if x.Arg != nil {
+			a, err := s.rewriteSubqueries(x.Arg, args)
+			if err != nil {
+				return nil, err
+			}
+			n.Arg = a
+		}
+		return &n, nil
 	case *WindowExpr:
 		a, err := s.rewriteSubqueries(x.Fn.Arg, args)
 		if err != nil {
@@ -160,6 +198,38 @@ func (s *Session) rewriteSubqueries(e Expr, args []Value) (Expr, error) {
 		return &WindowExpr{Fn: &fn, Spec: x.Spec}, nil
 	}
 	return e, nil
+}
+
+// inSubqueryValue 用物化好的子查询结果做 IN 判断，按三值逻辑处理 NULL。
+func (s *Session) inSubqueryValue(lhs Expr, res *Result, not bool, row map[string]Value) (Value, error) {
+	if len(res.Columns) != 1 {
+		return NullVal(), fmt.Errorf("sql: subquery of IN must return exactly one column, got %d", len(res.Columns))
+	}
+	v, err := eval(lhs, row, nil)
+	if err != nil {
+		return NullVal(), err
+	}
+	if v.IsNull() {
+		return NullVal(), nil
+	}
+	sawNull := false
+	for _, r := range res.Rows {
+		if len(r) == 0 {
+			continue
+		}
+		rv := r[0]
+		if rv.IsNull() {
+			sawNull = true
+			continue
+		}
+		if c, inc := cmpValues(v, rv); !inc && c == 0 {
+			return BoolVal(!not), nil
+		}
+	}
+	if sawNull {
+		return NullVal(), nil
+	}
+	return BoolVal(not), nil
 }
 
 // prepareSelect 复制一份 SELECT 并把子查询就地求值，避免改动语法树本体。

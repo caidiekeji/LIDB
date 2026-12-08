@@ -62,12 +62,16 @@ const legacyCatalogTable = "__arcdb_schema"
 
 // Schema 是 CREATE TABLE 落盘的元数据。
 type Schema struct {
-	Table    string             `json:"table"`
-	Columns  []ColDef           `json:"columns"`
-	Primary  string             `json:"primary"`
-	Indexes  [][]string         `json:"indexes,omitempty"`
-	RowCount int64              `json:"rowCount,omitempty"`
-	Stats    map[string]ColStat `json:"stats,omitempty"`
+	Table   string     `json:"table"`
+	Columns []ColDef   `json:"columns"`
+	Primary string     `json:"primary"`
+	Indexes [][]string `json:"indexes,omitempty"`
+	FKs     []FKDef    `json:"fks,omitempty"`
+	// UniqueIdx 记录「唯一」的复合索引列组。复合索引靠派生字段实现，
+	// 引擎层不知道它是不是唯一的，所以唯一性由 SQL 层在写入时强制。
+	UniqueIdx [][]string         `json:"uniqueIdx,omitempty"`
+	RowCount  int64              `json:"rowCount,omitempty"`
+	Stats     map[string]ColStat `json:"stats,omitempty"`
 }
 
 // ColStat 是 ANALYZE 采到的列级统计，供 EXPLAIN 估算行数、判断索引选择性。
@@ -116,6 +120,8 @@ type Result struct {
 type Session struct {
 	db *DB
 	tx *txState
+	// ctes 是当前语句里物化好的 CTE（WITH 生效期间非空）。查询时优先于真实表。
+	ctes map[string]*cteTable
 }
 
 func (d *DB) Session() *Session { return &Session{db: d} }
@@ -171,7 +177,7 @@ func (s *Session) noDDLInTx(op string) error {
 
 func isTxControl(st Stmt) bool {
 	switch st.(type) {
-	case *BeginStmt, *CommitStmt, *RollbackStmt:
+	case *BeginStmt, *CommitStmt, *RollbackStmt, *SavepointStmt:
 		return true
 	}
 	return false
@@ -226,6 +232,17 @@ func (s *Session) execStmt(st Stmt, args []Value) (*Result, error) {
 		return s.delete(x, args)
 	case *SelectStmt:
 		return s.selectRows(x, args)
+	case *UnionStmt:
+		return s.execUnion(x, args)
+	case *WithStmt:
+		return s.execWith(x, args)
+	case *AlterStmt:
+		if err := s.noDDLInTx("ALTER TABLE"); err != nil {
+			return nil, err
+		}
+		return s.alterTable(x)
+	case *SavepointStmt:
+		return s.doSavepoint(x)
 	case *SetStmt:
 		return &Result{Tag: "SET"}, nil
 	case *ShowStmt:
@@ -268,6 +285,9 @@ func showValue(name string) Value {
 // ---------- schema ----------
 
 func (s *Session) loadSchema(table string) (*Schema, error) {
+	if t := s.cte(table); t != nil {
+		return t.sc, nil
+	}
 	row, err := s.db.store.Get(catalogTable, table)
 	if err == ErrNotFound {
 		// 兼容更名前的系统表：读到就顺手按新名字写回，下次不必再回退
@@ -322,7 +342,7 @@ func (s *Session) createTable(x *CreateTableStmt) (*Result, error) {
 	if err != ErrNotFound {
 		return nil, err
 	}
-	sc := &Schema{Table: x.Name, Columns: x.Cols, Primary: x.Primary}
+	sc := &Schema{Table: x.Name, Columns: x.Cols, Primary: x.Primary, FKs: x.FKs}
 	// 列级 UNIQUE 靠二级索引落实：不建索引就没法在不全表扫的情况下判重。
 	for _, c := range x.Cols {
 		if !c.Unique || strings.EqualFold(c.Name, sc.Primary) {
@@ -388,6 +408,17 @@ func (s *Session) createIndex(x *CreateIndexStmt) (*Result, error) {
 		return nil, err
 	}
 	sc.Indexes = append(sc.Indexes, x.Cols)
+	if x.Unique {
+		// 单列 UNIQUE：把列标记成唯一，写入时由 validateConstraints 强制
+		for i := range sc.Columns {
+			if strings.EqualFold(sc.Columns[i].Name, x.Cols[0]) {
+				sc.Columns[i].Unique = true
+			}
+		}
+		if err := s.checkUniqueExisting(sc, x.Cols); err != nil {
+			return nil, err
+		}
+	}
 	if err := s.saveSchema(sc); err != nil {
 		return nil, err
 	}
@@ -415,6 +446,9 @@ func checkTableName(n string) error {
 // ---------- DML ----------
 
 func (s *Session) insert(x *InsertStmt, args []Value) (*Result, error) {
+	if err := s.noWriteCTE(x.Table); err != nil {
+		return nil, err
+	}
 	sc, err := s.loadSchema(x.Table)
 	if err != nil {
 		return nil, err
@@ -447,6 +481,10 @@ func (s *Session) insert(x *InsertStmt, args []Value) (*Result, error) {
 			}
 			vals[cols[i]] = cv
 		}
+		// 没写的列如果有 DEFAULT，就按默认值补上（不是留 NULL）
+		if err := s.applyDefaults(sc, vals, args); err != nil {
+			return nil, err
+		}
 		id, doc, err := s.buildRow(sc, vals)
 		if err != nil {
 			return nil, err
@@ -473,6 +511,32 @@ func (s *Session) insert(x *InsertStmt, args []Value) (*Result, error) {
 		affected++
 	}
 	return &Result{Tag: fmt.Sprintf("INSERT 0 %d", affected), Affected: affected}, nil
+}
+
+// applyDefaults 给 INSERT 里没出现的列补 DEFAULT 值；显式写入的列（哪怕写 NULL）不动。
+func (s *Session) applyDefaults(sc *Schema, vals map[string]Value, args []Value) error {
+	for _, cd := range sc.Columns {
+		if cd.Default == "" {
+			continue
+		}
+		if _, ok := vals[cd.Name]; ok {
+			continue
+		}
+		de, err := ParseExpr(cd.Default)
+		if err != nil {
+			return fmt.Errorf("sql: bad DEFAULT on column %q: %v", cd.Name, err)
+		}
+		v, err := eval(de, nil, args)
+		if err != nil {
+			return fmt.Errorf("sql: evaluating DEFAULT on column %q: %v", cd.Name, err)
+		}
+		cv, err := Coerce(v, cd.Type)
+		if err != nil {
+			return fmt.Errorf("sql: DEFAULT on column %q: %v", cd.Name, err)
+		}
+		vals[cd.Name] = cv
+	}
+	return nil
 }
 
 func mustType(sc *Schema, col string) string {
@@ -506,6 +570,9 @@ func (s *Session) buildRow(sc *Schema, vals map[string]Value) (string, json.RawM
 }
 
 func (s *Session) update(x *UpdateStmt, args []Value) (*Result, error) {
+	if err := s.noWriteCTE(x.Table); err != nil {
+		return nil, err
+	}
 	sc, err := s.loadSchema(x.Table)
 	if err != nil {
 		return nil, err
@@ -542,7 +609,12 @@ func (s *Session) update(x *UpdateStmt, args []Value) (*Result, error) {
 		if err := s.checkForeignKeys(sc, vals); err != nil {
 			return nil, err
 		}
-		if err := s.checkReferencedChange(sc, r, vals); err != nil {
+		// 改到被引用的键：按外键动作同步子表（RESTRICT 拒绝 / CASCADE 跟随 / SET NULL 置空）
+		if err := s.propagateUpdate(sc, r, vals, 0); err != nil {
+			return nil, err
+		}
+		// 没写的列如果有 DEFAULT，就按默认值补上（不是留 NULL）
+		if err := s.applyDefaults(sc, vals, args); err != nil {
 			return nil, err
 		}
 		id, doc, err := s.buildRow(sc, vals)
@@ -573,6 +645,9 @@ func (s *Session) update(x *UpdateStmt, args []Value) (*Result, error) {
 }
 
 func (s *Session) delete(x *DeleteStmt, args []Value) (*Result, error) {
+	if err := s.noWriteCTE(x.Table); err != nil {
+		return nil, err
+	}
 	sc, err := s.loadSchema(x.Table)
 	if err != nil {
 		return nil, err
@@ -584,26 +659,13 @@ func (s *Session) delete(x *DeleteStmt, args []Value) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	refCols, err := s.referencedColumns(x.Table)
-	if err != nil {
-		return nil, err
-	}
 	var affected int64
 	for _, r := range rows {
-		if err := s.checkDeleteParents(sc, r, refCols); err != nil {
-			return nil, err
-		}
-		expect, err := s.freshTs(x.Table, r.ID)
+		n, err := s.deleteWithActions(sc, r, 0)
 		if err != nil {
 			return nil, err
 		}
-		if _, err := s.write(x.Table, r.ID, nil, expect); err != nil {
-			if errors.Is(err, ErrConflict) {
-				return nil, fmt.Errorf("sql: concurrent delete on %q, retry the statement", r.ID)
-			}
-			return nil, err
-		}
-		affected++
+		affected += int64(n)
 	}
 	return &Result{Tag: fmt.Sprintf("DELETE %d", affected), Affected: affected}, nil
 }
@@ -611,8 +673,8 @@ func (s *Session) delete(x *DeleteStmt, args []Value) (*Result, error) {
 // ---------- SELECT ----------
 
 func (s *Session) selectRows(x *SelectStmt, args []Value) (*Result, error) {
-	// 子查询先物化成值，再走正常路径；EXPLAIN 之类不会走到这里，不受影响。
-	if x.Table != "" && (hasSubquery(x.Where) || anyItemHasSubquery(x.Items)) {
+	// 子查询先物化成值（或关联闭包），再走正常路径；EXPLAIN 不会走到这里，不受影响。
+	if hasSubquery(x.Where) || anyItemHasSubquery(x.Items) {
 		prepared, err := s.prepareSelect(x, args)
 		if err != nil {
 			return nil, err
@@ -620,21 +682,7 @@ func (s *Session) selectRows(x *SelectStmt, args []Value) (*Result, error) {
 		x = prepared
 	}
 	if x.Table == "" {
-		// 无 FROM：一行空行，只允许常量、标量函数与（非关联）标量子查询
-		if anyItemHasSubquery(x.Items) {
-			items := make([]SelectItem, len(x.Items))
-			for i, it := range x.Items {
-				n := it
-				var err error
-				if !it.Star {
-					if n.Expr, err = s.rewriteSubqueries(it.Expr, args); err != nil {
-						return nil, err
-					}
-				}
-				items[i] = n
-			}
-			return selectConstants(items, args)
-		}
+		// 无 FROM：一行空行，只允许常量、标量函数与标量子查询
 		return selectConstants(x.Items, args)
 	}
 	// 有 JOIN 或派生表走连接执行器（索引探测/哈希连接 + 分阶段谓词下推）
@@ -659,22 +707,58 @@ func (s *Session) selectRows(x *SelectStmt, args []Value) (*Result, error) {
 			}
 		}
 	}
-	for _, c := range x.GroupBy {
-		if _, ok := sc.colType(c); !ok {
-			return nil, &ErrNoColumn{Name: c, Table: x.Table}
+	// GROUP BY / ORDER BY 里允许写 t.col：单表查询里把它规范化成裸列名，
+	// 但要确认限定名确实是这张表（写成别的表名必须报错，不能悄悄当成裸列）。
+	normQual := func(name string) (string, error) {
+		qual, col := splitQual(name)
+		if qual != "" && !strings.EqualFold(qual, x.Table) && !(x.Alias != "" && strings.EqualFold(qual, x.Alias)) {
+			return "", fmt.Errorf("sql: missing FROM-clause entry for table %q", qual)
 		}
+		return col, nil
+	}
+	for i, g := range x.GroupBy {
+		col, err := normQual(g)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := sc.colType(col); !ok {
+			return nil, &ErrNoColumn{Name: col, Table: x.Table}
+		}
+		x.GroupBy[i] = col
 	}
 	needAll := x.GroupBy != nil || hasAggInList(x.Items) || x.Distinct
-	for _, o := range x.OrderBy {
-		if _, ok := sc.colType(o.Col); ok {
+	for i := range x.OrderBy {
+		o := &x.OrderBy[i]
+		col, err := normQual(o.Col)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := sc.colType(col); ok {
+			o.Col = col
 			continue
 		}
 		// 聚合查询里 ORDER BY 可以引用 SELECT 的别名（ORDER BY n DESC）
 		if needAll && aliasExists(x.Items, o.Col) {
 			continue
 		}
-		return nil, &ErrNoColumn{Name: o.Col, Table: x.Table}
+		if aliasExists(x.Items, col) {
+			o.Col = col
+			continue
+		}
+		return nil, &ErrNoColumn{Name: col, Table: x.Table}
 	}
+	// COUNT(*) 快路径：没有条件、没有分组时直接让引擎数行，不拉文档
+	if n, ok, err := s.fastCount(x); ok {
+		if err != nil {
+			return nil, err
+		}
+		name := "count"
+		if x.Items[0].Alias != "" {
+			name = x.Items[0].Alias
+		}
+		return &Result{Columns: []string{name}, Rows: [][]Value{{IntVal(n)}}, Tag: "SELECT 1", Affected: 1}, nil
+	}
+
 	rows, err := s.match(x.Table, sc, x.Where, args, !needAll)
 	if err != nil {
 		return nil, err
@@ -721,6 +805,25 @@ func (s *Session) selectRows(x *SelectStmt, args []Value) (*Result, error) {
 	res.Tag = fmt.Sprintf("SELECT %d", len(res.Rows))
 	res.Affected = int64(len(res.Rows))
 	return res, nil
+}
+
+// fastCount 识别「SELECT COUNT(*) FROM t」这种最朴素的全表计数，
+// 交给引擎的计数快路径（不解析 JSON、无 TTL 时跳过逐行过期检查）。
+func (s *Session) fastCount(x *SelectStmt) (int64, bool, error) {
+	if x.Table == "" || x.FromSub != nil || len(x.Joins) > 0 || x.Where != nil ||
+		len(x.GroupBy) > 0 || x.Having != nil || x.Distinct || len(x.Items) != 1 || x.Items[0].Star {
+		return 0, false, nil
+	}
+	fe, ok := x.Items[0].Expr.(*FuncExpr)
+	if !ok || fe.Name != "count" || !fe.Star {
+		return 0, false, nil
+	}
+	c, ok := s.db.store.(Counter)
+	if !ok {
+		return 0, false, nil
+	}
+	n, err := c.Count(x.Table)
+	return n, true, err
 }
 
 func aliasExists(items []SelectItem, name string) bool {
@@ -828,6 +931,9 @@ func (s *Session) freshTs(table, id string) (int64, error) {
 // match 找出满足 WHERE 的行。pointOnly=true 表示调用方只要「能提前截断」的结果（无排序、无聚合），
 // 这时遇到 LIMIT 就能停，减少扫描；否则必须扫完。
 func (s *Session) match(table string, sc *Schema, where Expr, args []Value, canStopEarly bool) ([]Row, error) {
+	if t := s.cte(table); t != nil {
+		return s.cteScan(t, where, args)
+	}
 	if where != nil {
 		if rows, ok, err := s.compositeLookup(table, sc, where, args); ok {
 			return rows, err
@@ -865,6 +971,9 @@ func (s *Session) match(table string, sc *Schema, where Expr, args []Value, canS
 }
 
 func (s *Session) scanAll(table string, where Expr, args []Value, canStopEarly bool) ([]Row, error) {
+	if t := s.cte(table); t != nil {
+		return s.cteScan(t, where, args)
+	}
 	sc, _ := s.loadSchema(table)
 	var out []Row
 	cursor := ""
@@ -1003,6 +1112,8 @@ func exprCols(e Expr) []string {
 			walk(v.Lo)
 			walk(v.Hi)
 		case *IsNullExpr:
+			walk(v.X)
+		case *BoundInExpr:
 			walk(v.X)
 		case *FuncExpr:
 			if v.Arg != nil {

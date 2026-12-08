@@ -375,6 +375,35 @@ func (s *Shards) DeleteRange(table, idPrefix string, limit int) (int, uint64, er
 }
 
 // ReindexTable 在全部有该表数据的分片上重建索引；不存在的分片返回 0 条，不算错误。
+// CountRecords 数一张表的总行数：分片模式下各片求和（并行），单片模式下就是一次计数扫。
+func (s *Shards) CountRecords(table, idPrefix string) (int64, error) {
+	s.barrier.RLock()
+	engines := append([]*engine.Engine(nil), s.engines...)
+	s.barrier.RUnlock()
+	var total int64
+	var firstErr error
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, e := range engines {
+		wg.Add(1)
+		go func(e *engine.Engine) {
+			defer wg.Done()
+			n, err := e.CountRecords(table, idPrefix)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
+			total += n
+		}(e)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return 0, firstErr
+	}
+	return total, nil
+}
+
 func (s *Shards) ReindexTable(table string) (int, error) {
 	s.barrier.Lock()
 	defer s.barrier.Unlock()
