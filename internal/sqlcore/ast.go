@@ -38,11 +38,21 @@ type (
 		Distinct bool
 		Items    []SelectItem
 		Table    string
+		Alias    string // 基表别名
+		Joins    []Join // 左深连接链，按书写顺序
 		Where    Expr
 		GroupBy  []string
 		OrderBy  []OrderKey
 		Limit    int // -1 表示未指定
 		Offset   int
+	}
+
+	// Join 是一条连接子句。目前只支持等值连接：ON 必须是若干「列 = 列」用 AND 串起来。
+	Join struct {
+		Table string
+		Alias string
+		Left  bool // LEFT [OUTER] JOIN
+		On    Expr
 	}
 	BeginStmt    struct{}
 	CommitStmt   struct{}
@@ -99,7 +109,10 @@ type (
 
 	LitExpr   struct{ V Value }
 	ParamExpr struct{ N int } // $n 用 1 起编号；? 由解析器按出现顺序编号
-	ColExpr   struct{ Name string }
+	ColExpr   struct {
+		Name string // 列名本身，不含表限定
+		Qual string // 表名或别名限定（t.col 里的 t），单表查询为空
+	}
 	UnaryExpr struct {
 		Op string // "-" 或 "NOT"
 		X  Expr

@@ -20,6 +20,13 @@ func eval(e Expr, row map[string]Value, args []Value) (Value, error) {
 		if row == nil {
 			return NullVal(), fmt.Errorf("sql: column %q cannot be used here", x.Name)
 		}
+		// JOIN 的合并视图里有「限定名」键（e.name）；单表查询里只有裸列名，
+		// 所以限定名查不到时回落到裸列名（限定名合法性在解析阶段已经校验过）。
+		if x.Qual != "" {
+			if v, ok := row[strings.ToLower(x.Qual)+"."+strings.ToLower(x.Name)]; ok {
+				return v, nil
+			}
+		}
 		return row[strings.ToLower(x.Name)], nil
 	case *UnaryExpr:
 		v, err := eval(x.X, row, args)

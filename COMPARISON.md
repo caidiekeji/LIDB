@@ -19,7 +19,7 @@
 
 | 能力维度 | MySQL / PostgreSQL | LIDB 现状 | 判定 |
 |---|---|---|---|
-| 查询语言 | 完整 SQL：优化器、JOIN、子查询、窗口函数、CTE | 有**手写 SQL 子集**（`internal/sqlcore`）：CREATE/DROP TABLE、单列索引、INSERT/UPDATE/DELETE、SELECT（WHERE/ORDER BY/LIMIT/OFFSET/DISTINCT/GROUP BY/聚合/LIKE/IN/BETWEEN/IS NULL）、SHOW TABLES/DESCRIBE。没有优化器、JOIN、子查询、窗口函数、CTE | 部分达标（子集，明确报错而非静默错答） |
+| 查询语言 | 完整 SQL：优化器、JOIN、子查询、窗口函数、CTE | 有**手写 SQL 子集**（`internal/sqlcore`）：CREATE/DROP TABLE、单列索引、INSERT/UPDATE/DELETE、SELECT（WHERE/ORDER BY/LIMIT/OFFSET/DISTINCT/GROUP BY/聚合/LIKE/IN/BETWEEN/IS NULL）、SHOW TABLES/DESCRIBE。有 INNER/LEFT JOIN（等值连接、谓词分阶段下推），但没有代价优化器、子查询、窗口函数、CTE | 部分达标（子集，明确报错而非静默错答） |
 | 并发模型 | 多连接多会话，连接池，读写并行 | 单进程多 goroutine；MVCC 快照读不加读锁；每个分片一个写者，写入走组提交 | 部分达标。进程内并发够用，没有会话/连接概念 |
 | 索引类型 | B+Tree / 哈希 / 全文 / GiST / GIN / BRIN / 空间 | 自建二级索引：字段等值、按表声明的排序索引、TTL 到期索引；无复合、倒排、全文、空间 | 部分达标 |
 | 事务 | 多隔离级别、行级 MVCC、显式事务 | SQL 层有 BEGIN/COMMIT/ROLLBACK（单会话、缓冲写后一次性提交）；数据面有单批原子写（`batch` 全成或全败）、CAS、幂等 token、TTL；跨分片批写原子且有**单次读可见性屏障**；**没有**隔离级别选择，HTTP 通道上不跨请求持有事务 | 部分达标 |
@@ -34,7 +34,7 @@
 
 ## 明确未达项与原因
 
-1. **SQL 层**：有手写解析器与执行器，但**没有查询优化器**，也没有 JOIN / 子查询 / 窗口函数 / CTE /
+1. **SQL 层**：有手写解析器与执行器，但**没有基于代价的查询优化器**（只有规则式下推与主键/二级索引选择），JOIN 仅支持等值连接，仍没有子查询 / 窗口函数 / CTE /
    多列索引。复杂报表、跨表聚合仍然该用真正的 SQL 数据库。
 2. **共识级复制**：只实现了 Raft 的选举部分（任期 + 投票 + 心跳 + 写栅栏），日志复制仍是旁路拉/推。
    因此没有「未提交日志回滚」，分区恢复靠 LWW。要做真共识，得把复制、快照传输、成员变更一起做完。

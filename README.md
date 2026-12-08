@@ -193,7 +193,9 @@ print(sql("SELECT id, name FROM users WHERE age > $1", [18])["rows"])
 `LIKE` / `IN` / `BETWEEN` / `IS [NOT] NULL`）、`BEGIN` / `COMMIT` / `ROLLBACK`，
 以及自省命令 `SHOW TABLES` / `DESCRIBE t`（`DESC t`、`SHOW COLUMNS FROM t` 等价）。
 
-明确不做并直接报错：`JOIN`、`HAVING`、子查询、窗口函数、`COUNT(DISTINCT …)`、多列索引。
+支持多表连接：`INNER JOIN` / `LEFT [OUTER] JOIN`，可连续写多张表（左深树），`ON` 为「列 = 列」等值条件（可用 `AND` 组合），谓词按引用表分阶段下推，连接结果上可继续 `WHERE` / `GROUP BY` / 聚合 / `ORDER BY` / `LIMIT`。
+
+明确不做并直接报错：`RIGHT/FULL/CROSS JOIN`、非等值 `ON`、`HAVING`、子查询、派生表、窗口函数、`COUNT(DISTINCT …)`、多列索引。
 `UPDATE` / `DELETE` 没有 `WHERE` 会被拒绝，避免全表误伤。
 
 **这一版主动砍掉了 PG/MySQL 线协议**（0.11.0 起）：不实现别人的报文，也就不承诺别人的语义与元数据，

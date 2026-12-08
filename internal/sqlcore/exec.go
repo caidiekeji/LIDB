@@ -562,6 +562,13 @@ func (s *Session) selectRows(x *SelectStmt, args []Value) (*Result, error) {
 		// 无 FROM：一行空行，只允许常量与标量函数
 		return selectConstants(x.Items, args)
 	}
+	// 有 JOIN 走连接执行器（哈希连接 + 分阶段谓词下推）
+	if len(x.Joins) > 0 {
+		return s.selectJoin(x, args)
+	}
+	if err := checkSingleTableQuals(x); err != nil {
+		return nil, err
+	}
 	sc, err := s.loadSchema(x.Table)
 	if err != nil {
 		return nil, err
@@ -974,3 +981,36 @@ func docValues(doc json.RawMessage) map[string]Value {
 
 // Store 暴露底层存储，供 -migrate 这类需要直接搬记录的维护命令使用。
 func (d *DB) Store() Store { return d.store }
+
+// checkSingleTableQuals 保证单表查询里出现的 t.col 只指向这张表本身，
+// 避免把 employees.name 写成 departments.name 这类错误静默通过。
+func checkSingleTableQuals(x *SelectStmt) error {
+	allowed := []string{x.Table, x.Alias}
+	check := func(e Expr) error {
+		for _, col := range walkCols(e) {
+			if col.Qual == "" {
+				continue
+			}
+			ok := false
+			for _, a := range allowed {
+				if a != "" && strings.EqualFold(a, col.Qual) {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				return fmt.Errorf("sql: missing FROM-clause entry for table %q", col.Qual)
+			}
+		}
+		return nil
+	}
+	for _, it := range x.Items {
+		if err := check(it.Expr); err != nil {
+			return err
+		}
+	}
+	if err := check(x.Where); err != nil {
+		return err
+	}
+	return nil
+}

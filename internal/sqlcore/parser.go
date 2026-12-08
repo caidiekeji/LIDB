@@ -526,15 +526,64 @@ func (p *Parser) parseSelect() (Stmt, error) {
 		return nil, err
 	}
 	st.Table = table
-	if p.isKw("as") || p.peek().Kind == TokIdent && !p.isKw("where") && !p.isKw("group") && !p.isKw("order") && !p.isKw("limit") && !p.isKw("offset") {
-		// 表别名：本库无 JOIN，别名没有实际作用，吃掉即可
-		if p.acceptKw("as") {
-			if _, err := p.ident(); err != nil {
+	if p.acceptKw("as") {
+		alias, err := p.ident()
+		if err != nil {
+			return nil, err
+		}
+		st.Alias = alias
+	} else if t := p.peek(); t.Kind == TokIdent && !isClauseKw(t.Text) {
+		st.Alias = t.Text
+		p.i++
+	}
+	// 连接链：INNER / LEFT [OUTER] JOIN，可连续书写（左深树）
+joinLoop:
+	for {
+		left := false
+		switch {
+		case p.isKw("join"):
+			p.i++
+		case p.isKw("inner"):
+			p.i++
+			if err := p.expectKw("join"); err != nil {
 				return nil, err
 			}
-		} else {
+		case p.isKw("left"):
+			p.i++
+			p.acceptKw("outer")
+			if err := p.expectKw("join"); err != nil {
+				return nil, err
+			}
+			left = true
+		case p.isKw("right"), p.isKw("full"):
+			return nil, p.errf("only INNER and LEFT JOIN are supported")
+		case p.isKw("cross"):
+			return nil, p.errf("CROSS JOIN is not supported, use JOIN ... ON")
+		default:
+			break joinLoop
+		}
+		tbl, err := p.ident()
+		if err != nil {
+			return nil, err
+		}
+		jn := Join{Table: tbl, Left: left}
+		if p.acceptKw("as") {
+			if jn.Alias, err = p.ident(); err != nil {
+				return nil, err
+			}
+		} else if t := p.peek(); t.Kind == TokIdent && !isClauseKw(t.Text) {
+			jn.Alias = t.Text
 			p.i++
 		}
+		if err := p.expectKw("on"); err != nil {
+			return nil, err
+		}
+		on, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		jn.On = on
+		st.Joins = append(st.Joins, jn)
 	}
 	if p.acceptKw("where") {
 		e, err := p.parseExpr()
@@ -548,7 +597,7 @@ func (p *Parser) parseSelect() (Stmt, error) {
 			return nil, err
 		}
 		for {
-			col, err := p.ident()
+			col, err := p.qualified()
 			if err != nil {
 				return nil, err
 			}
@@ -567,7 +616,7 @@ func (p *Parser) parseSelect() (Stmt, error) {
 			return nil, err
 		}
 		for {
-			col, err := p.ident()
+			col, err := p.qualified()
 			if err != nil {
 				return nil, err
 			}
@@ -918,16 +967,44 @@ func (p *Parser) parsePrimary() (Expr, error) {
 			}
 			return fe, nil
 		}
-		// 表名限定列：t.col 只取 col
+		// 表名限定列：t.col 同时保留限定名，JOIN 时按限定名消歧
 		if p.peek().Kind == TokPunct && p.peek().Text == "." {
 			p.i++
 			col, err := p.ident()
 			if err != nil {
 				return nil, err
 			}
-			name = col
+			return &ColExpr{Name: col, Qual: name}, nil
 		}
 		return &ColExpr{Name: name}, nil
 	}
 	return nil, p.errf("unexpected %q in expression", t.Text)
+}
+
+// qualified 读一个可能带表限定的列名（t.col），返回原文 "t.col" 或 "col"。
+func (p *Parser) qualified() (string, error) {
+	name, err := p.ident()
+	if err != nil {
+		return "", err
+	}
+	if p.peek().Kind == TokPunct && p.peek().Text == "." {
+		p.i++
+		col, err := p.ident()
+		if err != nil {
+			return "", err
+		}
+		return name + "." + col, nil
+	}
+	return name, nil
+}
+
+// isClauseKw 判断某个词是不是会跟在 FROM 后面的子句关键字，
+// 用它来区分「表别名」和「下一个子句」。
+func isClauseKw(s string) bool {
+	switch strings.ToLower(s) {
+	case "where", "group", "order", "limit", "offset", "join", "inner", "left", "right",
+		"full", "cross", "on", "having", "union", "for", "as":
+		return true
+	}
+	return false
 }
