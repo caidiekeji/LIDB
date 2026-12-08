@@ -183,6 +183,9 @@ func Open(dir string, opts Options) (*DB, error) {
 	}
 	d.bgWG.Add(1)
 	go d.maintenance()
+	// 开机就踢一次：重启前可能已经攒了 >= L0Trigger 个 L0 文件，
+	// 若只等下一次 memtable 攒满 4MB 才唤醒维护，这段窗口里的读要吃满读放大。
+	d.kick()
 	return d, nil
 }
 
