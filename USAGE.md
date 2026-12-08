@@ -167,17 +167,24 @@ curl -s -X POST http://127.0.0.1:9712/v2/sql \
 # {"columns":["count"],"rows":[[3]],"tag":"SELECT 1","affected":0}
 ```
 
-能用的语句：`CREATE TABLE`（`PRIMARY KEY`、`int/float/bool/text/json`）、`DROP TABLE`、
-`CREATE [UNIQUE] INDEX`（单列）、`INSERT`、`UPDATE`、`DELETE`、`SELECT`（`WHERE` / `ORDER BY` / `LIMIT` /
-`OFFSET` / `DISTINCT` / `GROUP BY` / `COUNT·SUM·AVG·MIN·MAX` / `LIKE` / `IN` / `BETWEEN` / `IS [NOT] NULL`）、
+能用的语句：`CREATE TABLE`（`PRIMARY KEY`、`NOT NULL`、`DEFAULT`、`UNIQUE`、`CHECK`、`REFERENCES` 与表级多列
+`FOREIGN KEY`、`ON DELETE RESTRICT/CASCADE/SET NULL/SET DEFAULT`、`DEFERRABLE INITIALLY DEFERRED`；类型
+`int/float/decimal/date/timestamp/bool/text/json`）、`DROP TABLE`、`CREATE [UNIQUE] INDEX`（单列与复合）、
+`ALTER TABLE`（加列/删列/改列名/改表名）、`INSERT`（多行、`INSERT … SELECT`）、`UPDATE`、`DELETE`、
+`SELECT`（`WHERE` / `ORDER BY`（含序号）/ `LIMIT` / `OFFSET` / `DISTINCT` / `GROUP BY` / `HAVING` /
+`COUNT·SUM·AVG·MIN·MAX` 与 `COUNT(DISTINCT …)` / `LIKE` / `IN` / `BETWEEN` / `IS [NOT] NULL` / `||` 连接）、
+`INNER/LEFT/RIGHT/FULL/CROSS JOIN`、子查询（含关联）、派生表、`WITH`（含 `WITH RECURSIVE`，主体可接
+`INSERT/UPDATE/DELETE`）、`UNION` / `UNION ALL`、窗口函数（含命名窗口与 `ROWS`/`RANGE` 帧、`LAG`/`LEAD`）、
+`BEGIN [ISOLATION LEVEL …]` / `COMMIT` / `ROLLBACK` / `SAVEPOINT`、`ANALYZE`、`EXPLAIN`、
 `SHOW TABLES`、`DESCRIBE t`。参数化用 `$1…$n`，值放 `params` 数组。
 
-不支持的会直接报错，不会静默返回错结果：`JOIN`、`HAVING`、子查询、窗口函数、`COUNT(DISTINCT …)`、多列索引；
-`UPDATE` / `DELETE` 不带 `WHERE` 也会被拒绝。
+解析器、执行器、优化器都是自研的；不支持的写法直接报错，不会静默返回错结果。`UPDATE` / `DELETE`
+不带 `WHERE` 也会被拒绝（要清空表请 `DROP TABLE`）。
 
 **三件必须知道的事**：
 
-1. 一次请求一条语句、一个事务——跨请求事务不支持；要多语句原子性用文档批写 `/v2/tables/{t}/batch`；
+1. 一次请求只收一条语句。要跨请求的多语句事务，请求体里带同一个 `session` 字段（空闲 2 分钟回收，
+   未提交的事务会回滚）；不带 `session` 时发 `BEGIN` 会明确报错，不会返回一个空转的 `BEGIN`；
 2. 通道没有 TLS，Key 是明文过网的：对外请放内网、加反向代理或套隧道；
 3. `ORDER BY` 的 NULL 恒排最后；DDL 在事务里隐式提交且不回滚；跨表事务不是全局原子。
 
