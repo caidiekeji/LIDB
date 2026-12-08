@@ -2,6 +2,8 @@
 
 自研数据库：**LSM 存储引擎 + HNSW 向量索引**，纯 Go 标准库实现，不依赖 SQLite 或任何第三方存储库。
 面向 AI / RAG 与普通 Web 应用：同一套接口既能存 JSON 文档，也能存向量并按近邻检索。
+凭据有两条路：给人用的**账户 + 密码**（登录换会话 token、可改密可注销、忘了能离线重置），
+和给机器用的 **API Key**。
 
 - 引擎设计与实测数字：[ENGINE.md](ENGINE.md)
 - 完整开发过程（需求演变、磁盘格式、踩过的坑、瓶颈清单）：[DATABASE-DEV.md](DATABASE-DEV.md)
@@ -59,8 +61,12 @@ go run ./cmd/lidb -addr :9712 -dir data/lidb -shards 4 -web web
 | `-web` | `web` | 管理台静态目录，空字符串则只提供接口 |
 | `LIDB_FSYNC=1` | 关 | 每次提交都 fsync |
 
-首次启动会在日志里打印一把 **admin Key（只显示一次）**，浏览器打开 `http://localhost:9712`，
-把 Key 粘进顶部输入框即可使用管理台。
+首次启动会在日志里打印两样东西（都只显示一次）：一把 **admin API Key**，和一个 **admin 账户密码**。
+- 机器接入：把 Key 放进 `Authorization: Bearer <key>`；
+- 人用管理台：浏览器打开 `http://localhost:9712`，顶栏用**用户名 + 密码**登录（不用再记 Key），
+  `#/users` 页可以改密、开号、重置、删除；
+- **忘了密码或丢了 Key**：停服务后 `lidb -dir <数据目录> -reset-admin` 会重置并打印新密码，
+  不需要任何凭据（`lidb -passwd <用户>` 重置指定账户）。详见 [USAGE.md](USAGE.md#19-账户与密码人用的凭据以及忘记凭据怎么办)。
 
 ```bash
 export KEY=<bootstrap key>

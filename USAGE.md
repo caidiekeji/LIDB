@@ -104,6 +104,62 @@ Invoke-RestMethod -Method Post -Uri http://localhost:9712/v2/tables/orders/batch
 
 ---
 
+## 1.9 账户与密码：人用的凭据，以及忘记凭据怎么办
+
+首次启动（库里还没有任何账户时）服务会在日志里打印一次性密码：
+
+```
+bootstrap admin account (shown once): username=admin password=amGN-bRLp-MSSv-mqnq
+```
+
+拿它换一把会话 token，之后照常用 `Authorization: Bearer <token>`：
+
+```bash
+curl -X POST localhost:9712/v2/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"amGN-bRLp-MSSv-mqnq"}'
+# {"key":"...","username":"admin","scope":"admin","expires_at":1796804998,"must_change":false}
+```
+
+命令行两个入口（token 放 `LIDB_KEY` 里给其它命令复用）：
+
+```bash
+lidbctl login -user admin                 # 交互式输密码，打印 export LIDB_KEY=...
+lidbctl passwd -old '<当前密码>'           # 改我自己的密码（会作废该账户全部会话）
+lidbctl user ls                            # 账户列表（需要 admin 凭据）
+lidbctl user add -name alice -scope write  # 开号
+lidbctl user passwd -name alice            # 重置别人密码（对方下次登录必须先改密）
+lidbctl user rm -name alice                # 删号（会话立即作废）
+```
+
+管理台右上角也有「账户 / 密码 / 登录」；`#/users` 页能看自己的身份、改密、开号、重置、删除。
+
+### 忘记密码、或者连 admin Key 也丢了
+
+**停服务，在数据目录上直接重置**——不需要任何凭据：
+
+```bash
+lidb -dir /var/lib/lidb -reset-admin      # 重置 admin，打印新的一次性密码
+lidb -dir /var/lib/lidb -passwd alice     # 重置指定账户（从 stdin 或 LIDB_PASSWORD 读新密码）
+```
+
+为什么允许「无凭据重置」：能在这台机器上打开数据目录的人，本来就能拷走全部数据；真正的安全边界是文件系统权限，
+而不是数据库自己藏一把钥匙。反过来，**线上接口永远不提供无凭据改密**，否则远程就能接管库。
+
+几条硬规则（都是故意的）：
+
+| 规则 | 为什么 |
+|---|---|
+| 会话 token 有有效期（默认 12 小时，最长 30 天） | 登录态不该是永久的；过期不续就重新登录 |
+| 改密 / 删号会作废该账户**全部**会话 | 否则「改密」只是改了个字段，旧 token 还能用 |
+| 管理员重置后默认「下次登录必须先改密」 | 一次性密码只能用来改密或登出，别的接口一律 403 |
+| 最后一个 admin 删不掉、也降不了级 | 防止在管理台上把自己锁在门外（真锁死了走 `-reset-admin`） |
+| 同一用户名 + 来源地址连续 5 次失败后退避 30 秒起（上限 5 分钟） | 挡脚本爆破；退避期间正确密码也不放行 |
+
+密码存储：PBKDF2-HMAC-SHA256，60000 轮、16 字节随机盐，库内只有盐与摘要（`#usr|<name>` 记录）。
+
+---
+
 ## 2. 启动参数
 
 | 参数 | 默认 | 说明 |
@@ -123,6 +179,8 @@ Invoke-RestMethod -Method Post -Uri http://localhost:9712/v2/tables/orders/batch
 | `-heartbeat-interval` | `300ms` | 主发心跳的间隔 |
 | `-sql` | 开 | 在主端口上开 `POST /v2/sql` |
 | `-migrate` | — | 把旧名系统表搬成 `__lidb_schema` 后退出（不监听端口，用于更名前的老目录） |
+| `-reset-admin` | — | 离线把 admin 密码重置为随机值并打印一次后退出（忘记凭据时用） |
+| `-passwd <用户>` | — | 离线设置指定账户的密码（stdin 或 `LIDB_PASSWORD`），改完退出 |
 | `-version` | — | 打印版本与平台后退出 |
 
 **端口固定 9712**：管理台、JSON API、SQL 通道都走它。1024 以上的端口不需要 root。

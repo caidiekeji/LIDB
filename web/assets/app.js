@@ -4,7 +4,11 @@
   'use strict';
 
   var TOKEN_KEY = 'lidb_token';
-  var state = { token: localStorage.getItem(TOKEN_KEY) || '' };
+  var USER_KEY = 'lidb_user';
+  var state = {
+    token: localStorage.getItem(TOKEN_KEY) || '',
+    user: localStorage.getItem(USER_KEY) || ''
+  };
   var content = document.getElementById('content');
 
   // ---- 基础工具 ----
@@ -335,6 +339,98 @@
     };
   };
 
+  views.users = async function () {
+    page('账户', '账户是「人」的凭据（用户名 + 密码，可改密、可注销），API Key 是「机器」的凭据。两者并存，作用域 read < write < admin。',
+      '<section class="section"><div class="section-head"><h2>我的身份</h2></div>' +
+      '<div id="u-me"><p class="muted">读取中…</p></div></section>' +
+      '<section class="section"><div class="section-head"><h2>改我自己的密码</h2></div>' +
+      '<div class="row"><input class="input-narrow" id="u-old" type="password" placeholder="当前密码">' +
+      '<input class="input-narrow" id="u-new" type="password" placeholder="新密码（≥8 位）">' +
+      '<button id="u-self">改密</button></div>' +
+      '<p class="muted">改密会作废该账户名下所有会话（含当前这把），需要重新登录。</p></section>' +
+      '<section class="section"><div class="section-head"><h2>新建账户</h2></div>' +
+      '<div class="row"><input class="input-narrow" id="u-name" placeholder="用户名">' +
+      '<input class="input-narrow" id="u-pass" type="password" placeholder="初始密码（≥8 位）">' +
+      '<select class="input-narrow" id="u-scope2"><option value="read">read</option>' +
+      '<option value="write" selected>write</option><option value="admin">admin</option></select>' +
+      '<button id="u-add">创建</button></div></section>' +
+      '<section class="section"><div class="section-head"><h2>账户列表</h2></div>' +
+      '<div id="u-list"><p class="muted">读取中…</p></div></section>');
+
+    try {
+      var me = await api('/v2/auth/me');
+      document.getElementById('u-me').innerHTML =
+        row('名称', esc(me.name)) +
+        row('角色', esc(me.scope)) +
+        row('类型', me.owner ? '账户登录（' + esc(me.owner) + '）' : 'API Key') +
+        (me.expires_in ? row('剩余有效期', Math.max(0, Math.round(me.expires_in / 60)) + ' 分钟') : '') +
+        (me.must_change ? '<p class="muted">这是管理员发的一次性密码，先在本页改密。</p>' : '');
+    } catch (e) {
+      document.getElementById('u-me').innerHTML = '<p class="muted">未登录或凭据无效：' + esc(e.message) + '</p>';
+    }
+
+    document.getElementById('u-self').onclick = async function () {
+      var oldPw = document.getElementById('u-old').value;
+      var newPw = document.getElementById('u-new').value;
+      try {
+        await api('/v2/auth/password', { method: 'POST', body: { old_password: oldPw, new_password: newPw } });
+        state.token = '';
+        localStorage.removeItem(TOKEN_KEY);
+        renderAuthBar();
+        notice('密码已改，旧会话全部作废，请重新登录。');
+        views.users();
+      } catch (e) { notice(e.message, 'error'); }
+    };
+
+    document.getElementById('u-add').onclick = async function () {
+      var name = document.getElementById('u-name').value.trim();
+      var pw = document.getElementById('u-pass').value;
+      var scope = document.getElementById('u-scope2').value;
+      try {
+        await api('/v2/users', { method: 'POST', body: { username: name, password: pw, scope: scope } });
+        notice('账户 ' + name + ' 已创建。');
+        views.users();
+      } catch (e) { notice(e.message, 'error'); }
+    };
+
+    var list = document.getElementById('u-list');
+    try {
+      var res = await api('/v2/users');
+      list.innerHTML = '<table class="table"><thead><tr><th>用户名</th><th>角色</th><th>待改密</th><th>操作</th></tr></thead><tbody>' +
+        res.users.map(function (u) {
+          return '<tr><td class="mono">' + esc(u.username) + '</td><td>' + esc(u.scope) + '</td>' +
+            '<td>' + (u.must_change ? '是' : '') + '</td>' +
+            '<td><button class="ghost" data-reset="' + esc(u.username) + '">重置密码</button>' +
+            '<button class="ghost" data-del="' + esc(u.username) + '">删除</button></td></tr>';
+        }).join('') + '</tbody></table>';
+
+      Array.prototype.forEach.call(list.querySelectorAll('[data-reset]'), function (b) {
+        b.onclick = async function () {
+          var pw = window.prompt('给 ' + b.getAttribute('data-reset') + ' 设置新密码（≥8 位），对方下次登录必须改：');
+          if (!pw) return;
+          try {
+            await api('/v2/users/' + encodeURIComponent(b.getAttribute('data-reset')) + '/password',
+              { method: 'POST', body: { password: pw, must_change: true } });
+            notice('已重置，该账户所有会话已作废。');
+          } catch (e) { notice(e.message, 'error'); }
+        };
+      });
+      Array.prototype.forEach.call(list.querySelectorAll('[data-del]'), function (b) {
+        b.onclick = async function () {
+          var name = b.getAttribute('data-del');
+          if (!window.confirm('删除账户 ' + name + '？它的会话会立即作废。')) return;
+          try {
+            await api('/v2/users/' + encodeURIComponent(name), { method: 'DELETE' });
+            notice('账户 ' + name + ' 已删除。');
+            views.users();
+          } catch (e) { notice(e.message, 'error'); }
+        };
+      });
+    } catch (e) {
+      list.innerHTML = '<p class="muted">需要 admin 权限：' + esc(e.message) + '</p>';
+    }
+  };
+
   views.api = function () {
     page('接口', '全部接口都在 /v2 前缀下，鉴权头 Authorization: Bearer <key>。',
       '<section class="section"><div class="section-head"><h2>系统</h2></div>' +
@@ -391,16 +487,48 @@
 
   // ---- 路由与登录态 ----
 
-  var routes = ['overview', 'records', 'vectors', 'keys', 'api'];
+  var routes = ['overview', 'records', 'vectors', 'keys', 'users', 'api'];
 
   function renderAuthBar() {
     var bar = document.getElementById('auth-bar');
     bar.innerHTML =
+      '<label for="login-user">账户</label>' +
+      '<input id="login-user" class="input-narrow" placeholder="用户名" value="' + esc(state.user) + '">' +
+      '<input id="login-pass" class="input-narrow" type="password" placeholder="密码">' +
+      '<button id="login-go">登录</button>' +
+      '<button class="ghost" id="login-out">退出</button>' +
+      '<span class="muted" id="auth-state">' + (state.token ? '已配置凭据' : '未登录：写操作会被拒绝') + '</span>' +
       '<label for="token-input">API Key</label>' +
       '<input id="token-input" type="password" placeholder="粘贴 Bearer Key" value="' + esc(state.token) + '">' +
       '<button id="token-save">保存</button>' +
-      '<button class="ghost" id="token-clear">清除</button>' +
-      '<span class="muted">' + (state.token ? '已配置' : '未配置，写操作会被拒绝') + '</span>';
+      '<button class="ghost" id="token-clear">清除</button>';
+
+    document.getElementById('login-go').onclick = async function () {
+      var user = document.getElementById('login-user').value.trim();
+      var pass = document.getElementById('login-pass').value;
+      try {
+        var r = await api('/v2/auth/login', { method: 'POST', body: { username: user, password: pass } });
+        state.token = r.key;
+        state.user = r.username;
+        localStorage.setItem(TOKEN_KEY, state.token);
+        localStorage.setItem(USER_KEY, state.user);
+        document.getElementById('login-pass').value = '';
+        renderAuthBar();
+        notice(r.must_change ? '这是管理员发的一次性密码：先到「账户」页改密，其它接口暂时被拒。' :
+          '已登录 ' + r.username + '（' + r.scope + '）');
+        route();
+      } catch (e) { notice(e.message, 'error'); }
+    };
+    document.getElementById('login-out').onclick = async function () {
+      try { if (state.token) await api('/v2/auth/logout', { method: 'POST' }); } catch (e) { /* 过期了也算登出 */ }
+      state.token = '';
+      state.user = '';
+      localStorage.removeItem(TOKEN_KEY);
+      localStorage.removeItem(USER_KEY);
+      renderAuthBar();
+      notice('已退出登录。');
+      route();
+    };
     document.getElementById('token-save').onclick = function () {
       state.token = document.getElementById('token-input').value.trim();
       localStorage.setItem(TOKEN_KEY, state.token);
@@ -409,6 +537,7 @@
     };
     document.getElementById('token-clear').onclick = function () {
       state.token = '';
+      state.user = '';
       localStorage.removeItem(TOKEN_KEY);
       renderAuthBar();
       route();
@@ -427,6 +556,18 @@
   }
 
   renderAuthBar();
+  // 有凭据时补一次身份回显：登录态的 token 过期了也能立刻看出来，而不是等某个请求 401。
+  if (state.token) {
+    api('/v2/auth/me').then(function (me) {
+      var el = document.getElementById('auth-state');
+      if (!el) return;
+      el.textContent = '当前：' + (me.owner ? me.owner : me.name) + '（' + me.scope + '）' +
+        (me.expires_in ? ' · 剩 ' + Math.max(0, Math.round(me.expires_in / 60)) + ' 分' : '');
+    }).catch(function () {
+      var el = document.getElementById('auth-state');
+      if (el) el.textContent = '凭据无效或已过期';
+    });
+  }
   window.addEventListener('hashchange', route);
   route();
 })();

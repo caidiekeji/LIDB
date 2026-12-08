@@ -1,0 +1,375 @@
+package api2
+
+// 账户与登录相关的 HTTP 面。
+//
+// 设计取舍：
+//   - 登录换来的仍是 Bearer token，复用同一套鉴权路径，不引入第二种中间件；
+//   - 会话 token 带过期时间与属主，改密/删号时按属主一次性作废（不然改密是假的）；
+//   - 「必须改密」的 token 只能用来自改密码或登出，其余路由一律 403，
+//     避免管理员发的一次性密码被拿去当长期凭据；
+//   - 失败计数按「用户名 + 来源地址」在内存里做指数退避，挡住脚本爆破；
+//     进程重启后计数清零，这是有意的：宁可放宽一点，也不把「被锁死」写进磁盘。
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/caidiekeji/LIDB/internal/engine"
+)
+
+const (
+	loginMaxFails   = 5
+	loginLockBase   = 30 * time.Second
+	loginLockMax    = 5 * time.Minute
+	maxLoginBodyLen = 1 << 16
+)
+
+type loginThrottle struct {
+	mu    sync.Mutex
+	state map[string]*loginState
+}
+
+type loginState struct {
+	fails int
+	until time.Time
+}
+
+func (t *loginThrottle) blocked(key string) time.Duration {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if s := t.state[key]; s != nil {
+		if d := time.Until(s.until); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+func (t *loginThrottle) fail(key string) time.Duration {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.state == nil {
+		t.state = map[string]*loginState{}
+	}
+	s := t.state[key]
+	if s == nil {
+		s = &loginState{}
+		t.state[key] = s
+	}
+	s.fails++
+	if s.fails < loginMaxFails {
+		return 0
+	}
+	// 超过阈值后按 2 的幂退避：30s、60s、120s… 上限 5 分钟。
+	over := s.fails - loginMaxFails
+	lock := loginLockBase << uint(min(over, 6))
+	if lock > loginLockMax {
+		lock = loginLockMax
+	}
+	s.until = time.Now().Add(lock)
+	return lock
+}
+
+func (t *loginThrottle) reset(key string) {
+	t.mu.Lock()
+	delete(t.state, key)
+	t.mu.Unlock()
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func clientIP(r *http.Request) string {
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+// login: POST /v2/auth/login {username, password, ttl_seconds?}
+// 成功返回一把会话 Key（默认 12 小时），调用方之后照常用 Authorization: Bearer。
+func (a *App) login(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Username   string `json:"username"`
+		Password   string `json:"password"`
+		TTLSeconds int64  `json:"ttl_seconds"`
+	}
+	dec := json.NewDecoder(io.LimitReader(r.Body, maxLoginBodyLen))
+	if err := dec.Decode(&body); err != nil {
+		a.errs.Add(1)
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]string{
+			"code": "invalid_argument", "message": "bad json: " + err.Error()}})
+		return
+	}
+	name := strings.TrimSpace(body.Username)
+	key := name + "|" + clientIP(r)
+	if d := a.throttle.blocked(key); d > 0 {
+		a.errs.Add(1)
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(d.Seconds())+1))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": map[string]string{
+			"code":    "too_many_attempts",
+			"message": fmt.Sprintf("too many failed logins, retry in %s", d.Round(time.Second)),
+		}})
+		return
+	}
+	sess, ok := a.eng.VerifyUser(name, body.Password)
+	if !ok {
+		a.errs.Add(1)
+		lock := a.throttle.fail(key)
+		msg := "invalid username or password"
+		if lock > 0 {
+			msg = fmt.Sprintf("invalid username or password; locked for %s", lock.Round(time.Second))
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": map[string]string{
+			"code": "unauthorized", "message": msg}})
+		return
+	}
+	a.throttle.reset(key)
+	ttl := time.Duration(body.TTLSeconds) * time.Second
+	tok, exp, err := a.eng.IssueSessionKey(sess.Username, sess.Scope, ttl, sess.MustChange)
+	if err != nil {
+		a.errs.Add(1)
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"key":         tok,
+		"username":    sess.Username,
+		"scope":       sess.Scope,
+		"expires_at":  exp.Unix(),
+		"expires_in":  int64(time.Until(exp).Seconds()),
+		"must_change": sess.MustChange,
+	})
+}
+
+// me: GET /v2/auth/me —— 让客户端知道「我拿的是谁的 token、还能活多久」。
+func (a *App) whoami(w http.ResponseWriter, r *http.Request) {
+	info, _ := a.eng.KeyInfo(bearer(r))
+	out := map[string]any{
+		"name":    info.Name,
+		"scope":   info.Scope,
+		"owner":   info.Owner,
+		"created": info.Created,
+	}
+	if info.Expires > 0 {
+		out["expires_at"] = info.Expires
+		out["expires_in"] = int64(info.Expires) - time.Now().Unix()
+	}
+	if info.MustChange {
+		out["must_change"] = true
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// changePassword: POST /v2/auth/password {old_password, new_password}
+// 只有「登录得来的 token」能改密；纯 API Key 没有属主，改不了谁的密码。
+func (a *App) changePassword(w http.ResponseWriter, r *http.Request) {
+	info, ok := a.eng.KeyInfo(bearer(r))
+	if !ok || info.Owner == "" {
+		a.errs.Add(1)
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": map[string]string{
+			"code":    "forbidden",
+			"message": "this token has no owner; change the password with an account token (POST /v2/auth/login) or reset it offline with `lidb -passwd <user>`",
+		}})
+		return
+	}
+	var body struct {
+		Old string `json:"old_password"`
+		New string `json:"new_password"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxLoginBodyLen)).Decode(&body); err != nil {
+		a.errs.Add(1)
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]string{
+			"code": "invalid_argument", "message": "bad json"}})
+		return
+	}
+	if _, ok := a.eng.VerifyUser(info.Owner, body.Old); !ok {
+		a.errs.Add(1)
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": map[string]string{
+			"code": "unauthorized", "message": "old password is wrong"}})
+		return
+	}
+	if err := a.eng.SetUserPassword(info.Owner, body.New, false); err != nil {
+		a.errs.Add(1)
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"username": info.Owner,
+		"message":  "password changed; all sessions of this account were revoked, log in again",
+	})
+}
+
+// logout: POST /v2/auth/logout —— 只注销当前这把 token。
+func (a *App) logout(w http.ResponseWriter, r *http.Request) {
+	if err := a.eng.RevokeKey(bearer(r)); err != nil {
+		a.errs.Add(1)
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"revoked": true})
+}
+
+// listUsers: GET /v2/users（admin）
+func (a *App) listUsers(w http.ResponseWriter, _ *http.Request) {
+	us, err := a.eng.ListUsers()
+	if err != nil {
+		a.errs.Add(1)
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"users": us, "count": len(us)})
+}
+
+// createUser: POST /v2/users {username, password, scope}（admin）
+func (a *App) createUser(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+		Scope    string `json:"scope"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxLoginBodyLen)).Decode(&body); err != nil {
+		a.errs.Add(1)
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]string{
+			"code": "invalid_argument", "message": "bad json"}})
+		return
+	}
+	if err := a.eng.CreateUser(strings.TrimSpace(body.Username), body.Password, body.Scope); err != nil {
+		a.errs.Add(1)
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"username": strings.TrimSpace(body.Username), "scope": scopeOr(body.Scope, engine.ScopeWrite),
+	})
+}
+
+// resetUserPassword: POST /v2/users/{name}/password {password, must_change}（admin）
+// 重置后该账户所有会话立即失效；默认要求本人下次登录先改密。
+func (a *App) resetUserPassword(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	var body struct {
+		Password   string `json:"password"`
+		MustChange *bool  `json:"must_change"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxLoginBodyLen)).Decode(&body); err != nil {
+		a.errs.Add(1)
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]string{
+			"code": "invalid_argument", "message": "bad json"}})
+		return
+	}
+	must := true
+	if body.MustChange != nil {
+		must = *body.MustChange
+	}
+	if err := a.eng.SetUserPassword(name, body.Password, must); err != nil {
+		a.errs.Add(1)
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"username": name, "must_change": must,
+		"message": "password reset; every session of this account was revoked",
+	})
+}
+
+// patchUser: PATCH /v2/users/{name} {scope}（admin）
+func (a *App) patchUser(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	var body struct {
+		Scope string `json:"scope"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxLoginBodyLen)).Decode(&body); err != nil || body.Scope == "" {
+		a.errs.Add(1)
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]string{
+			"code": "invalid_argument", "message": "want {\"scope\":\"read|write|admin\"}"}})
+		return
+	}
+	if err := a.guardLastAdmin(name, body.Scope); err != nil {
+		a.errs.Add(1)
+		fail(w, err)
+		return
+	}
+	if err := a.eng.SetUserScope(name, body.Scope); err != nil {
+		a.errs.Add(1)
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"username": name, "scope": body.Scope})
+}
+
+// deleteUser: DELETE /v2/users/{name}（admin）
+// 不允许删掉最后一个 admin 账户：那会把人锁在门外，恢复只能下机跑 -reset-admin。
+func (a *App) deleteUser(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if err := a.guardLastAdmin(name, ""); err != nil {
+		a.errs.Add(1)
+		fail(w, err)
+		return
+	}
+	if err := a.eng.DeleteUser(name); err != nil {
+		a.errs.Add(1)
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"username": name, "deleted": true})
+}
+
+// guardLastAdmin 在「删号」和「降级」前挡住最后一个 admin。
+func (a *App) guardLastAdmin(name, newScope string) error {
+	us, err := a.eng.ListUsers()
+	if err != nil {
+		return err
+	}
+	admins := 0
+	targetIsAdmin := false
+	for _, u := range us {
+		if u.Scope == engine.ScopeAdmin {
+			admins++
+			if u.Username == name {
+				targetIsAdmin = true
+			}
+		}
+	}
+	if !targetIsAdmin {
+		return nil
+	}
+	if newScope == engine.ScopeAdmin {
+		return nil
+	}
+	if admins <= 1 {
+		return fmt.Errorf("%w: %q is the last admin account; create another admin or use `lidb -reset-admin` offline",
+			engine.ErrConflict, name)
+	}
+	return nil
+}
+
+func scopeOr(s, def string) string {
+	if s == "" {
+		return def
+	}
+	return s
+}
+
+func bearer(r *http.Request) string {
+	return strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+}
+
+// isPasswordSelfService 判断这条路由是否允许「必须改密」状态的 token 访问。
+func isPasswordSelfService(path string) bool {
+	switch path {
+	case "/v2/auth/password", "/v2/auth/logout", "/v2/auth/me":
+		return true
+	}
+	return false
+}

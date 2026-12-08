@@ -30,6 +30,18 @@ type Store interface {
 	KeyCount() (int, error)
 	IssueKey(name, scope string) (string, error)
 
+	// 账户与登录：Key 是机器凭据，账户是人的凭据，两条路并存。
+	ListUsers() ([]engine.UserInfo, error)
+	UserCount() (int, error)
+	CreateUser(name, password, scope string) error
+	SetUserPassword(name, password string, mustChange bool) error
+	SetUserScope(name, scope string) error
+	DeleteUser(name string) error
+	VerifyUser(name, password string) (engine.Session, bool)
+	IssueSessionKey(owner, scope string, ttl time.Duration, mustChange bool) (string, time.Time, error)
+	KeyInfo(tok string) (engine.KeyMeta, bool)
+	RevokeKey(tok string) error
+
 	PutRecordEx(table, id string, doc json.RawMessage, ttl int64, expect *int64) (uint64, error)
 	GetRecord(table, id string) (json.RawMessage, uint64, error)
 	DeleteRecordEx(table, id string, expect *int64) (uint64, error)
@@ -46,6 +58,7 @@ type Store interface {
 	VerifyIndex(table string, fix bool, maxIssues int) (engine.VerifyReport, error)
 
 	CreateCollection(name string, dim int, metric string, opts engine.Options) error
+	DeleteCollection(name string) error
 	UpsertVector(collection, id string, vec []float32, meta json.RawMessage) (uint64, error)
 	DeleteVector(collection, id string) error
 	SearchVectors(collection string, q []float32, k, ef int) ([]engine.VectorHit, error)
@@ -73,6 +86,9 @@ type App struct {
 
 	latMu sync.Mutex
 	lat   map[string]*routeLatency
+
+	// throttle 是登录失败退避；只在内存里，进程重启就清零（不为攻击者持久化状态）。
+	throttle loginThrottle
 }
 
 // routeLatency 记录单条路由的请求数、总耗时与最坏耗时，
@@ -97,6 +113,17 @@ func (a *App) WithCluster(c *cluster.Coordinator) *App {
 func (a *App) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v2/health", a.health)
+
+	// 账户与登录：login 是唯一的免鉴权业务端点（其它免鉴权端点只有 health）
+	mux.HandleFunc("POST /v2/auth/login", a.login)
+	mux.HandleFunc("GET /v2/auth/me", a.auth(engine.ScopeRead, a.whoami))
+	mux.HandleFunc("POST /v2/auth/password", a.auth(engine.ScopeRead, a.changePassword))
+	mux.HandleFunc("POST /v2/auth/logout", a.auth(engine.ScopeRead, a.logout))
+	mux.HandleFunc("GET /v2/users", a.auth(engine.ScopeAdmin, a.listUsers))
+	mux.HandleFunc("POST /v2/users", a.auth(engine.ScopeAdmin, a.fence(a.createUser)))
+	mux.HandleFunc("PATCH /v2/users/{name}", a.auth(engine.ScopeAdmin, a.fence(a.patchUser)))
+	mux.HandleFunc("POST /v2/users/{name}/password", a.auth(engine.ScopeAdmin, a.fence(a.resetUserPassword)))
+	mux.HandleFunc("DELETE /v2/users/{name}", a.auth(engine.ScopeAdmin, a.fence(a.deleteUser)))
 	mux.HandleFunc("GET /v2/stats", a.auth(engine.ScopeRead, a.stats))
 	mux.HandleFunc("GET /v2/metrics", a.metrics)
 	mux.HandleFunc("GET /v2/keys", a.auth(engine.ScopeAdmin, a.listKeys))
@@ -122,6 +149,7 @@ func (a *App) Routes() http.Handler {
 
 	mux.HandleFunc("POST /v2/collections", a.auth(engine.ScopeWrite, a.fence(a.createCollection)))
 	mux.HandleFunc("GET /v2/collections", a.auth(engine.ScopeRead, a.listCollections))
+	mux.HandleFunc("DELETE /v2/collections/{name}", a.auth(engine.ScopeAdmin, a.fence(a.deleteCollection)))
 	mux.HandleFunc("PUT /v2/collections/{name}/vectors/{id}", a.auth(engine.ScopeWrite, a.fence(a.upsertVector)))
 	mux.HandleFunc("DELETE /v2/collections/{name}/vectors/{id}", a.auth(engine.ScopeWrite, a.fence(a.deleteVector)))
 	mux.HandleFunc("POST /v2/collections/{name}/search", a.auth(engine.ScopeRead, a.searchVectors))
@@ -188,13 +216,23 @@ func fail(w http.ResponseWriter, err error) {
 
 func (a *App) auth(need string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		scope, ok := a.eng.Authorize(strings.TrimSpace(tok))
+		tok := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		info, ok := a.eng.KeyInfo(tok)
 		if !ok {
 			a.errs.Add(1)
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": map[string]string{"code": "unauthorized", "message": "missing or invalid API key"}})
 			return
 		}
+		// 一次性密码换来的 token 只能自改密码或登出：否则「管理员发的临时密码」会被当长期凭据用。
+		if info.MustChange && !isPasswordSelfService(r.URL.Path) {
+			a.errs.Add(1)
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": map[string]string{
+				"code":    "password_change_required",
+				"message": "this account must change its password first: POST /v2/auth/password",
+			}})
+			return
+		}
+		scope := info.Scope
 		if !scopeAllows(scope, need) {
 			a.errs.Add(1)
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": map[string]string{"code": "forbidden", "message": "key scope " + scope + " cannot " + need}})
@@ -709,6 +747,18 @@ func (a *App) createCollection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"name": body.Name, "dim": body.Dim, "metric": body.Metric})
+}
+
+// deleteCollection: DELETE /v2/collections/{name}（admin）
+// 整集合删除：元数据、向量、磁盘段目录一起消失。建错名字不该是永久成本。
+func (a *App) deleteCollection(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if err := a.eng.DeleteCollection(name); err != nil {
+		a.errs.Add(1)
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"name": name, "deleted": true})
 }
 
 func (a *App) listCollections(w http.ResponseWriter, _ *http.Request) {

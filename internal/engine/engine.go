@@ -820,6 +820,49 @@ func (e *Engine) UpsertVector(collection, id string, vec []float32, meta json.Ra
 }
 
 // DeleteVector 删除向量记录并给索引节点打墓碑。
+// DeleteCollection 删掉一个向量集合：元数据、全部向量、磁盘上的段目录。
+//
+// 为什么必须能删：集合建了就删不掉，等于把「建错名字」变成永久成本；
+// 更实际的代价是启动——向量索引要按集合重建，剩一堆废弃集合会让每次开机都更慢。
+// 语义：整集合一起消失，不提供「只删一半」（那是 DeleteVector 的事）。
+func (e *Engine) DeleteCollection(name string) error {
+	e.mu.Lock()
+	c, ok := e.cols[name]
+	if ok {
+		delete(e.cols, name)
+	}
+	e.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("%w: no such collection %q", arc.ErrNotFound, name)
+	}
+	// 先把向量记录删干净，再关索引、删目录；反过来会出现「索引没了但记录还在」。
+	prefix := vecPrefix + name + "|"
+	for {
+		kv, err := e.db.NewSnapshot().Scan(prefix, prefixEnd(prefix), 512)
+		if err != nil {
+			return err
+		}
+		if len(kv) == 0 {
+			break
+		}
+		for _, p := range kv {
+			if _, err := e.db.Delete(string(p.Key)); err != nil {
+				return err
+			}
+		}
+	}
+	if c.vec != nil {
+		_ = c.vec.Close()
+	}
+	if _, err := e.db.Delete(colPrefix + name); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(e.vecDir(name)); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (e *Engine) DeleteVector(collection, id string) error {
 	c, err := e.collection(collection)
 	if err != nil {
@@ -1000,10 +1043,16 @@ func (e *Engine) restoreCollection(name string, dim int, metric string, opts Opt
 
 // ---------- API Key ----------
 
-type keyMeta struct {
-	Name    string `json:"name"`
-	Scope   string `json:"scope"`
-	Created uint64 `json:"created"`
+// KeyMeta 是 token 的身份：作用域之外还带过期时间与属主。
+// 普通 API Key 的 Expires/Owner 为空（永不过期、无归属）；
+// 登录换来的会话 Key 两者都有，改密或禁用账户时按 Owner 批量作废。
+type KeyMeta struct {
+	Name       string `json:"name"`
+	Scope      string `json:"scope"`
+	Created    uint64 `json:"created"`
+	Expires    uint64 `json:"expires,omitempty"`
+	Owner      string `json:"owner,omitempty"`
+	MustChange bool   `json:"must_change,omitempty"`
 }
 
 const (
@@ -1030,24 +1079,17 @@ func (e *Engine) IssueKey(name, scope string) (string, error) {
 		return "", err
 	}
 	tok := hex.EncodeToString(raw)
-	meta, _ := json.Marshal(keyMeta{Name: name, Scope: scope, Created: e.db.LastTs()})
+	meta, _ := json.Marshal(KeyMeta{Name: name, Scope: scope, Created: e.db.LastTs()})
 	if _, err := e.db.Put(authPrefix+hashToken(tok), meta); err != nil {
 		return "", err
 	}
 	return tok, nil
 }
 
-// Authorize 校验明文 Key，返回作用域。
+// Authorize 校验明文 Key，返回作用域。过期即失效（见 KeyInfo）。
 func (e *Engine) Authorize(tok string) (string, bool) {
-	if tok == "" {
-		return "", false
-	}
-	val, err := e.db.Get(authPrefix + hashToken(tok))
-	if err != nil {
-		return "", false
-	}
-	var m keyMeta
-	if json.Unmarshal(val, &m) != nil {
+	m, ok := e.KeyInfo(tok)
+	if !ok {
 		return "", false
 	}
 	return m.Scope, true

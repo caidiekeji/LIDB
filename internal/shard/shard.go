@@ -18,11 +18,13 @@ package shard
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"os"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/caidiekeji/LIDB/internal/arc"
 	"github.com/caidiekeji/LIDB/internal/engine"
@@ -204,6 +206,38 @@ func (s *Shards) IssueKey(name, scope string) (string, error) {
 func (s *Shards) Authorize(tok string) (string, bool) { return s.engines[0].Authorize(tok) }
 
 func (s *Shards) KeyCount() (int, error) { return s.engines[0].KeyCount() }
+
+// 账户同样只落在 0 号分片：登录不该因为分片数变化而认不出人。
+
+func (s *Shards) CreateUser(name, password, scope string) error {
+	return s.engines[0].CreateUser(name, password, scope)
+}
+
+func (s *Shards) SetUserPassword(name, password string, mustChange bool) error {
+	return s.engines[0].SetUserPassword(name, password, mustChange)
+}
+
+func (s *Shards) VerifyUser(name, password string) (engine.Session, bool) {
+	return s.engines[0].VerifyUser(name, password)
+}
+
+func (s *Shards) DeleteUser(name string) error { return s.engines[0].DeleteUser(name) }
+
+func (s *Shards) SetUserScope(name, scope string) error {
+	return s.engines[0].SetUserScope(name, scope)
+}
+
+func (s *Shards) ListUsers() ([]engine.UserInfo, error) { return s.engines[0].ListUsers() }
+
+func (s *Shards) UserCount() (int, error) { return s.engines[0].UserCount() }
+
+func (s *Shards) IssueSessionKey(owner, scope string, ttl time.Duration, mustChange bool) (string, time.Time, error) {
+	return s.engines[0].IssueSessionKey(owner, scope, ttl, mustChange)
+}
+
+func (s *Shards) KeyInfo(tok string) (engine.KeyMeta, bool) { return s.engines[0].KeyInfo(tok) }
+
+func (s *Shards) RevokeKey(tok string) error { return s.engines[0].RevokeKey(tok) }
 
 // LastTs 取各分片的最大提交号：集群视角只需要单调上界。
 func (s *Shards) LastTs() uint64 {
@@ -551,6 +585,31 @@ func (s *Shards) ReindexTable(table string) (int, error) {
 
 // CompactVectors 逐片重建向量索引，返回压缩后的活条目总数。
 // 每个集合在每片各有一份段式索引，所以这里必须扇出到全部分片，不能只压 0 号。
+// DeleteCollection 要扇出到每个分片：向量按 id 哈希分布，只删一片会留下孤儿。
+// 任何一个分片报错就整体报错，但已删的部分不会回滚——重试是幂等的。
+func (s *Shards) DeleteCollection(collection string) error {
+	s.barrier.RLock()
+	defer s.barrier.RUnlock()
+	var firstErr error
+	for _, e := range s.engines {
+		if err := e.DeleteCollection(collection); err != nil && !errors.Is(err, arc.ErrNotFound) {
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if firstErr != nil {
+		return firstErr
+	}
+	// 每个分片都「不存在」时才算整体不存在
+	for _, e := range s.engines {
+		if _, err := e.VectorStats(collection); err == nil {
+			return nil
+		}
+	}
+	return nil
+}
+
 func (s *Shards) CompactVectors(collection string) (int, error) {
 	s.barrier.Lock()
 	defer s.barrier.Unlock()

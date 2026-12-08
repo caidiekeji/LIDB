@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"crypto/rand"
 	"flag"
 	"fmt"
 	"log"
@@ -61,6 +63,8 @@ func main() {
 	heartbeatIv := flag.Duration("heartbeat-interval", 300*time.Millisecond, "leader heartbeat interval")
 	sqlOn := flag.Bool("sql", envBool("LIDB_SQL", true), "serve POST /v2/sql on the main port (default on)")
 	migrate := flag.Bool("migrate", false, "rewrite the pre-rename schema table and exit (old data dir, no server)")
+	resetAdmin := flag.Bool("reset-admin", false, "offline: create/reset the admin account with a random password and exit (no server, use when the admin credentials are lost)")
+	passwdUser := flag.String("passwd", "", "offline: set the password of this account (reads the new password from stdin or LIDB_PASSWORD) and exit")
 	flag.Parse()
 	if *showVersion {
 		fmt.Printf("LIDB %s %s/%s (%s)\n", version(), runtime.GOOS, runtime.GOARCH, runtime.Version())
@@ -112,9 +116,18 @@ func main() {
 	}
 	defer closet()
 
+	// 离线账户操作：不监听端口，改完就退出。
+	// 这是「忘记凭据」的正解——能碰到数据目录的人本来就有全部数据，
+	// 本机重置不降低安全性；而在线「忘了就无解」是不可接受的。
+	if *resetAdmin || *passwdUser != "" {
+		accountOp(store, *resetAdmin, *passwdUser)
+		return
+	}
+
 	// -migrate 不签发 Key：迁移不该把「首次启动」的副作用带上
 	if !*migrate {
 		bootstrapKey(store)
+		bootstrapAdmin(store)
 	}
 
 	// 集群模式：配了 -node 才跑选主。node 身份也要下发到存储层，
@@ -289,4 +302,96 @@ func envOr(k, def string) string {
 		return v
 	}
 	return def
+}
+
+// 生成一次性密码用的字符集：去掉了 0/O/o、1/l/I 这类看着像的字符，
+// 因为这东西是要人抄到登录框里的，不是要人用哈希算的。
+const pwAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+
+func randomPassword(groups, size int) string {
+	buf := make([]byte, groups*size)
+	if _, err := rand.Read(buf); err != nil {
+		log.Fatalf("rand: %v", err)
+	}
+	var b strings.Builder
+	for i := range buf {
+		if i > 0 && i%size == 0 {
+			b.WriteByte('-')
+		}
+		b.WriteByte(pwAlphabet[int(buf[i])%len(pwAlphabet)])
+	}
+	return b.String()
+}
+
+// bootstrapAdmin 在库内还没有账户时建 admin 并打印一次性密码。
+// 与 bootstrapKey 并存：存量部署的脚本用的是 Key，不打断它们。
+func bootstrapAdmin(s api2.Store) {
+	n, err := s.UserCount()
+	if err != nil {
+		log.Fatalf("count users: %v", err)
+	}
+	if n > 0 {
+		return
+	}
+	pw := randomPassword(4, 4)
+	if err := s.CreateUser("admin", pw, engine.ScopeAdmin); err != nil {
+		log.Fatalf("create admin: %v", err)
+	}
+	log.Printf("bootstrap admin account (shown once): username=admin password=%s", pw)
+	log.Printf("  登录取 token: curl -X POST <addr>/v2/auth/login -d '{\"username\":\"admin\",\"password\":\"<上面的密码>\"}'")
+	log.Printf("  忘了密码也不用慌：停服务后 lidb -dir <dir> -reset-admin 会重置并打印新密码")
+}
+
+// accountOp 处理 -reset-admin / -passwd：改完密码、作废旧会话就退出。
+func accountOp(s api2.Store, reset bool, user string) {
+	if reset {
+		user = "admin"
+	}
+	if user == "" {
+		log.Fatalf("-passwd needs a username")
+	}
+	pw := os.Getenv("LIDB_PASSWORD")
+	if pw == "" && reset {
+		// 重置走随机密码：人已经慌了，别再让他想一个。
+		pw = randomPassword(4, 4)
+	}
+	if pw == "" {
+		log.Printf("reading new password for %q from stdin...", user)
+		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+		if err != nil && line == "" {
+			log.Fatalf("read password: %v", err)
+		}
+		pw = strings.TrimRight(line, "\r\n")
+	}
+	if pw == "" {
+		log.Fatalf("empty password refused")
+	}
+	exists := false
+	if us, err := s.ListUsers(); err == nil {
+		for _, u := range us {
+			if u.Username == user {
+				exists = true
+				break
+			}
+		}
+	}
+	if exists {
+		if err := s.SetUserPassword(user, pw, reset); err != nil {
+			log.Fatalf("set password: %v", err)
+		}
+		log.Printf("password updated for %q; all sessions of this account are revoked", user)
+	} else {
+		scope := engine.ScopeWrite
+		if user == "admin" {
+			scope = engine.ScopeAdmin
+		}
+		if err := s.CreateUser(user, pw, scope); err != nil {
+			log.Fatalf("create user: %v", err)
+		}
+		log.Printf("account %q created with scope %s", user, scope)
+	}
+	if reset {
+		log.Printf("new password for %q: %s", user, pw)
+		log.Printf("  （-reset-admin 会同时把该账户标记为「下次登录必须改密」）")
+	}
 }

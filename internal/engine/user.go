@@ -1,0 +1,381 @@
+package engine
+
+// 账户与密码层。
+//
+// 为什么要有它：API Key 只适合「机器对机器」——一把 token 复制到配置文件里谁都看得见，
+// 丢了也没法证明你是谁。人到数据库面前需要一个能证明身份、能改密、能注销的东西，
+// 而且忘记凭据时必须有路可走（见 cmd/lidb 的 -reset-admin / -passwd）。
+//
+// 存储两条记录：
+//
+//	#usr|<username>          账户记录（PBKDF2 盐与摘要，绝不存明文）
+//	#sess|<username>|<hash>  该账户名下的会话 Key 索引，用于改密/禁用时一次性全部作废
+//
+// 会话 Key 本身仍落在 #auth|<hash> 里，和普通 API Key 共用鉴权路径，
+// 区别只是它带过期时间与属主，因此「登录换 token」不需要第二套中间件。
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/caidiekeji/LIDB/internal/arc"
+)
+
+const userPrefix = "#usr|"
+const sessPrefix = "#sess|"
+
+// DefaultPBKDF2Iter 是新建账户的迭代次数。登录一次约 60 ms（2 vCPU 沙箱实测量级），
+// 既让离线爆破变贵，又不至于让登录变成体验问题。
+const DefaultPBKDF2Iter = 60000
+
+// Session 是一次成功登录的身份：作用域与「是否必须改密」。
+type Session struct {
+	Username   string
+	Scope      string
+	MustChange bool
+}
+
+// UserInfo 是对外可见的账户信息，永远不含盐和摘要。
+type UserInfo struct {
+	Username   string `json:"username"`
+	Scope      string `json:"scope"`
+	Created    uint64 `json:"created"`
+	Updated    uint64 `json:"updated"`
+	Disabled   bool   `json:"disabled"`
+	MustChange bool   `json:"must_change"`
+}
+
+type userRec struct {
+	Username   string `json:"username"`
+	Salt       string `json:"salt"`
+	Hash       string `json:"hash"`
+	Iter       int    `json:"iter"`
+	Scope      string `json:"scope"`
+	Created    uint64 `json:"created"`
+	Updated    uint64 `json:"updated"`
+	Disabled   bool   `json:"disabled"`
+	MustChange bool   `json:"must_change"`
+}
+
+// pbkdf2SHA256 是 RFC 8018 的 PBKDF2-HMAC-SHA256。
+// 标准库没有现成实现（Go 1.23 的 crypto/pbkdf2 还不存在），而项目要求零第三方依赖，
+// 所以这里按规范实现 20 行：每个块做 iter 次 HMAC 并对结果异或。
+func pbkdf2SHA256(password, salt []byte, iter, keyLen int) []byte {
+	prf := hmac.New(sha256.New, password)
+	hashLen := prf.Size()
+	blocks := (keyLen + hashLen - 1) / hashLen
+	out := make([]byte, 0, blocks*hashLen)
+	var idx [4]byte
+	u := make([]byte, hashLen)
+	t := make([]byte, hashLen)
+	for blk := 1; blk <= blocks; blk++ {
+		prf.Reset()
+		prf.Write(salt)
+		binary.BigEndian.PutUint32(idx[:], uint32(blk))
+		prf.Write(idx[:])
+		out = prf.Sum(out)
+		copy(u, out[len(out)-hashLen:])
+		copy(t, u)
+		for n := 2; n <= iter; n++ {
+			prf.Reset()
+			prf.Write(u)
+			u = u[:0]
+			u = prf.Sum(u)
+			for i := range t {
+				t[i] ^= u[i]
+			}
+		}
+		copy(out[len(out)-hashLen:], t)
+	}
+	return out[:keyLen]
+}
+
+func newSalt() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// validUsername 限制账户名形态：避免空名、超长名和带前缀分隔符的名字污染索引空间。
+func validUsername(name string) error {
+	if name == "" {
+		return fmt.Errorf("%w: username is required", ErrInvalid)
+	}
+	if len(name) > 32 {
+		return fmt.Errorf("%w: username longer than 32 bytes", ErrInvalid)
+	}
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '-', r == '.':
+		default:
+			return fmt.Errorf("%w: username may only contain letters, digits, '_', '-', '.'", ErrInvalid)
+		}
+	}
+	if name == "." || name == ".." {
+		return fmt.Errorf("%w: bad username", ErrInvalid)
+	}
+	return nil
+}
+
+func validPassword(pw string) error {
+	if len(pw) < 8 {
+		return fmt.Errorf("%w: password must be at least 8 characters", ErrInvalid)
+	}
+	if len(pw) > 256 {
+		return fmt.Errorf("%w: password longer than 256 bytes", ErrInvalid)
+	}
+	return nil
+}
+
+func (e *Engine) getUser(name string) (userRec, bool) {
+	val, err := e.db.Get(userPrefix + name)
+	if err != nil {
+		return userRec{}, false
+	}
+	var u userRec
+	if json.Unmarshal(val, &u) != nil {
+		return userRec{}, false
+	}
+	return u, true
+}
+
+func (e *Engine) putUser(u userRec) error {
+	val, err := json.Marshal(u)
+	if err != nil {
+		return err
+	}
+	_, err = e.db.Put(userPrefix+u.Username, val)
+	return err
+}
+
+// CreateUser 新建账户；同名存在则报错（不静默覆盖别人的密码）。
+func (e *Engine) CreateUser(name, password, scope string) error {
+	if err := validUsername(name); err != nil {
+		return err
+	}
+	if err := validPassword(password); err != nil {
+		return err
+	}
+	if scope == "" {
+		scope = ScopeWrite
+	}
+	if scope != ScopeAdmin && scope != ScopeWrite && scope != ScopeRead {
+		return fmt.Errorf("%w: bad scope", ErrInvalid)
+	}
+	if _, ok := e.getUser(name); ok {
+		return fmt.Errorf("%w: user %q already exists", ErrConflict, name)
+	}
+	salt, err := newSalt()
+	if err != nil {
+		return err
+	}
+	sum := pbkdf2SHA256([]byte(password), []byte(salt), DefaultPBKDF2Iter, 32)
+	now := e.db.LastTs()
+	return e.putUser(userRec{
+		Username: name, Salt: salt, Hash: hex.EncodeToString(sum), Iter: DefaultPBKDF2Iter,
+		Scope: scope, Created: now, Updated: now,
+	})
+}
+
+// SetUserPassword 改密；mustChange 用于「管理员重置后强制改」。
+// 改密同时作废该账户名下所有会话 Key —— 否则旧 token 还能用，改密就是假的。
+func (e *Engine) SetUserPassword(name, password string, mustChange bool) error {
+	if err := validPassword(password); err != nil {
+		return err
+	}
+	u, ok := e.getUser(name)
+	if !ok {
+		return fmt.Errorf("%w: no such user %q", arc.ErrNotFound, name)
+	}
+	salt, err := newSalt()
+	if err != nil {
+		return err
+	}
+	sum := pbkdf2SHA256([]byte(password), []byte(salt), DefaultPBKDF2Iter, 32)
+	u.Salt, u.Hash, u.Iter = salt, hex.EncodeToString(sum), DefaultPBKDF2Iter
+	u.MustChange = mustChange
+	u.Updated = e.db.LastTs()
+	if err := e.putUser(u); err != nil {
+		return err
+	}
+	_, err = e.RevokeUserSessions(name)
+	return err
+}
+
+// VerifyUser 校验用户名密码。失败与「用户不存在」返回同一个 false，
+// 不给攻击者「这个名字存在」的额外信息；比较用 constant time。
+func (e *Engine) VerifyUser(name, password string) (Session, bool) {
+	u, ok := e.getUser(name)
+	if !ok || u.Disabled || u.Hash == "" {
+		// 仍然跑一次 PBKDF2，避免用响应时间区分「用户不存在」和「密码错」。
+		pbkdf2SHA256([]byte(password), []byte("dummy-salt"), DefaultPBKDF2Iter, 32)
+		return Session{}, false
+	}
+	iter := u.Iter
+	if iter <= 0 {
+		iter = DefaultPBKDF2Iter
+	}
+	sum := pbkdf2SHA256([]byte(password), []byte(u.Salt), iter, 32)
+	want, err := hex.DecodeString(u.Hash)
+	if err != nil || subtle.ConstantTimeCompare(sum, want) != 1 {
+		return Session{}, false
+	}
+	return Session{Username: u.Username, Scope: u.Scope, MustChange: u.MustChange}, true
+}
+
+// DeleteUser 删账户并作废其会话。
+func (e *Engine) DeleteUser(name string) error {
+	if _, ok := e.getUser(name); !ok {
+		return fmt.Errorf("%w: no such user %q", arc.ErrNotFound, name)
+	}
+	if _, err := e.RevokeUserSessions(name); err != nil {
+		return err
+	}
+	_, err := e.db.Delete(userPrefix + name)
+	return err
+}
+
+// SetUserScope 改角色（read/write/admin）。
+func (e *Engine) SetUserScope(name, scope string) error {
+	if scope != ScopeAdmin && scope != ScopeWrite && scope != ScopeRead {
+		return fmt.Errorf("%w: bad scope", ErrInvalid)
+	}
+	u, ok := e.getUser(name)
+	if !ok {
+		return fmt.Errorf("%w: no such user %q", arc.ErrNotFound, name)
+	}
+	u.Scope = scope
+	u.Updated = e.db.LastTs()
+	return e.putUser(u)
+}
+
+// ListUsers 列出全部账户（不含任何凭据材料）。
+func (e *Engine) ListUsers() ([]UserInfo, error) {
+	kv, err := e.db.NewSnapshot().Scan(userPrefix, prefixEnd(userPrefix), 0)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]UserInfo, 0, len(kv))
+	for _, p := range kv {
+		var u userRec
+		if json.Unmarshal(p.Value, &u) != nil {
+			continue
+		}
+		out = append(out, UserInfo{
+			Username: u.Username, Scope: u.Scope, Created: u.Created, Updated: u.Updated,
+			Disabled: u.Disabled, MustChange: u.MustChange,
+		})
+	}
+	return out, nil
+}
+
+// UserCount 给引导逻辑用：库内还没有账户时才自动建 admin。
+func (e *Engine) UserCount() (int, error) {
+	kv, err := e.db.NewSnapshot().Scan(userPrefix, prefixEnd(userPrefix), 0)
+	return len(kv), err
+}
+
+// RevokeUserSessions 删掉某账户名下所有会话 Key，返回作废数量。
+func (e *Engine) RevokeUserSessions(name string) (int, error) {
+	prefix := sessPrefix + name + "|"
+	kv, err := e.db.NewSnapshot().Scan(prefix, prefixEnd(prefix), 0)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, p := range kv {
+		hash := strings.TrimPrefix(string(p.Key), prefix)
+		if _, err := e.db.Delete(authPrefix + hash); err == nil {
+			n++
+		}
+		if _, err := e.db.Delete(string(p.Key)); err != nil {
+			return n, err
+		}
+	}
+	return n, nil
+}
+
+// IssueSessionKey 签发一把带过期时间与属主的会话 Key（登录用）。
+// ttl<=0 时取 12 小时；上限 30 天，避免出现「永不过期的登录态」。
+func (e *Engine) IssueSessionKey(owner, scope string, ttl time.Duration, mustChange bool) (string, time.Time, error) {
+	if scope != ScopeAdmin && scope != ScopeWrite && scope != ScopeRead {
+		return "", time.Time{}, fmt.Errorf("%w: bad scope", ErrInvalid)
+	}
+	if ttl <= 0 {
+		ttl = 12 * time.Hour
+	}
+	if ttl > 30*24*time.Hour {
+		ttl = 30 * 24 * time.Hour
+	}
+	raw := make([]byte, 24)
+	if _, err := rand.Read(raw); err != nil {
+		return "", time.Time{}, err
+	}
+	tok := hex.EncodeToString(raw)
+	exp := time.Now().Add(ttl)
+	meta := KeyMeta{
+		Name: owner, Scope: scope, Created: e.db.LastTs(),
+		Expires: uint64(exp.Unix()), Owner: owner, MustChange: mustChange,
+	}
+	val, err := json.Marshal(meta)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	if _, err := e.db.Put(authPrefix+hashToken(tok), val); err != nil {
+		return "", time.Time{}, err
+	}
+	if _, err := e.db.Put(sessPrefix+owner+"|"+hashToken(tok), []byte(meta.Name)); err != nil {
+		return "", time.Time{}, err
+	}
+	return tok, exp, nil
+}
+
+// KeyInfo 描述一把 token 的身份，鉴权中间件据此判断作用域与过期。
+func (e *Engine) KeyInfo(tok string) (KeyMeta, bool) {
+	if tok == "" {
+		return KeyMeta{}, false
+	}
+	val, err := e.db.Get(authPrefix + hashToken(tok))
+	if err != nil {
+		return KeyMeta{}, false
+	}
+	var m KeyMeta
+	if json.Unmarshal(val, &m) != nil {
+		return KeyMeta{}, false
+	}
+	if m.Expires > 0 && time.Now().Unix() > int64(m.Expires) {
+		// 过期即视为无效，并顺手清掉，不留垃圾。
+		_, _ = e.db.Delete(authPrefix + hashToken(tok))
+		if m.Owner != "" {
+			_, _ = e.db.Delete(sessPrefix + m.Owner + "|" + hashToken(tok))
+		}
+		return KeyMeta{}, false
+	}
+	return m, true
+}
+
+// RevokeKey 注销单把 token（登出）。
+func (e *Engine) RevokeKey(tok string) error {
+	if tok == "" {
+		return fmt.Errorf("%w: empty token", ErrInvalid)
+	}
+	h := hashToken(tok)
+	if val, err := e.db.Get(authPrefix + h); err == nil {
+		var m KeyMeta
+		if json.Unmarshal(val, &m) == nil && m.Owner != "" {
+			_, _ = e.db.Delete(sessPrefix + m.Owner + "|" + h)
+		}
+	}
+	_, err := e.db.Delete(authPrefix + h)
+	return err
+}

@@ -168,6 +168,7 @@ th { color: var(--color-text-muted); font-weight: 500; font-size: var(--font-12)
 .auth-bar {
   display: flex;
   gap: var(--space-12);
+  flex-wrap: wrap;
   align-items: center;
   padding-bottom: var(--space-16);
   margin-bottom: var(--space-24);

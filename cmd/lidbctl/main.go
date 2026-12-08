@@ -55,6 +55,12 @@ func main() {
 		os.Exit(runTables(args))
 	case "sql":
 		os.Exit(runSQL(args))
+	case "user":
+		os.Exit(runUser(args))
+	case "login":
+		os.Exit(runLogin(args))
+	case "passwd":
+		os.Exit(runSelfPasswd(args))
 	case "version", "-version", "--version":
 		fmt.Printf("LIDB ctl %s %s/%s (%s)\n", version(), runtime.GOOS, runtime.GOARCH, runtime.Version())
 	case "-h", "--help", "help":
@@ -71,6 +77,9 @@ func usage() {
   lidbctl verify  -dir DIR -table T [-fix]  校验某张表的二级索引与记录是否一致
   lidbctl tables  -dir DIR               列出所有表及各类键的数量
   lidbctl sql -addr URL -key KEY -c SQL  走 HTTP 执行一条 SQL（不需要任何数据库驱动）
+  lidbctl login -user NAME               用户名密码换会话 token（打印 export LIDB_KEY=...）
+  lidbctl passwd -old PW                 用当前 token 改自己的密码
+  lidbctl user ls|add|passwd|scope|rm    账户管理（需要 admin 凭据）
 `)
 	os.Exit(2)
 }
