@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -94,6 +95,12 @@ type Engine struct {
 	// anchorPath 非空时把链尾定期锚定到库外文件（见 anchor.go）。
 	anchorPath string
 	anchor     anchorState
+
+	// 第三方时间戳（RFC 3161，见 tsa.go）：tsaURL 非空时每条锚定都要拿到 TSA 的签名，
+	// tsaRoots 非空才做证书链校验，否则只验签名自洽（并在报告里说清楚）。
+	tsaURL     string
+	tsaRoots   *x509.CertPool
+	tsaTimeout time.Duration
 
 	// vecSegSize 是向量活跃段封盘阈值的默认值（来自引擎配置），集合级 Options 可覆盖。
 	vecSegSize int
@@ -1173,6 +1180,15 @@ func normalizePolicy(p policy.Policy, tables []string) policy.Policy {
 	for _, r := range p.Rows {
 		t := strings.ToLower(strings.TrimSpace(r.Table))
 		c := strings.TrimSpace(r.Column)
+		if ex := strings.TrimSpace(r.Expr); ex != "" {
+			// 表达式规则：表必须有，列/操作符没有意义。表达式本身的语法由签发接口
+			// （api2，能 import sqlcore）校验，engine 只负责把字符串原样存住。
+			if t == "" {
+				continue
+			}
+			out.Rows = append(out.Rows, policy.RowRule{Table: t, Expr: ex})
+			continue
+		}
 		if t == "" || c == "" {
 			continue
 		}
@@ -1238,6 +1254,12 @@ func normalizePolicy(p policy.Policy, tables []string) policy.Policy {
 // 与其让人以为收窄了，不如让签发直接失败。
 func ValidatePolicy(p policy.Policy) error {
 	for _, r := range p.Rows {
+		if ex := strings.TrimSpace(r.Expr); ex != "" {
+			if strings.TrimSpace(r.Table) == "" {
+				return fmt.Errorf("%w: row expression rule needs a table", ErrInvalid)
+			}
+			continue // 表达式语法由 api2 用 sqlcore.CheckPolicyExpr 校验（engine 不能 import sqlcore）
+		}
 		if strings.TrimSpace(r.Table) == "" || strings.TrimSpace(r.Column) == "" {
 			return fmt.Errorf("%w: row rule needs table.column", ErrInvalid)
 		}

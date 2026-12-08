@@ -325,7 +325,22 @@
       .filter(function (s) { return s; });
   }
 
+  // 表达式行规则：表=条件（如 docs=dept = 3 OR owner = 'me'）。
+  // 与「表.列=值」的区分只看第一个 = 之前有没有点：有就是列，没有就是表。
+  // 条件本身不在前端校验——执行器在服务端，前端再写一套判断只会两套规则。
+  function parseRowExpr(spec) {
+    var eq = spec.indexOf('=');
+    if (eq <= 0) return null;
+    var head = spec.slice(0, eq);
+    if (head.indexOf('.') >= 0) return null;
+    var table = head.trim().toLowerCase(), body = spec.slice(eq + 1).trim();
+    if (!table || !body) throw new Error('表达式要写成 表=条件：' + spec);
+    return { table: table, expr: body };
+  }
+
   function parseRowRule(spec) {
+    var ex = parseRowExpr(spec);
+    if (ex) return ex;
     var lower = spec.toLowerCase();
     var kw = null, at = -1;
     [' not in ', ' in '].forEach(function (k) {
@@ -365,6 +380,28 @@
     return { table: table, column: column, op: op, value: r };
   }
 
+  // normMask 在前端先把掩码算法校验一遍：服务端也会拒，但让错误停在点“签发”之前，
+  // 而且这里能给出比 400 更具体的提示。规则与服务端 policy.NormalizedMask 保持一致。
+  function normMask(m) {
+    var s = String(m || '').toLowerCase().trim();
+    if (s === '') return '';
+    if (s === '***') s = 'full';
+    if (s === 'full' || s === 'last4' || s === 'email' || s === 'hash') return s;
+    var mm = /^(keep|tail):(\d+)$/.exec(s);
+    if (mm) {
+      if (+mm[2] < 1 || +mm[2] > 64) throw new Error('掩码位数要在 1..64：' + m);
+      return s;
+    }
+    if (s.indexOf('pattern:') === 0) {
+      var t = s.slice(8);
+      if (!t || t.length > 64) throw new Error('掩码模板不能为空、最长 64 字符：' + m);
+      if (!/^[a-z0-9x*\-_.\/: #@]+$/.test(t)) throw new Error('掩码模板只能用 x（保留）/ *（遮住）与常见分隔符：' + m);
+      if (!/[x*]/.test(t)) throw new Error('掩码模板至少要有一个 x 或 *：' + m);
+      return s;
+    }
+    throw new Error('未知掩码算法：' + m + '（full / last4 / email / hash / keep:N / tail:N / pattern:<模板>）');
+  }
+
   function buildPolicyFromUI(rowText, hideText, maskText) {
     var pol = {};
     var rows = splitRules(rowText).map(parseRowRule);
@@ -388,9 +425,9 @@
       if (!one) return;
       var at = one.lastIndexOf('=');
       if (at <= 0 || at === one.length - 1) {
-        throw new Error('掩码列要写成 表.列=full|last4|email：' + one);
+        throw new Error('掩码列要写成 表.列=算法：' + one);
       }
-      var left = one.slice(0, at).trim(), m = one.slice(at + 1).trim();
+      var left = one.slice(0, at).trim(), m = normMask(one.slice(at + 1));
       var p = left.split('.');
       if (p.length !== 2 || !p[0] || !p[1]) throw new Error('掩码列要写成 表.列：' + left);
       var t = p[0].toLowerCase().trim(), key = t + '\u0000' + m;
@@ -414,10 +451,11 @@
       '<input class="input-narrow" id="k-ttl" placeholder="有效期（如 720h，留空=永久）">' +
       '<button id="k-issue">签发</button></div>' +
       '<div class="section-head mt-16"><h2>访问策略（可选）</h2></div>' +
-      '<div class="row"><input id="k-row" placeholder="行规则，; 分隔：orders.tenant=acme；orders.amount>=1000；orders.status in (paid,refunded)">' +
+      '<div class="row"><input id="k-row" placeholder="行规则，; 分隔：orders.tenant=acme；orders.amount>=1000；表达式写 表=条件：docs=dept = 3 OR owner = \'me\'">' +
       '</div><div class="row mt-16"><input class="input-narrow" id="k-hide" placeholder="隐藏列：orders.card_no, orders.phone">' +
-      '<input class="input-narrow" id="k-mask" placeholder="掩码列：orders.card_no=last4, orders.email=email"></div>' +
-      '<p class="muted">行规则按「与」叠加，只支持单列比较（= != &lt; &lt;= &gt; &gt;= in / not in）；' +
+      '<input class="input-narrow" id="k-mask" placeholder="掩码列：orders.card_no=last4, orders.email=email, orders.mobile=keep:3, orders.pan=pattern:xxxx-****-xxxx"></div>' +
+      '<p class="muted">行规则按「与」叠加：单列比较（= != &lt; &lt;= &gt; &gt;= in / not in），或写成 表=条件 的表达式' +
+      '（可跨列、可调 lower()/abs() 等函数、可带 IN (SELECT ...) 子查询）；' +
       '隐藏列在被 SELECT 时直接 403，掩码列只能原样投影、不能进 WHERE/ORDER BY/聚合。</p>' +
       '<div id="k-out" class="mt-16"></div></section>' +
       '<section class="section"><div class="section-head"><h2>现有密钥</h2></div>' +

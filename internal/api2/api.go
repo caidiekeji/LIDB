@@ -699,7 +699,9 @@ func (a *App) deleteRange(w http.ResponseWriter, r *http.Request) {
 	}
 	if prefix == "" {
 		// 整表清空与 SQL 的 DELETE 不带 WHERE 是同一类操作，走同一套守卫与确认头。
-		if msg, confirmed := a.checkGuard(r, sqlcore.DangerDeleteAll, strings.ToLower(table), "rest"); msg != "" {
+		d := sqlcore.Danger{Kind: sqlcore.DangerDeleteAll, Table: strings.ToLower(table),
+			Level: sqlcore.LevelWhole, Reason: "delete all records of the table"}
+		if msg, confirmed := a.checkGuard(r, d, "rest"); msg != "" {
 			a.deny(w, r, http.StatusForbidden, "guard_blocked", msg, "guard.deny")
 			return
 		} else if confirmed {

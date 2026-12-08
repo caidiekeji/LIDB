@@ -308,6 +308,26 @@ var ScalarFuncs = map[string]bool{
 	"date":              true,
 	"current_date":      true,
 	"current_timestamp": true,
+
+	// 字符串 / 数值：行策略表达式（`lower(status) = 'paid'`）与日常查询都要用到，
+	// 都是确定性的纯函数——同样的输入永远同样的结果，写进策略也不会「今天真明天假」。
+	"lower":       true,
+	"upper":       true,
+	"length":      true,
+	"char_length": true,
+	"trim":        true,
+	"ltrim":       true,
+	"rtrim":       true,
+	"abs":         true,
+	"round":       true,
+	"coalesce":    true,
+	"nullif":      true,
+	"concat":      true,
+	"substr":      true,
+	"substring":   true,
+	"replace":     true,
+	"left":        true,
+	"right":       true,
 }
 
 // WindowName 判断函数能否当窗口函数用。窗口聚合只支持这几个，

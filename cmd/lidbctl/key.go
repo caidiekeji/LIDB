@@ -13,6 +13,8 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
+
+	"github.com/caidiekeji/LIDB/internal/policy"
 )
 
 // parseTTL 只接受 Go 的时长写法（24h / 720h / 30m）：
@@ -53,6 +55,8 @@ func runKey(args []string) int {
 	ttl := fs.String("ttl", "", "有效期，如 24h / 720h（留空=永不过期）")
 	rowFlags := multiFlag{}
 	fs.Var(&rowFlags, "row", `行级策略（可重复）："表.列=值1,值2" 或 "表.列>=值" "表.列<值" "表.列 in (a,b)"`)
+	exprFlags := multiFlag{}
+	fs.Var(&exprFlags, "row-expr", `行级策略表达式（可重复）："表=dept = 3 OR owner = 'me'"、"docs=id IN (SELECT id FROM allowed)"`)
 	colFlags := multiFlag{}
 	fs.Var(&colFlags, "deny-col", `列级隐藏 "表.列1,表.列2"（可重复；列名对这条 Key 不可见、不可写）`)
 	maskFlags := multiFlag{}
@@ -146,7 +150,7 @@ func runKey(args []string) int {
 			}
 			payload["ttl_seconds"] = int64(d.Seconds())
 		}
-		if pol, err := buildPolicy(rowFlags, colFlags, maskFlags); err != nil {
+		if pol, err := buildPolicy(rowFlags, exprFlags, colFlags, maskFlags); err != nil {
 			fmt.Fprintf(os.Stderr, "-row/-deny-col/-mask-col 不合法: %v\n", err)
 			return 2
 		} else if pol != nil {
@@ -280,16 +284,27 @@ func (m *multiFlag) Set(v string) error {
 //	-mask-col "orders.card_no=last4"       → 掩码
 //
 // 解析失败一律报错退出：悄悄丢掉一条策略，等于给了比预期更大的权限。
-func buildPolicy(rows, cols, masks multiFlag) (map[string]any, error) {
+func buildPolicy(rows, exprs, cols, masks multiFlag) (map[string]any, error) {
 	pol := map[string]any{}
-	if len(rows) > 0 {
-		arr := make([]map[string]any, 0, len(rows))
+	if len(rows) > 0 || len(exprs) > 0 {
+		arr := make([]map[string]any, 0, len(rows)+len(exprs))
 		for _, raw := range rows {
 			rule, err := parseRowRule(raw)
 			if err != nil {
 				return nil, err
 			}
 			arr = append(arr, rule)
+		}
+		for _, raw := range exprs {
+			tbl, expr, ok := strings.Cut(raw, "=")
+			table := strings.TrimSpace(tbl)
+			body := strings.TrimSpace(expr)
+			if !ok || table == "" || body == "" {
+				return nil, fmt.Errorf(`表达式要写成 表=条件：%q（例："docs=dept = 3 OR owner = 'me'"）`, raw)
+			}
+			// 语法不在本地校验：执行器在服务端，本地自己拼一个解析器只会两套规则。
+			// POST /v2/keys 会用 sqlcore.CheckPolicyExpr 校验并回报具体错误。
+			arr = append(arr, map[string]any{"table": strings.ToLower(table), "expr": body})
 		}
 		pol["rows"] = arr
 	}
@@ -307,13 +322,20 @@ func buildPolicy(rows, cols, masks multiFlag) (map[string]any, error) {
 			spec := strings.TrimSpace(raw)
 			eq := strings.LastIndex(spec, "=")
 			if eq <= 0 || eq == len(spec)-1 {
-				return nil, fmt.Errorf("掩码要写成 表.列=full|last4|email：%q", raw)
+				return nil, fmt.Errorf("掩码要写成 表.列=算法：%q（full / last4 / email / hash / keep:N / tail:N / pattern:<模板>）", raw)
 			}
 			left, mask := spec[:eq], strings.TrimSpace(spec[eq+1:])
 			table, column, ok := strings.Cut(left, ".")
 			if !ok || table == "" || column == "" {
 				return nil, fmt.Errorf("列要写成 表.列：%q", left)
 			}
+			// 掩码算法在这里就归一化：服务端也要校验一遍，但让 CLI 先报错，
+			// 免得「签发了才发现写错」，也保证同一种算法不会因为大小写被分成两条规则。
+			norm, err := policy.NormalizedMask(mask)
+			if err != nil {
+				return nil, err
+			}
+			mask = norm
 			key := strings.ToLower(strings.TrimSpace(table)) + "|" + mask
 			if _, seen := byMask[key]; !seen {
 				order = append(order, key)

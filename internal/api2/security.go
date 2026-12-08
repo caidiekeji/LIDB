@@ -213,12 +213,36 @@ func (a *App) guardSQL(meta engine.KeyMeta, sql string) (stmtAnalysis, string) {
 	// JOIN 之后同名列可能来自不同表，精确归属要做完整名字解析，漏判的代价是静默越权。
 	// 误伤是可见的（换别名/改列名），所以宁可严。
 	if len(meta.Policy.Cols) > 0 {
-		cols, err := sqlcore.ColumnRefs(sql)
-		if err != nil {
-			return in, "cannot parse statement: " + err.Error()
-		}
-		if bad := meta.Policy.DeniedColumnIn(cols); bad != "" {
-			return in, "column " + bad + " is hidden by your key policy"
+		hidden := meta.Policy.HiddenByTable()
+		if a.sql != nil {
+			// 按表归属解析：`orders JOIN customers` 里 orders.id 不再被
+			// customers.id 的禁止规则误伤；归属判不准的（派生表单字段、同名列）
+			// 仍回退到「全局列名求交」的保守判定，不漏。
+			hits, err := sqlcore.ColumnRefsScoped(sql, a.sql.Columns)
+			if err != nil {
+				return in, "cannot parse statement: " + err.Error()
+			}
+			for _, h := range hits {
+				if h.Exact {
+					if hidden[h.Table][h.Name] {
+						return in, "column " + h.Name + " of table " + h.Table + " is hidden by your key policy"
+					}
+					continue
+				}
+				for tbl, cols := range hidden {
+					if cols[h.Name] {
+						return in, "column " + h.Name + " is hidden by your key policy (on table " + tbl + ")"
+					}
+				}
+			}
+		} else {
+			cols, err := sqlcore.ColumnRefs(sql)
+			if err != nil {
+				return in, "cannot parse statement: " + err.Error()
+			}
+			if bad := meta.Policy.DeniedColumnIn(cols); bad != "" {
+				return in, "column " + bad + " is hidden by your key policy"
+			}
 		}
 		// 掩码列只允许出现在 SELECT 的裸列投影里：换个位置（WHERE/ORDER BY/聚合参数）
 		// 就会拿掩码值参与计算，给出「看起来正常的错答案」，那比拒绝更难发现。
@@ -274,6 +298,10 @@ func (a *App) issueKey(w http.ResponseWriter, r *http.Request) {
 		fail(w, fmt.Errorf("%w: bad json: %v", engine.ErrInvalid, err))
 		return
 	}
+	if err := checkPolicyExprs(body.Policy, body.Tables); err != nil {
+		fail(w, err)
+		return
+	}
 	spec := engine.KeySpec{
 		Name: body.Name, Scope: body.Scope, Tables: body.Tables, AllowDDL: body.AllowDDL,
 		Policy: body.Policy,
@@ -299,6 +327,56 @@ func (a *App) issueKey(w http.ResponseWriter, r *http.Request) {
 		"policy_rows": len(meta.Policy.Rows), "policy_cols": len(meta.Policy.Cols),
 		"fingerprint": engine.KeyFingerprint(engine.TokenHash(tok)),
 	})
+}
+
+// checkPolicyExprs 在签发前校验行策略表达式：语法、能否当布尔条件、子查询读了哪些表。
+//
+// 为什么必须在这里拦：策略是「签出去就一直生效」的东西，一句写错的表达式在运行期
+// 只会表现成「一行都读不到」（fail-closed），用户很难判断是策略写错还是数据没了；
+// 更糟的是子查询读了超范围的表——那是把表白名单从策略表达式里绕过去。
+func checkPolicyExprs(p policy.Policy, tables []string) error {
+	for _, r := range p.Rows {
+		if r.Expr == "" {
+			continue
+		}
+		tbl := strings.ToLower(strings.TrimSpace(r.Table))
+		if tbl == "" {
+			return fmt.Errorf("%w: row policy expression needs a table", engine.ErrInvalid)
+		}
+		if _, err := sqlcore.CheckPolicyExpr(r.Expr); err != nil {
+			return fmt.Errorf("%w: row policy for table %q: %v", engine.ErrInvalid, r.Table, err)
+		}
+		// 行策略不能引用本表被隐藏/掩码的列：那会让「表达式成立与否」成为探针，
+		// 用返回行数反推一个本来读不到的值。
+		hidden := p.ColsFor(tbl)
+		masks := p.MasksFor(tbl)
+		cols, err := sqlcore.ExprColumns(r.Expr)
+		if err != nil {
+			return fmt.Errorf("%w: row policy for table %q: %v", engine.ErrInvalid, r.Table, err)
+		}
+		for _, c := range cols {
+			if hidden[c] {
+				return fmt.Errorf("%w: row policy for table %q uses column %q which is hidden by the same policy",
+					engine.ErrInvalid, r.Table, c)
+			}
+			if _, ok := masks[c]; ok {
+				return fmt.Errorf("%w: row policy for table %q uses column %q which is masked by the same policy",
+					engine.ErrInvalid, r.Table, c)
+			}
+		}
+		refs, err := sqlcore.ExprTables(r.Expr)
+		if err != nil {
+			return fmt.Errorf("%w: row policy for table %q: %v", engine.ErrInvalid, r.Table, err)
+		}
+		scope := engine.KeyMeta{Tables: tables}
+		for _, t := range refs {
+			if len(tables) > 0 && !scope.AllowsTable(t) {
+				return fmt.Errorf("%w: row policy for table %q reads table %q via subquery, which is outside this key's table scope",
+					engine.ErrInvalid, r.Table, t)
+			}
+		}
+	}
+	return nil
 }
 
 // revokeKey: DELETE /v2/keys/{fingerprint}（admin）

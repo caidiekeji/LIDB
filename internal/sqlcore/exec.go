@@ -128,7 +128,15 @@ type Session struct {
 	ctes map[string]*cteTable
 }
 
-func (d *DB) Session() *Session { return &Session{db: d} }
+func (d *DB) Session() *Session {
+	s := &Session{db: d}
+	// 策略表达式要执行器才能编译（函数、子查询）。编译器绑定到本会话：
+	// 子查询因此跑在同一个事务快照、同一份策略之下，不会越权也不会读到别的时间点。
+	if ps, ok := d.store.(*PolicyStore); ok {
+		ps.setCompiler(s.compilePolicyExpr)
+	}
+	return s
+}
 
 // InTx 报告当前是否在事务里。
 func (s *Session) InTx() bool { return s.tx != nil }
@@ -325,6 +333,24 @@ func (s *Session) loadSchema(table string) (*Schema, error) {
 		return nil, fmt.Errorf("sql: corrupt schema for %q: %v", table, err)
 	}
 	return &sc, nil
+}
+
+// Columns 是 DB 级的列名查询：给「不属于某个具体会话」的调用方用（列级权限校验）。
+// 只读 catalog，不碰事务状态，所以每次开一个临时会话即可。
+func (d *DB) Columns(table string) ([]string, bool) { return d.Session().Columns(table) }
+
+// Columns 返回一张表的列名（小写，按声明顺序）。第二个返回值表示表是否存在。
+// 给上层（列级权限）做「这一列属于哪张表」的解析用——没有 schema 就只能回退保守判定。
+func (s *Session) Columns(table string) ([]string, bool) {
+	sc, err := s.loadSchema(strings.ToLower(strings.TrimSpace(table)))
+	if err != nil || sc == nil {
+		return nil, false
+	}
+	out := make([]string, 0, len(sc.Columns))
+	for _, c := range sc.Columns {
+		out = append(out, strings.ToLower(c.Name))
+	}
+	return out, true
 }
 
 func (s *Session) saveSchema(sc *Schema) error {

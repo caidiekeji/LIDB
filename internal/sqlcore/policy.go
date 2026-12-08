@@ -31,6 +31,12 @@ type Policy = policy.Policy
 type PolicyStore struct {
 	Store
 	P policy.Policy
+
+	// 表达式规则（RowRule.Expr）的编译缓存与递归深度：编译要用执行器，
+	// 由 DB.Session() 通过 setCompiler 注入（见 rowpolicy.go）。
+	compile func(string) (Expr, error)
+	exprs   map[string]map[string]*rowExpr
+	depth   int
 }
 
 // NewPolicyStore 包装 store；策略为空时原样返回（不做无意义的一层调用）。
@@ -45,7 +51,7 @@ func (s *PolicyStore) Get(table, id string) (Row, error) {
 	if err != nil {
 		return r, err
 	}
-	if !s.P.AllowsRow(table, r.Doc) {
+	if !s.allowRow(table, r.Doc) {
 		// 按「不存在」返回：把越权读成 404，而不是 403——
 		// 403 会告诉对方「这行存在，但你没权限」，那本身就是一次信息泄漏。
 		return Row{}, ErrNotFound
@@ -55,8 +61,12 @@ func (s *PolicyStore) Get(table, id string) (Row, error) {
 }
 
 func (s *PolicyStore) Put(table, id string, doc json.RawMessage, expectTs int64) (uint64, error) {
-	if err := s.P.CheckWrite(table, id, doc); err != nil {
+	if err := s.P.CheckWriteColumns(table, doc); err != nil {
 		return 0, err
+	}
+	// 行判定在这里自己做：表达式规则要执行器才判得出来（policy 包只存字符串）。
+	if !s.allowRow(table, doc) {
+		return 0, fmt.Errorf("%w: row %q of %q is outside your key policy", ErrForbidden, id, table)
 	}
 	return s.Store.Put(table, id, doc, expectTs)
 }
@@ -97,7 +107,7 @@ func (s *PolicyStore) paged(table string, limit int,
 			return nil, false, err
 		}
 		for _, r := range rows {
-			if !s.P.AllowsRow(table, r.Doc) {
+			if !s.allowRow(table, r.Doc) {
 				continue
 			}
 			r.Doc = s.P.Apply(table, r.Doc)
@@ -123,7 +133,7 @@ func (s *PolicyStore) Reindex(table string) (int, error) { return s.Store.Reinde
 // DeleteAll 对策略表一律拒绝：整表清空没有「逐行校验」的位置，
 // 放行就等于给「一把受限 Key 清空别人的数据」留了口子。
 func (s *PolicyStore) DeleteAll(table string) (int, error) {
-	if len(s.P.RowsFor(table)) > 0 {
+	if len(s.P.RowsFor(table)) > 0 || len(s.P.RowExprsFor(table)) > 0 {
 		return 0, fmt.Errorf("%w: table %q has row policies on this key; delete rows one by one", ErrForbidden, table)
 	}
 	return s.Store.DeleteAll(table)
@@ -138,8 +148,11 @@ func (s *PolicyStore) Batch(table string, ops []WriteOp) (int, error) {
 			}
 			continue
 		}
-		if err := s.P.CheckWrite(table, op.ID, op.Doc); err != nil {
+		if err := s.P.CheckWriteColumns(table, op.Doc); err != nil {
 			return 0, err
+		}
+		if !s.allowRow(table, op.Doc) {
+			return 0, fmt.Errorf("%w: row %q of %q is outside your key policy", ErrForbidden, op.ID, table)
 		}
 	}
 	return s.Store.Batch(table, ops)

@@ -59,6 +59,7 @@ func TestParseRowRule(t *testing.T) {
 func TestBuildPolicyMasks(t *testing.T) {
 	pol, err := buildPolicy(
 		multiFlag{"docs.amount>=10"},
+		nil,
 		multiFlag{"docs.secret"},
 		multiFlag{"docs.card_no=last4", "docs.email=email"})
 	if err != nil {
@@ -84,11 +85,51 @@ func TestBuildPolicyMasks(t *testing.T) {
 	if strings.Join(masks, ",") != "last4,email" {
 		t.Fatalf("masks = %v", masks)
 	}
-	if _, err := buildPolicy(nil, nil, multiFlag{"docs.card_no"}); err == nil {
+	if _, err := buildPolicy(nil, nil, nil, multiFlag{"docs.card_no"}); err == nil {
 		t.Fatal("mask without algorithm must fail")
 	}
-	if _, err := buildPolicy(nil, nil, multiFlag{"docs.card_no=md5"}); err != nil {
+	if _, err := buildPolicy(nil, nil, nil, multiFlag{"docs.card_no=md5"}); err != nil {
 		// 未知算法由引擎侧 ValidatePolicy 拒绝，CLI 只保证结构完整。
 		t.Logf("unknown mask passes CLI parse (engine rejects): %v", err)
+	}
+}
+
+// TestBuildPolicyRowExpr 校验 表=条件 的解析与报错。
+func TestBuildPolicyRowExpr(t *testing.T) {
+	type rule struct {
+		Table  string `json:"table"`
+		Column string `json:"column"`
+		Op     string `json:"op"`
+		Value  string `json:"value"`
+		Expr   string `json:"expr"`
+	}
+	parse := func(rows, exprs multiFlag) []rule {
+		t.Helper()
+		pol, err := buildPolicy(rows, exprs, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := json.Marshal(pol)
+		var back struct {
+			Rows []rule `json:"rows"`
+		}
+		if err := json.Unmarshal(b, &back); err != nil {
+			t.Fatal(err)
+		}
+		return back.Rows
+	}
+	got := parse(nil, multiFlag{"Docs=dept = 3 OR owner = 'me'"})
+	if len(got) != 1 || got[0].Table != "docs" || got[0].Expr != "dept = 3 OR owner = 'me'" {
+		t.Fatalf("expr rule = %+v", got)
+	}
+	for _, bad := range []string{"docs", "=dept = 3", "docs="} {
+		if _, err := buildPolicy(nil, multiFlag{bad}, nil, nil); err == nil {
+			t.Fatalf("%q should be rejected", bad)
+		}
+	}
+	// 单列规则与表达式可以混用，顺序与输入一致
+	got = parse(multiFlag{"docs.dept=3"}, multiFlag{"docs=amount <= 100"})
+	if len(got) != 2 || got[0].Column != "dept" || got[1].Expr != "amount <= 100" {
+		t.Fatalf("mixed rules = %+v", got)
 	}
 }

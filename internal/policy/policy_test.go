@@ -166,3 +166,58 @@ func TestColumnMask(t *testing.T) {
 		t.Fatal("unknown mask must be rejected, not silently treated as full")
 	}
 }
+
+// 自定义掩码：keep:N / tail:N / pattern / hash。
+// 这几种会保留长度或格式，是明确的取舍（客服核对卡尾、前端展示 138****8000），
+// 但必须在「值比位数短」时整串遮住——否则 keep:6 遇到 3 位的值等于没遮。
+func TestCustomMask(t *testing.T) {
+	cases := []struct{ mask, in, want string }{
+		{"keep:3", "13800008000", "138********"},
+		{"keep:6", "12345", "*****"},             // 比位数短：整串遮
+		{"tail:4", "13800008000", "*******8000"}, // 与 last4 不同：保留长度
+		{"pattern:xxxx-****-****-xxxx", "6222021234561111", "6222-****-****-1111"},
+		{"pattern:xxx***", "ab", "**"}, // 短于模板数据位：整串遮
+		{"pattern:xxx***", "abcdef", "abc***"},
+		{"pattern:xxx***", "abcdefgh", "abc*****"}, // 超出模板的部分一律遮
+		{"full", "whatever", "***"},
+	}
+	for _, c := range cases {
+		if got := maskValue(c.mask, c.in); got != c.want {
+			t.Fatalf("maskValue(%q, %q) = %q, want %q", c.mask, c.in, got, c.want)
+		}
+	}
+	// hash：同值恒等、不同值不同、不回显原值
+	h1 := maskValue(MaskHash, "6222021234561111")
+	h2 := maskValue(MaskHash, "6222021234561111")
+	h3 := maskValue(MaskHash, "6222021234561112")
+	if h1 != h2 || h1 == h3 || strings.Contains(h1, "6222") || len(h1) != 17 {
+		t.Fatalf("hash mask = %q %q %q", h1, h2, h3)
+	}
+
+	// 归一化：大小写、*** 视为 full、非法值必须报错而不是静默当成 full
+	for _, in := range []string{"FULL", "***", " Keep:4 ", "TAIL:9", "pattern:XX-**", "hash"} {
+		if _, err := NormalizedMask(in); err != nil {
+			t.Fatalf("NormalizedMask(%q) = %v", in, err)
+		}
+	}
+	for _, in := range []string{"keep:0", "keep:99", "tail:x", "pattern:", "pattern:xxxx", "pattern:xx$xx", "keep", "sha1"} {
+		if got, err := NormalizedMask(in); err == nil {
+			t.Fatalf("NormalizedMask(%q) should fail, got %q", in, got)
+		}
+	}
+
+	// 端到端：掩码列在结果里是新格式，真值不出现
+	p := Policy{Cols: []ColRule{
+		{Table: "docs", Columns: []string{"mobile"}, Mask: "keep:3"},
+		{Table: "docs", Columns: []string{"pan"}, Mask: "pattern:xxxx-****-****-xxxx"},
+	}}
+	out := string(p.Apply("docs", json.RawMessage(`{"id":"a1","mobile":"13800008000","pan":"6222021234561111"}`)))
+	for _, want := range []string{`"mobile":"138********"`, `"pan":"6222-****-****-1111"`} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("custom mask missing %s: %s", want, out)
+		}
+	}
+	if strings.Contains(out, "13800008000") || strings.Contains(out, "6222021234561111") {
+		t.Fatalf("raw value leaked: %s", out)
+	}
+}

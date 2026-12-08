@@ -428,6 +428,186 @@ try:
     # 老库升上来时有一批 0.16.x 的无 MAC 记录：必须如实报成 legacy，而不是当成篡改。
     check("审计链：旧格式记录单独计数", code == 200 and isinstance(chk.get("legacy"), int)
           and isinstance(chk.get("keyed"), bool), f"{code} {chk}")
+    # ---- 0.19.0：掩码格式自定义（keep:N / pattern: / hash）----
+    code, issued = http("POST", "/v2/keys", {
+        "name": "httpcheck-keep", "scope": "read", "tables": ["sqlcheck_rows"],
+        "policy": {"cols": [{"table": "sqlcheck_rows", "columns": ["card_no"], "mask": "keep:4"}]},
+    })
+    check("掩码格式：签发 keep:4 Key", code == 201, f"{code} {issued}")
+    kkey = issued.get("key", "")
+    code, body = http("POST", "/v2/sql", {"sql": "SELECT card_no FROM sqlcheck_rows WHERE id='r-a1'"}, kkey)
+    rows = body.get("rows", []) if isinstance(body, dict) else []
+    check("掩码格式：keep:4 保留前 4 位、长度不变（6222-1111 → 6222*****）",
+          code == 200 and rows and rows[0][0] == "6222*****", f"{code} {body}")
+    code, issued = http("POST", "/v2/keys", {
+        "name": "httpcheck-pattern", "scope": "read", "tables": ["sqlcheck_rows"],
+        "policy": {"cols": [{"table": "sqlcheck_rows", "columns": ["card_no"],
+                             "mask": "pattern:xxxx-****-****-xxxx"}]},
+    })
+    check("掩码格式：签发 pattern Key", code == 201, f"{code} {issued}")
+    pkey2 = issued.get("key", "")
+    code, body = http("POST", "/v2/sql", {"sql": "SELECT card_no FROM sqlcheck_rows WHERE id='r-a1'"}, pkey2)
+    rows = body.get("rows", []) if isinstance(body, dict) else []
+    check("掩码格式：输入短于模板数据位时整串遮住（9 位 < 16 位 → *********）",
+          code == 200 and rows and rows[0][0] == "*********", f"{code} {body}")
+    code, issued = http("POST", "/v2/keys", {
+        "name": "httpcheck-hash", "scope": "read", "tables": ["sqlcheck_rows"],
+        "policy": {"cols": [{"table": "sqlcheck_rows", "columns": ["card_no"], "mask": "hash"}]},
+    })
+    hkey = issued.get("key", "") if code == 201 else ""
+    code, body = http("POST", "/v2/sql",
+                      {"sql": "SELECT card_no FROM sqlcheck_rows WHERE id IN ('r-a1','r-b1') ORDER BY id"}, hkey)
+    rows = body.get("rows", []) if isinstance(body, dict) else []
+    check("掩码格式：hash 输出 #+16 位十六进制且同值可比对",
+          code == 200 and len(rows) == 2 and all(str(r[0]).startswith("#") and len(str(r[0])) == 17
+                                                 for r in rows) and rows[0][0] != rows[1][0],
+          f"{code} {body}")
+    code, _ = http("POST", "/v2/keys", {
+        "name": "httpcheck-badmask", "scope": "read",
+        "policy": {"cols": [{"table": "sqlcheck_rows", "columns": ["card_no"], "mask": "keep:0"}]},
+    })
+    check("掩码格式：越界位数签发被拒", code == 400, str(code))
+    code, _ = http("POST", "/v2/keys", {
+        "name": "httpcheck-badmask2", "scope": "read",
+        "policy": {"cols": [{"table": "sqlcheck_rows", "columns": ["card_no"], "mask": "pattern:xxxx"}]},
+    })
+    check("掩码格式：没有 * 的模板签发被拒", code == 400, str(code))
+
+    # ---- 0.19.0：守卫的语义级判定（`WHERE 1=1` 与主键等值）----
+    ok("守卫语义：建表", "CREATE TABLE guard_sem (id TEXT PRIMARY KEY, status TEXT)")
+    ok("守卫语义：写一行", "INSERT INTO guard_sem (id,status) VALUES ('g1','paid')")
+    for name, stmt in [
+        ("守卫语义：WHERE 1=1 视为整表", "DELETE FROM guard_sem WHERE 1=1"),
+        ("守卫语义：常量比较恒真", "DELETE FROM guard_sem WHERE 'a'<>'b'"),
+        ("守卫语义：AND 链恒真", "DELETE FROM guard_sem WHERE 1=1 AND 2>1"),
+        ("守卫语义：OR 一侧恒真", "DELETE FROM guard_sem WHERE id='g1' OR 1=1"),
+        ("守卫语义：UPDATE 恒真", "UPDATE guard_sem SET status='x' WHERE 2>1"),
+    ]:
+        code, body = http("POST", "/v2/sql", {"sql": stmt})
+        check(name, code == 403 and "dangerous statement" in str(body), f"{code} {body}")
+    code, body = http("POST", "/v2/sql", {"sql": "DELETE FROM guard_sem WHERE id='nope'"})
+    check("守卫语义：主键等值放行（最多动一行）", code == 200, f"{code} {body}")
+    code, body = http("POST", "/v2/sql", {"sql": "DELETE FROM guard_sem WHERE status='nobody'"})
+    check("守卫语义：条件不限定主键默认放行（非 strict）", code == 200, f"{code} {body}")
+    code, _ = http("POST", "/v2/sql", {"sql": "DROP TABLE guard_sem"},
+                   headers={"X-LIDB-Danger": "guard_sem"})
+    check("守卫语义：清理探针表", code == 200, str(code))
+
+    # ---- 0.19.0：行策略表达式（跨列 / 函数 / 子查询）----
+    ok("行表达式：建表", "CREATE TABLE sqlcheck_expr (id TEXT PRIMARY KEY, dept INT, owner TEXT, "
+                        "amount INT, budget INT, status TEXT)")
+    ok("行表达式：建部门表", "CREATE TABLE sqlcheck_expr_ok (id TEXT PRIMARY KEY, dept INT)")
+    for stmt in [
+        "INSERT INTO sqlcheck_expr (id,dept,owner,amount,budget,status) VALUES ('e1',3,'me',100,500,'PAID')",
+        "INSERT INTO sqlcheck_expr (id,dept,owner,amount,budget,status) VALUES ('e2',3,'you',900,500,'draft')",
+        "INSERT INTO sqlcheck_expr (id,dept,owner,amount,budget,status) VALUES ('e3',4,'me',100,500,'paid')",
+        "INSERT INTO sqlcheck_expr (id,dept,owner,amount,budget,status) VALUES ('e4',5,'x',100,50,'paid')",
+        "INSERT INTO sqlcheck_expr_ok (id,dept) VALUES ('k1',3)",
+    ]:
+        ok("行表达式：准备数据", stmt)
+
+    def expr_key(name, expr, tables=None):
+        pol = {"rows": [{"table": "sqlcheck_expr", "expr": expr}]}
+        body = {"name": name, "scope": "write", "policy": pol}
+        if tables:
+            body["tables"] = tables
+        code, issued = http("POST", "/v2/keys", body)
+        return code, issued.get("key", "") if code == 201 else "", issued
+
+    code, ekey, issued = expr_key("httpcheck-expr", "dept = 3 OR lower(owner) = 'me'")
+    check("行表达式：签发（OR + 函数）", code == 201, f"{code} {issued}")
+    code, body = http("POST", "/v2/sql", {"sql": "SELECT id FROM sqlcheck_expr ORDER BY id"}, ekey)
+    rows = [r[0] for r in body.get("rows", [])] if isinstance(body, dict) else []
+    check("行表达式：dept=3 或 owner=me（e1,e2,e3）", code == 200 and rows == ["e1", "e2", "e3"],
+          f"{code} {body}")
+    code, _ = http("POST", "/v2/sql",
+                   {"sql": "INSERT INTO sqlcheck_expr (id,dept,owner) VALUES ('e9',9,'z')"}, ekey)
+    check("行表达式：写越界被拒", code == 403, str(code))
+
+    code, ckey, issued = expr_key("httpcheck-expr-cross", "amount <= budget")
+    code, body = http("POST", "/v2/sql", {"sql": "SELECT id FROM sqlcheck_expr ORDER BY id"}, ckey)
+    rows = [r[0] for r in body.get("rows", [])] if isinstance(body, dict) else []
+    check("行表达式：跨列比较（amount<=budget → e1,e3）", code == 200 and rows == ["e1", "e3"],
+          f"{code} {body}")
+
+    code, skey, issued = expr_key("httpcheck-expr-sub", "dept IN (SELECT dept FROM sqlcheck_expr_ok)")
+    code, body = http("POST", "/v2/sql", {"sql": "SELECT id FROM sqlcheck_expr ORDER BY id"}, skey)
+    rows = [r[0] for r in body.get("rows", [])] if isinstance(body, dict) else []
+    check("行表达式：不关联子查询（dept IN (SELECT ...) → e1,e2）", code == 200 and rows == ["e1", "e2"],
+          f"{code} {body}")
+
+    code, xkey, issued = expr_key(
+        "httpcheck-expr-corr",
+        "EXISTS (SELECT 1 FROM sqlcheck_expr_ok WHERE sqlcheck_expr_ok.dept = sqlcheck_expr.dept)")
+    code, body = http("POST", "/v2/sql", {"sql": "SELECT id FROM sqlcheck_expr ORDER BY id"}, xkey)
+    rows = [r[0] for r in body.get("rows", [])] if isinstance(body, dict) else []
+    check("行表达式：关联 EXISTS 按行求值（→ e1,e2）", code == 200 and rows == ["e1", "e2"],
+          f"{code} {body}")
+
+    code, _ = http("POST", "/v2/keys", {
+        "name": "httpcheck-expr-nobool", "scope": "read",
+        "policy": {"rows": [{"table": "sqlcheck_expr", "expr": "1"}]},
+    })
+    check("行表达式：非布尔条件签发被拒", code == 400, str(code))
+    code, _ = http("POST", "/v2/keys", {
+        "name": "httpcheck-expr-agg", "scope": "read",
+        "policy": {"rows": [{"table": "sqlcheck_expr", "expr": "count(*) > 0"}]},
+    })
+    check("行表达式：聚合函数签发被拒", code == 400, str(code))
+    code, _ = http("POST", "/v2/keys", {
+        "name": "httpcheck-expr-scope", "scope": "read", "tables": ["sqlcheck_expr"],
+        "policy": {"rows": [{"table": "sqlcheck_expr", "expr": "dept IN (SELECT dept FROM sqlcheck_expr_ok)"}]},
+    })
+    check("行表达式：子查询读表白名单外的表签发被拒", code == 400, str(code))
+    code, _ = http("POST", "/v2/keys", {
+        "name": "httpcheck-expr-hidden", "scope": "read",
+        "policy": {
+            "rows": [{"table": "sqlcheck_expr", "expr": "owner = 'me'"}],
+            "cols": [{"table": "sqlcheck_expr", "columns": ["owner"]}],
+        },
+    })
+    check("行表达式：引用同策略里被隐藏的列签发被拒", code == 400, str(code))
+
+    # ---- 0.19.0：列级权限按表归属（JOIN 同名列不再误伤）----
+    ok("列归属：建订单表", "CREATE TABLE sqlcheck_ord (id TEXT PRIMARY KEY, customer_id TEXT, status TEXT)")
+    ok("列归属：建客户表", "CREATE TABLE sqlcheck_cus (id TEXT PRIMARY KEY, name TEXT, phone TEXT)")
+    ok("列归属：写客户", "INSERT INTO sqlcheck_cus (id,name,phone) VALUES ('c1','Ann','13800000001')")
+    ok("列归属：写订单", "INSERT INTO sqlcheck_ord (id,customer_id,status) VALUES ('o1','c1','paid')")
+
+    def deny_key(name, deny):
+        code, issued = http("POST", "/v2/keys", {
+            "name": name, "scope": "read",
+            "policy": {"cols": [{"table": "sqlcheck_cus", "columns": [deny]}]},
+        })
+        return code, issued.get("key", ""), issued
+
+    code, jkey, issued = deny_key("httpcheck-colscope", "phone")
+    check("列归属：签发 deny phone 的 Key", code == 201, f"{code} {issued}")
+    code, body = http("POST", "/v2/sql",
+                      {"sql": "SELECT o.id, c.name FROM sqlcheck_ord o JOIN sqlcheck_cus c "
+                              "ON o.customer_id = c.id"}, jkey)
+    check("列归属：JOIN 用两边同名列 id 不再被误伤", code == 200 and body.get("rows") == [["o1", "Ann"]],
+          f"{code} {body}")
+    code, body = http("POST", "/v2/sql", {"sql": "SELECT phone FROM sqlcheck_cus"}, jkey)
+    check("列归属：单表裸列精确命中被禁表", code == 403, f"{code} {body}")
+    code, body = http("POST", "/v2/sql",
+                      {"sql": "SELECT id FROM sqlcheck_ord o JOIN sqlcheck_cus c ON o.customer_id = c.id"}, jkey)
+    check("列归属：JOIN 里裸 id 有歧义时拒绝（SQL 层先报 ambiguous）", code in (400, 403), f"{code} {body}")
+    code, body = http("POST", "/v2/sql", {"sql": "SELECT c.phone FROM sqlcheck_cus c"}, jkey)
+    check("列归属：限定名精确命中", code == 403 and "phone" in str(body), f"{code} {body}")
+
+    # ---- 0.19.0：第三方时间锚（只在服务端启用 -audit-tsa 时才校验）----
+    code, av2 = http("GET", "/v2/audit/anchor")
+    tsa = (av2.get("tsa") or {}) if isinstance(av2, dict) else {}
+    if tsa.get("enabled"):
+        check("时间锚：锚定带第三方时间戳", tsa.get("checked", 0) > 0 and tsa.get("missing", 0) == 0, str(tsa))
+        check("时间锚：时间戳 genTime 已记录", int(tsa.get("gen_time") or 0) > 0, str(tsa))
+        check("时间锚：签名者证书可读", bool(tsa.get("signer")), str(tsa))
+        if av2.get("ok"):
+            print(f"INFO  时间锚：链校验 chain_ok={tsa.get('chain_ok')}")
+    else:
+        print("SKIP  时间锚：本实例未启用 -audit-tsa")
+
     code, _ = http("POST", "/v2/collections", {"name": "sqlcheck_vec", "dim": 4, "metric": "l2"}, pkey)
     check("集合：白名单外创建被拒", code == 403, str(code))
     code, lst = http("GET", "/v2/keys")
@@ -435,10 +615,16 @@ try:
     if fps:
         code, _ = http("DELETE", "/v2/keys/" + fps[0])
         check("策略：吊销", code == 200, str(code))
+    # 这个脚本自己签发过的所有 Key 都收掉：留着会让下一次跑的「密钥数量/名单」断言受污染。
+    code, lst = http("GET", "/v2/keys")
+    for k in lst.get("keys", []):
+        if str(k.get("name", "")).startswith("httpcheck-"):
+            http("DELETE", "/v2/keys/" + k["fingerprint"])
 finally:
     pass
 
-for t in ["sqlcheck_post", "sqlcheck_acc", "sqlcheck_emp", "sqlcheck_dept", "sqlcheck_rows"]:
+for t in ["sqlcheck_post", "sqlcheck_acc", "sqlcheck_emp", "sqlcheck_dept", "sqlcheck_rows",
+          "sqlcheck_expr", "sqlcheck_expr_ok", "sqlcheck_ord", "sqlcheck_cus"]:
     ok("清理 " + t, "DROP TABLE " + t)
 ok("清理", "DROP TABLE sqlcheck_users")
 ok("清理 sqlcheck_sec", "DROP TABLE sqlcheck_sec")

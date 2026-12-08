@@ -12,13 +12,19 @@ package engine
 
 import (
 	"bufio"
+	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -33,11 +39,26 @@ type AnchorRecord struct {
 	// MacKind 与审计记录同义：锚定行也可能是「当时没有审计密钥」写下的 SHA-256，
 	// 之后补上密钥不能让这些行看起来像被改过（否则锚定会先于审计链变成假阳性）。
 	MacKind string `json:"mac_kind,omitempty"`
+	// TsaHash 是这条锚定的 RFC 3161 时间戳 token 的 SHA-256（token 存在 <anchor>.tsa）；
+	// TsaTime 是 TSA 签下的 genTime（Unix 秒）。没有启用第三方时间戳时为空/0。
+	TsaHash string `json:"tsa_hash,omitempty"`
+	TsaTime uint64 `json:"tsa_time,omitempty"`
 }
 
-// anchorCanonical 参与 MAC 的字段，与 AuditEntry.canonical 同款分隔符。
-func anchorCanonical(r AnchorRecord) []byte {
+// anchorCore 是不含时间戳字段的部分：TSA 的 messageImprint 就是对它求 SHA-256。
+// 时间戳请求发出时还不知道 token 的 hash，所以 imprint 只能覆盖这四项。
+func anchorCore(r AnchorRecord) []byte {
 	s := strconv.Itoa(r.Checked) + "\x1f" + r.Tail + "\x1f" + strconv.FormatUint(r.Ts, 10) + "\x1f" + r.Prev
+	return []byte(s)
+}
+
+// anchorCanonical 参与 MAC 的字段：核心四项 + 时间戳标识。
+// 时间戳字段为空时字节与旧版本完全一致——0.18 及以前写下的锚定行照样验得过。
+func anchorCanonical(r AnchorRecord) []byte {
+	s := string(anchorCore(r))
+	if r.TsaHash != "" {
+		s += "\x1f" + r.TsaHash + "\x1f" + strconv.FormatUint(r.TsaTime, 10)
+	}
 	return []byte(s)
 }
 
@@ -100,6 +121,64 @@ func (e *Engine) SetAuditAnchor(path string) {
 	e.auditMu.Unlock()
 }
 
+// SetAuditTSA 启用第三方时间戳：url 为空表示关闭（默认）；roots 为空时只验签名自洽，
+// 不做证书链校验（报告里会明确标出来）。
+func (e *Engine) SetAuditTSA(url string, roots *x509.CertPool, timeout time.Duration) {
+	e.auditMu.Lock()
+	e.tsaURL = strings.TrimSpace(url)
+	e.tsaRoots = roots
+	e.tsaTimeout = timeout
+	e.auditMu.Unlock()
+}
+
+// tsaPathFor 返回时间戳文件路径：与锚定文件同目录、同名前缀，扩展名 .tsa。
+func tsaPathFor(anchorPath string) string { return anchorPath + ".tsa" }
+
+// requestTSA 为一条锚定申请时间戳，成功时写进 .tsa 文件（先写 token 再写锚定行：
+// 宁可多一条没人引用的 token，也不要出现「锚定说有时间戳、token 却没了」）。
+func (e *Engine) requestTSA(ctx context.Context, anchorPath string, rec *AnchorRecord) error {
+	imprint := sha256.Sum256(anchorCore(*rec))
+	nonce, err := randInt()
+	if err != nil {
+		return err
+	}
+	req := buildTSRequest(imprint[:], nonce, true)
+	token, err := tsaRequest(ctx, e.tsaURL, req, e.tsaTimeout)
+	if err != nil {
+		return err
+	}
+	res, err := ParseTSAToken(token, imprint[:], e.tsaRoots)
+	if err != nil {
+		return err
+	}
+	rec.TsaHash = tokenImprint(token)
+	rec.TsaTime = uint64(res.GenTime.Unix())
+
+	line, err := json.Marshal(tsLine{
+		Ts: rec.Ts, GenTime: rec.TsaTime, Hash: rec.TsaHash, Token: b64(token),
+	})
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(tsaPathFor(anchorPath), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+
+func randInt() (*big.Int, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return nil, err
+	}
+	return new(big.Int).SetBytes(b), nil
+}
+
 // AnchorAudit 追加一条锚定，返回这条记录。
 // 调用频率由上层控制（-audit-anchor-interval），这里不做节流：
 // 锚定是「某一刻的快照」，写多写少都成立，只是文件大小不同。
@@ -131,6 +210,16 @@ func (e *Engine) AnchorAudit() (AnchorRecord, error) {
 		e.anchor.last, e.anchor.lastN, e.anchor.loaded = last, n, true
 	}
 	rec.Prev = e.anchor.last
+	e.auditMu.Lock()
+	tsaURL := e.tsaURL
+	e.auditMu.Unlock()
+	if tsaURL != "" {
+		// 时间戳在算 mac 之前拿：token 标识要进 mac 覆盖范围，
+		// 否则「把 tsa_hash 换成另一条 token 的」不会破坏锚定行自身的校验。
+		if err := e.requestTSA(context.Background(), path, &rec); err != nil {
+			return rec, fmt.Errorf("audit anchor: %w", err)
+		}
+	}
 	rec.MacKind = macKindOf(e.auditKey)
 	rec.Mac = anchorMAC(e.auditKey, rec)
 	line, err := json.Marshal(rec)
@@ -192,6 +281,18 @@ type AuditAnchorReport struct {
 	// Unverifiable 是用当前密钥算不出 mac 的锚定行数：不算「被改」，但也无法确认。
 	Unverifiable int    `json:"unverifiable"`
 	Reason       string `json:"reason,omitempty"`
+	// TSA 是第三方时间戳的校验情况：Checked 为通过条数，Missing 为「锚定说有时间戳、
+	// 但 .tsa 里找不到或验不过」的条数（>0 即 ok=false）。
+	TSA struct {
+		Enabled    bool   `json:"enabled"`
+		Checked    int    `json:"checked"`
+		Missing    int    `json:"missing"`
+		ChainFails int    `json:"chain_fails"`
+		ChainError string `json:"chain_error,omitempty"`
+		ChainOK    bool   `json:"chain_ok"`
+		GenTime    uint64 `json:"gen_time,omitempty"`
+		Signer     string `json:"signer,omitempty"`
+	} `json:"tsa"`
 }
 
 // VerifyAnchor 用锚定文件校验当前链：先把锚定文件自己的 mac 链验一遍
@@ -239,7 +340,21 @@ func (e *Engine) VerifyAnchor() (AuditAnchorReport, error) {
 		return rep, nil
 	}
 
-	// 2) 审计链重算到锚定条数。
+	// 2) 第三方时间戳：每条带 tsa_hash 的锚定都要能在 .tsa 里找到对应 token，
+	// 且 token 的 messageImprint 必须等于这条锚定的 SHA-256（token 被换、锚定被改都会对不上）。
+	if err := e.verifyAnchorsTSA(recs, tsaPathFor(path), &rep); err != nil {
+		return rep, err
+	}
+	if rep.TSA.Missing > 0 {
+		rep.Reason = fmt.Sprintf("有 %d 条锚定的第三方时间戳缺失或校验失败：.tsa 文件被删、被替换，或锚定行被改", rep.TSA.Missing)
+		return rep, nil
+	}
+	if rep.TSA.ChainFails > 0 {
+		rep.Reason = fmt.Sprintf("有 %d 条时间戳的证书链不通过（签名本身有效）：%s", rep.TSA.ChainFails, rep.TSA.ChainError)
+		return rep, nil
+	}
+
+	// 3) 审计链重算到锚定条数。
 	last := recs[len(recs)-1]
 	rep.Checked = last.Checked
 	rep.AnchorTail = last.Tail
@@ -270,6 +385,59 @@ func (e *Engine) VerifyAnchor() (AuditAnchorReport, error) {
 	}
 	rep.OK = true
 	return rep, nil
+}
+
+// verifyAnchorsTSA 校验锚定行与 .tsa 文件里时间戳的对应关系。
+func (e *Engine) verifyAnchorsTSA(recs []AnchorRecord, tsPath string, rep *AuditAnchorReport) error {
+	e.auditMu.Lock()
+	enabled := e.tsaURL != ""
+	roots := e.tsaRoots
+	e.auditMu.Unlock()
+	tokens, err := readTSLines(tsPath)
+	if err != nil {
+		return err
+	}
+	byHash := make(map[string]tsLine, len(tokens))
+	for _, ln := range tokens {
+		byHash[ln.Hash] = ln
+	}
+	rep.TSA.Enabled = enabled
+	for _, r := range recs {
+		if r.TsaHash == "" {
+			// 旧锚定（启用前写下的）没有时间戳：不算失败，但也不计入 checked。
+			continue
+		}
+		ln, ok := byHash[r.TsaHash]
+		if !ok {
+			rep.TSA.Missing++
+			continue
+		}
+		token, err := base64.StdEncoding.DecodeString(ln.Token)
+		if err != nil {
+			rep.TSA.Missing++
+			continue
+		}
+		imprint := sha256.Sum256(anchorCore(r))
+		res, err := ParseTSAToken(token, imprint[:], roots)
+		if err != nil {
+			rep.TSA.Missing++
+			continue
+		}
+		if res.ChainErr != "" {
+			// 签名自洽但链不通过：与「token 缺失」分开报，否则排查时不知道是该换 CA 还是补文件。
+			rep.TSA.ChainFails++
+			rep.TSA.ChainError = res.ChainErr
+		}
+		rep.TSA.Checked++
+		rep.TSA.ChainOK = rep.TSA.ChainOK || res.ChainOK
+		if res.GenTime.Unix() > int64(rep.TSA.GenTime) {
+			rep.TSA.GenTime = uint64(res.GenTime.Unix())
+		}
+		if rep.TSA.Signer == "" {
+			rep.TSA.Signer = res.Signer
+		}
+	}
+	return nil
 }
 
 // readAnchors 读全部锚定行；半行（断电写在中间）跳过，坏 JSON 也算坏行交给上层判断。

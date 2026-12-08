@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -75,11 +76,15 @@ func main() {
 	auditMirror := flag.String("audit-mirror", envOr("LIDB_AUDIT_MIRROR", ""), "append-only file that mirrors every audit record (kept outside the data dir)")
 	auditAnchor := flag.String("audit-anchor", envOr("LIDB_AUDIT_ANCHOR", ""), "append-only file outside the data dir; the audit chain tail is anchored here so a full chain rewrite is detectable")
 	anchorIv := flag.Duration("audit-anchor-interval", 60*time.Second, "how often to anchor the audit tail (0 = only with POST /v2/audit/anchor)")
+	auditTSA := flag.String("audit-tsa", envOr("LIDB_AUDIT_TSA", ""), "RFC 3161 timestamp authority URL (e.g. https://freetsa.org/tsr); every anchor gets a third-party signature")
+	auditTSACA := flag.String("audit-tsa-ca", envOr("LIDB_AUDIT_TSA_CA", ""), "PEM file with the CA that signs the TSA response; without it the timestamp signature is checked but not chained to a trust root")
+	auditTSATimeout := flag.Duration("audit-tsa-timeout", 15*time.Second, "timeout for one timestamp request")
 	ratePerSec := flag.Float64("rate-limit", envFloat("LIDB_RATE_LIMIT", 0), "per-key requests per second (0 = disabled; enable this in production)")
 	rateBurst := flag.Int("rate-burst", envInt("LIDB_RATE_BURST", 0), "per-key burst capacity (0 = 2x rate-limit)")
 	globalPerSec := flag.Float64("rate-limit-global", envFloat("LIDB_RATE_LIMIT_GLOBAL", 0), "process-wide requests per second (0 = 20x per-key)")
 	encryptDir := flag.Bool("encrypt", false, "offline: migrate the data dir to encrypted-at-rest with -enc-key-file, then exit (stop the server first)")
 	guardOn := flag.Bool("guard", envBool("LIDB_GUARD", true), "block whole-table statements (DROP TABLE / DELETE without WHERE / UPDATE without WHERE / ALTER DROP COLUMN) unless confirmed")
+	guardStrict := flag.Bool("guard-strict", envBool("LIDB_GUARD_STRICT", false), "also block UPDATE/DELETE whose WHERE does not pin the primary key (e.g. WHERE status='x')")
 	guardAllow := flag.String("guard-allow", envOr("LIDB_GUARD_ALLOW", ""), `tables exempt from -guard, comma separated (supports trailing *, e.g. "sqlcheck_*")`)
 	encKeyOld := flag.String("enc-key-old", envOr("LIDB_ENC_KEY_OLD", ""), "old key file kept for reading only; with -enc-key-file the data is rotated to the new key online")
 	flag.Parse()
@@ -324,6 +329,29 @@ func main() {
 		}
 	}
 
+	if *auditTSA != "" {
+		if *auditAnchor == "" {
+			log.Printf("audit tsa: -audit-tsa needs -audit-anchor (there is nothing to timestamp); ignoring")
+		} else if cfg, ok := store.(interface {
+			SetAuditTSA(string, *x509.CertPool, time.Duration)
+		}); ok {
+			var roots *x509.CertPool
+			if *auditTSACA != "" {
+				r, err := engine.LoadTSARoots(*auditTSACA)
+				if err != nil {
+					log.Fatalf("audit tsa: %v", err)
+				}
+				roots = r
+			}
+			cfg.SetAuditTSA(*auditTSA, roots, *auditTSATimeout)
+			if roots == nil {
+				log.Printf("audit tsa: %s (signature checked, chain NOT verified: pass -audit-tsa-ca to pin the CA)", *auditTSA)
+			} else {
+				log.Printf("audit tsa: %s (chain verified against %s)", *auditTSA, *auditTSACA)
+			}
+		}
+	}
+
 	if *guardOn {
 		var allow []string
 		for _, t := range strings.Split(*guardAllow, ",") {
@@ -331,7 +359,10 @@ func main() {
 				allow = append(allow, t)
 			}
 		}
-		app = app.WithGuard(api2.GuardConfig{Enabled: true, Allow: allow})
+		app = app.WithGuard(api2.GuardConfig{Enabled: true, Allow: allow, Strict: *guardStrict})
+		if *guardStrict {
+			log.Printf("danger guard strict: UPDATE / DELETE whose WHERE does not pin the primary key also need confirmation")
+		}
 		log.Printf("danger guard on: DROP TABLE / whole-table UPDATE / DELETE / ALTER DROP COLUMN need confirmation"+
 			" (allow: %s)", strings.Join(allow, ","))
 	} else {

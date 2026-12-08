@@ -2,8 +2,11 @@ package sqlcore
 
 import (
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // eval 计算标量表达式。row 为 nil 表示常量表达式（只有参数和字面量）。
@@ -221,7 +224,7 @@ func eval(e Expr, row map[string]Value, args []Value) (Value, error) {
 		return BoolVal(is), nil
 	case *FuncExpr:
 		if x.Scalar {
-			return evalScalar(x.Name, x.Arg, row, args)
+			return evalFunc(x, row, args)
 		}
 		return NullVal(), fmt.Errorf("sql: aggregate %s() is not allowed here", x.Name)
 	case *ClosureExpr:
@@ -235,6 +238,156 @@ func eval(e Expr, row map[string]Value, args []Value) (Value, error) {
 
 // Version 是 version() 返回的字符串，启动时由 cmd 注入真实版本号。
 var Version = "LIDB dev"
+
+// evalFunc 计算标量函数：单参走 evalScalar（保持原语义），多参先求值再交给 evalFuncN。
+func evalFunc(f *FuncExpr, row map[string]Value, args []Value) (Value, error) {
+	if len(f.Args) <= 1 {
+		return evalScalar(f.Name, f.Arg, row, args)
+	}
+	vs := make([]Value, len(f.Args))
+	for i, a := range f.Args {
+		v, err := eval(a, row, args)
+		if err != nil {
+			return NullVal(), err
+		}
+		vs[i] = v
+	}
+	return evalFuncN(f.Name, vs)
+}
+
+// evalFuncN 计算多参标量函数。NULL 语义按 SQL 标准：
+// 除了 COALESCE / CONCAT（它们的存在意义就是处理 NULL），任一参数为 NULL 结果就是 NULL。
+func evalFuncN(name string, vs []Value) (Value, error) {
+	null := func() (Value, error) { return NullVal(), nil }
+	switch name {
+	case "coalesce":
+		for _, v := range vs {
+			if !v.IsNull() {
+				return v, nil
+			}
+		}
+		return NullVal(), nil
+	case "concat":
+		// CONCAT 把 NULL 当空串（与 MySQL 一致；PG 的 || 遇 NULL 得 NULL，两者都在）
+		var b strings.Builder
+		for _, v := range vs {
+			if v.IsNull() {
+				continue
+			}
+			b.WriteString(v.Text())
+		}
+		return TextVal(b.String()), nil
+	}
+	for _, v := range vs {
+		if v.IsNull() {
+			return null()
+		}
+	}
+	switch name {
+	case "nullif":
+		if len(vs) != 2 {
+			return NullVal(), fmt.Errorf("sql: nullif() takes 2 arguments")
+		}
+		if c, incomparable := cmpValues(vs[0], vs[1]); !incomparable && c == 0 {
+			return NullVal(), nil
+		}
+		return vs[0], nil
+	case "round":
+		if len(vs) < 1 || len(vs) > 2 {
+			return NullVal(), fmt.Errorf("sql: round() takes 1 or 2 arguments")
+		}
+		f, ok := vs[0].AsFloat()
+		if !ok {
+			return NullVal(), fmt.Errorf("sql: round(%q) needs a number", vs[0].Text())
+		}
+		n := 0
+		if len(vs) == 2 {
+			i, ok := vs[1].AsFloat()
+			if !ok {
+				return NullVal(), fmt.Errorf("sql: round() digits must be a number")
+			}
+			n = int(i)
+			if n < 0 || n > 15 {
+				return NullVal(), fmt.Errorf("sql: round() digits must be between 0 and 15")
+			}
+		}
+		p := math.Pow(10, float64(n))
+		if vs[0].K == KInt || vs[0].K == KDec {
+			// 整数/定点四舍五入后仍是整数语义，别把 3 变成 3.0
+			if n == 0 {
+				return IntVal(int64(math.Round(f))), nil
+			}
+			if d, err := ParseDec(strconv.FormatFloat(math.Round(f*p)/p, 'f', n, 64)); err == nil {
+				return d, nil
+			}
+		}
+		return FloatVal(math.Round(f*p) / p), nil
+	case "substr", "substring":
+		if len(vs) < 2 || len(vs) > 3 {
+			return NullVal(), fmt.Errorf("sql: %s() takes 2 or 3 arguments", name)
+		}
+		r := []rune(vs[0].Text())
+		start, ok := vs[1].AsFloat()
+		if !ok {
+			return NullVal(), fmt.Errorf("sql: %s() start must be a number", name)
+		}
+		from := int(start)
+		// SQL 的 1 起编号；0 按 1 处理，负数从尾部数
+		if from > 0 {
+			from--
+		} else if from == 0 {
+			from = 0
+		} else {
+			from = len(r) + from
+		}
+		if from < 0 {
+			from = 0
+		}
+		if from > len(r) {
+			return TextVal(""), nil
+		}
+		end := len(r)
+		if len(vs) == 3 {
+			cnt, ok := vs[2].AsFloat()
+			if !ok {
+				return NullVal(), fmt.Errorf("sql: %s() length must be a number", name)
+			}
+			if int(cnt) < 0 {
+				return NullVal(), fmt.Errorf("sql: %s() length may not be negative", name)
+			}
+			if from+int(cnt) < end {
+				end = from + int(cnt)
+			}
+		}
+		return TextVal(string(r[from:end])), nil
+	case "replace":
+		if len(vs) != 3 {
+			return NullVal(), fmt.Errorf("sql: replace() takes 3 arguments")
+		}
+		return TextVal(strings.ReplaceAll(vs[0].Text(), vs[1].Text(), vs[2].Text())), nil
+	case "left", "right":
+		if len(vs) != 2 {
+			return NullVal(), fmt.Errorf("sql: %s() takes 2 arguments", name)
+		}
+		r := []rune(vs[0].Text())
+		n, ok := vs[1].AsFloat()
+		if !ok {
+			return NullVal(), fmt.Errorf("sql: %s() length must be a number", name)
+		}
+		k := int(n)
+		if k < 0 {
+			return NullVal(), fmt.Errorf("sql: %s() length may not be negative", name)
+		}
+		if k > len(r) {
+			k = len(r)
+		}
+		if name == "left" {
+			return TextVal(string(r[:k])), nil
+		}
+		return TextVal(string(r[len(r)-k:])), nil
+	}
+	return NullVal(), fmt.Errorf("sql: unsupported function %s()", name)
+}
 
 // evalScalar 计算内置标量函数。只覆盖 ScalarFuncs 白名单，值都是真的。
 func evalScalar(name string, arg Expr, row map[string]Value, args []Value) (Value, error) {
@@ -268,6 +421,54 @@ func evalScalar(name string, arg Expr, row map[string]Value, args []Value) (Valu
 		return TextVal("public"), nil
 	case "current_database":
 		return TextVal("lidb"), nil
+	case "lower", "upper", "length", "char_length", "trim", "ltrim", "rtrim", "abs":
+		if arg == nil {
+			return NullVal(), fmt.Errorf("sql: %s() needs an argument", name)
+		}
+		v, err := eval(arg, row, args)
+		if err != nil {
+			return NullVal(), err
+		}
+		if v.IsNull() {
+			return NullVal(), nil
+		}
+		switch name {
+		case "lower":
+			return TextVal(strings.ToLower(v.Text())), nil
+		case "upper":
+			return TextVal(strings.ToUpper(v.Text())), nil
+		case "length", "char_length":
+			// 按字符数而不是字节数：中文列上字节长度会给出「比看到的更长」的答案。
+			return IntVal(int64(utf8.RuneCountInString(v.Text()))), nil
+		case "trim":
+			return TextVal(strings.TrimSpace(v.Text())), nil
+		case "ltrim":
+			return TextVal(strings.TrimLeft(v.Text(), " \t\r\n")), nil
+		case "rtrim":
+			return TextVal(strings.TrimRight(v.Text(), " \t\r\n")), nil
+		case "abs":
+			f, ok := v.AsFloat()
+			if !ok {
+				return NullVal(), fmt.Errorf("sql: abs(%q) needs a number", v.Text())
+			}
+			if v.K == KInt {
+				if v.I < 0 {
+					return IntVal(-v.I), nil
+				}
+				return v, nil
+			}
+			return FloatVal(math.Abs(f)), nil
+		}
+	case "coalesce", "nullif", "concat", "round", "substr", "substring", "replace", "left", "right":
+		// 这些是多参语义：单参形态也交给同一实现，避免两套 NULL 规则。
+		if arg == nil {
+			return NullVal(), fmt.Errorf("sql: %s() needs arguments", name)
+		}
+		v, err := eval(arg, row, args)
+		if err != nil {
+			return NullVal(), err
+		}
+		return evalFuncN(name, []Value{v})
 	}
 	return NullVal(), fmt.Errorf("sql: unsupported function %s()", name)
 }

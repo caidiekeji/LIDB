@@ -255,10 +255,13 @@ func (s *Session) prepareSelect(x *SelectStmt, args []Value) (*SelectStmt, error
 }
 
 // hasSubquery 判断表达式里是否有子查询节点（EXPLAIN / 校验用）。
+// ClosureExpr 也算：它是关联子查询的运行时载体，来源就是子查询。
 func hasSubquery(e Expr) bool {
 	switch x := e.(type) {
-	case *SubqueryExpr, *ExistsExpr:
+	case *SubqueryExpr, *ExistsExpr, *ClosureExpr:
 		return true
+	case *BoundInExpr:
+		return hasSubquery(x.X)
 	case *UnaryExpr:
 		return hasSubquery(x.X)
 	case *BinaryExpr:
