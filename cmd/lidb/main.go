@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -23,8 +24,25 @@ import (
 	"github.com/caidiekeji/LIDB/internal/sqlcore"
 )
 
-// Version 由构建脚本用 -ldflags "-X main.Version=..." 注入；默认 dev。
+// Version 由构建脚本用 -ldflags "-X main.Version=..." 注入。
+// 走 `go install ...@vX.Y.Z` 时没有 ldflags，这里从模块信息里取版本，
+// 否则用户装完看到的永远是 "dev"。
 var Version = "dev"
+
+// version 返回给人看的版本号。发行包用 ldflags 注入 Version；
+// 走 `go install ...@vX.Y.Z` 时没有 ldflags，就从模块信息里取，
+// 否则用户装完永远看到 "dev"。
+func version() string {
+	if Version != "" && Version != "dev" {
+		return Version
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		if v := bi.Main.Version; v != "" && v != "(devel)" {
+			return strings.TrimPrefix(v, "v")
+		}
+	}
+	return "dev"
+}
 
 func main() {
 	showVersion := flag.Bool("version", false, "print version and platform, then exit")
@@ -45,7 +63,7 @@ func main() {
 	migrate := flag.Bool("migrate", false, "rewrite the pre-rename schema table and exit (old data dir, no server)")
 	flag.Parse()
 	if *showVersion {
-		fmt.Printf("LIDB %s %s/%s (%s)\n", Version, runtime.GOOS, runtime.GOARCH, runtime.Version())
+		fmt.Printf("LIDB %s %s/%s (%s)\n", version(), runtime.GOOS, runtime.GOARCH, runtime.Version())
 		return
 	}
 	// -shards 只在显式传了的时候才作为「期望值」校验；没传时以目录里的清单为准。
@@ -138,8 +156,8 @@ func main() {
 		}
 		sqlDB = sqlcore.New(sqlcore.EngineStore{S: ds})
 		// SELECT version() 报真实构建版本，和 -version 口径一致
-		if Version != "" && Version != "dev" {
-			sqlcore.Version = "LIDB " + Version
+		if v := version(); v != "dev" {
+			sqlcore.Version = "LIDB " + v
 		}
 	}
 

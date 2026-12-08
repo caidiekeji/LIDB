@@ -18,13 +18,27 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"runtime/debug"
+	"strings"
 
 	"github.com/caidiekeji/LIDB/internal/engine"
 	"github.com/caidiekeji/LIDB/internal/shard"
 )
 
-// Version 由构建脚本注入。
 var Version = "dev"
+
+// version 同 cmd/lidb：ldflags 优先，其次是模块信息（go install 场景）。
+func version() string {
+	if Version != "" && Version != "dev" {
+		return Version
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		if v := bi.Main.Version; v != "" && v != "(devel)" {
+			return strings.TrimPrefix(v, "v")
+		}
+	}
+	return "dev"
+}
 
 func main() {
 	if len(os.Args) < 2 {
@@ -42,7 +56,7 @@ func main() {
 	case "sql":
 		os.Exit(runSQL(args))
 	case "version", "-version", "--version":
-		fmt.Printf("LIDB ctl %s %s/%s (%s)\n", Version, runtime.GOOS, runtime.GOARCH, runtime.Version())
+		fmt.Printf("LIDB ctl %s %s/%s (%s)\n", version(), runtime.GOOS, runtime.GOARCH, runtime.Version())
 	case "-h", "--help", "help":
 		usage()
 	default:
