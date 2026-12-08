@@ -357,7 +357,7 @@ func (s *Session) deleteWithActions(sc *Schema, r Row, depth int) (int, error) {
 			}
 		}
 	}
-	expect, err := s.freshTs(sc.Table, r.ID)
+	expect, err := s.casTs(sc.Table, r)
 	if err != nil {
 		return deleted, err
 	}

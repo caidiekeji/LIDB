@@ -619,7 +619,7 @@ func (e *Engine) scanRecordPageAt(table, head, start, end string, limit int, sna
 			if len(out) == limit {
 				return Page{Records: out, More: true}, nil
 			}
-			out = append(out, Record{ID: id, Doc: json.RawMessage(p.Value)})
+			out = append(out, Record{ID: id, Doc: json.RawMessage(p.Value), Ts: p.Ts})
 		}
 		from = idAfter(kv[len(kv)-1].Key)
 		if len(kv) < need {

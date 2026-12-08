@@ -354,7 +354,7 @@ func (s *Snapshot) ScanBack(prefix, before string, limit int) ([]KV, error) {
 		}
 		// 同一 key 的版本按 ts 升序到达：后来的更大，直接覆盖（ts > 快照的跳过）。
 		if e.k.ts <= s.ts {
-			cand = entry2{user: e.k.user, val: e.v, del: e.del, ok: true}
+			cand = entry2{user: e.k.user, val: e.v, del: e.del, ok: true, ts: e.k.ts}
 		}
 		if err := mi.prev(); err != nil {
 			return nil, err
@@ -376,13 +376,14 @@ type entry2 struct {
 	val  []byte
 	del  bool
 	ok   bool
+	ts   uint64
 }
 
 func (c entry2) pick() (KV, bool) {
 	if c.del {
 		return KV{}, false
 	}
-	return KV{Key: c.user, Value: append([]byte(nil), c.val...)}, true
+	return KV{Key: c.user, Value: append([]byte(nil), c.val...), Ts: c.ts}, true
 }
 
 // prefixUpper 返回前缀的上界（末字节进位）；全部为 0xff 时返回空串（表示无上界）。

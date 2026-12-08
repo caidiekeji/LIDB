@@ -3,6 +3,7 @@ package sqlcore
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/caidiekeji/LIDB/internal/engine"
@@ -41,7 +42,7 @@ func TestEngineBackedCRUD(t *testing.T) {
 	mustExec(t, s, `DELETE FROM users WHERE id = 'u2'`)
 	checkRows(t, mustExec(t, s, `SELECT id FROM users ORDER BY id`), "u1", "u3")
 
-	// 按条件删除走的是全表扫，扫描出来的行不带版本号，写之前必须现读一次版本
+	// 按条件删除走的是全表扫
 	mustExec(t, s, `DELETE FROM users WHERE age > 30`)
 	checkRows(t, mustExec(t, s, `SELECT id FROM users`), "u1")
 
@@ -174,4 +175,50 @@ func TestEngineDropTableFreesRows(t *testing.T) {
 		}
 	}
 	execErr(t, s, `SELECT * FROM gone`)
+}
+
+// 并发 `UPDATE t SET n = n + 1` 不能丢更新。
+//
+// 这条测试盯的是写前置条件的取值：CAS 必须基于「算值所依据的那一版」（扫描时读到的 ts），
+// 用「写前重读的最新版」当基准会把读值与写回之间别人已提交的那次加减静默覆盖掉——
+// 症状是 SQL 报告成功 N 次、库里只涨了不到 N。
+func TestConcurrentUpdateNoLostUpdate(t *testing.T) {
+	dir := t.TempDir()
+	store := EngineStore{S: openShards(t, dir, 1)}
+	mustExec(t, New(store).Session(), `CREATE TABLE cnt (id TEXT PRIMARY KEY, n INT)`)
+	mustExec(t, New(store).Session(), `INSERT INTO cnt (id,n) VALUES ('c1', 0)`)
+
+	const workers, rounds = 16, 12
+	var mu sync.Mutex
+	ok, conflict := 0, 0
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s := New(store).Session()
+			for i := 0; i < rounds; i++ {
+				_, err := s.Exec(`UPDATE cnt SET n = n + 1 WHERE id = 'c1'`, nil)
+				mu.Lock()
+				if err == nil {
+					ok++
+				} else if strings.Contains(err.Error(), "concurrent update") {
+					conflict++
+				} else {
+					t.Errorf("unexpected error: %v", err)
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	res := mustExec(t, New(store).Session(), `SELECT n FROM cnt WHERE id = 'c1'`)
+	got := res.Rows[0][0].Text()
+	if want := fmt.Sprint(ok); got != want {
+		t.Fatalf("lost update: %d statements succeeded (conflicts %d) but n = %s", ok, conflict, got)
+	}
+	if ok == 0 {
+		t.Fatalf("no statement succeeded, test is vacuous")
+	}
 }

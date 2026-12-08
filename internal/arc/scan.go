@@ -2,10 +2,13 @@ package arc
 
 import "time"
 
-// KV 是一条键值对。
+// KV 是一条键值对。Ts 是这条记录在当前视图里的版本号（提交序号）——
+// 条件写要用它做「我基于哪一版改的」的比较基准，扫描路径必须带出来，
+// 否则调用方只能写前重读，把读值到写回之间的并发更新覆盖掉。
 type KV struct {
 	Key   string
 	Value []byte
+	Ts    uint64
 }
 
 // Stats 是引擎运行态快照，用于指标展示。
@@ -110,7 +113,7 @@ func (s *Snapshot) Scan(start, end string, limit int) ([]KV, error) {
 		}
 		seen, hasSeen = e.k.user, true
 		if !e.del {
-			out = append(out, KV{Key: e.k.user, Value: append([]byte(nil), e.v...)})
+			out = append(out, KV{Key: e.k.user, Value: append([]byte(nil), e.v...), Ts: e.k.ts})
 			if limit > 0 && len(out) >= limit {
 				break
 			}

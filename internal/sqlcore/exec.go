@@ -661,7 +661,7 @@ func (s *Session) update(x *UpdateStmt, args []Value) (*Result, error) {
 		if err != nil {
 			return nil, err
 		}
-		expect, err := s.freshTs(x.Table, r.ID)
+		expect, err := s.casTs(x.Table, r)
 		if err != nil {
 			return nil, err
 		}
@@ -986,6 +986,19 @@ func selectColumns(sc *Schema, items []SelectItem) []string {
 	return out
 }
 
+// casTs 取「这次写要声称基于哪一版」，用作写入的前置条件。
+//
+// 必须是「算值所依据的那一版」（扫描时读到的 r.Ts），不能是「写之前重读的最新版」：
+// 后者会把「读值 → 算值 → 写回」这段窗口里别人已提交的更新认成自己的前置条件，
+// 于是覆盖掉那次更新——两个并发 `UPDATE t SET n = n - 1` 各读 1000，都写 999，
+// 其中一个扣除被静默吃掉（丢失更新）。r.Ts 为 0（行来自不带版本号的路径）时才退回重读。
+func (s *Session) casTs(table string, r Row) (int64, error) {
+	if r.Ts != 0 {
+		return int64(r.Ts), nil
+	}
+	return s.freshTs(table, r.ID)
+}
+
 // freshTs 取一行的当前版本号，用作写入的前置条件。
 // 扫描出来的行不带版本号（引擎的翻页接口不返回 ts），所以写之前必须现读一次：
 // 这正是 read committed 的语义——语句执行时看到的最新的值。
@@ -1010,7 +1023,7 @@ func (s *Session) match(table string, sc *Schema, where Expr, args []Value, canS
 		if rows, ok, err := s.compositeLookup(table, sc, where, args); ok {
 			return rows, err
 		}
-		if id, ok := pkEquality(where, sc, args); ok {
+		if id, ok := pkEqualityDeep(where, sc, args); ok {
 			r, err := s.get(table, id)
 			if err == ErrNotFound {
 				return nil, nil
@@ -1173,6 +1186,27 @@ func pkEquality(where Expr, sc *Schema, args []Value) (string, bool) {
 		return "", false
 	}
 	return v.Text(), true
+}
+
+// pkEqualityDeep 在 AND 组合里找主键等值条件。
+//
+// 为什么要有它：`WHERE id = ? AND stock > 0`、`WHERE id = ? AND version = ?` 是
+// 「按主键改一行」最常见的写法。只认顶层 `id = 常量` 会让这类语句退化成全表扫，
+// 一次更新从微秒级掉到毫秒级，而且扫到的行越多冲突越频繁。
+// 取到主键后仍然用完整 WHERE 过滤那一行，语义不受影响。
+func pkEqualityDeep(where Expr, sc *Schema, args []Value) (string, bool) {
+	if id, ok := pkEquality(where, sc, args); ok {
+		return id, true
+	}
+	if b, ok := where.(*BinaryExpr); ok && b.Op == "and" {
+		if id, ok := pkEqualityDeep(b.L, sc, args); ok {
+			return id, true
+		}
+		if id, ok := pkEqualityDeep(b.R, sc, args); ok {
+			return id, true
+		}
+	}
+	return "", false
 }
 
 // fieldEquality 识别 WHERE 里「某列 = 常量」，交给二级索引。

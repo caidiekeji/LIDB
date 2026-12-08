@@ -68,7 +68,7 @@ func (s *Session) rewriteRows(table string, fn func(vals map[string]Value) (map[
 		if err != nil {
 			return n, err
 		}
-		expect, err := s.freshTs(table, r.ID)
+		expect, err := s.casTs(table, r)
 		if err != nil {
 			return n, err
 		}
@@ -174,7 +174,7 @@ func (s *Session) backfillRows(table, name string, def Expr) (int, error) {
 		if err != nil {
 			return n, err
 		}
-		expect, err := s.freshTs(table, r.ID)
+		expect, err := s.casTs(table, r)
 		if err != nil {
 			return n, err
 		}
