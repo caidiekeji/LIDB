@@ -17,9 +17,13 @@ const (
 	// ARCSST03：在 ARCSST02 的块内键前缀压缩之上，给每个数据块加一层通用压缩。
 	// 块布局：[flag 1B][rawLen uvarint][payload]，flag=0 原文、flag=1 flate（仅读兼容）、
 	// flag=2 自研 LZ 编码（见 lz.go，新写入一律用它）。
-	// ARCSST03：明文；ARCSST04：整文件加密（数据块/索引/布隆都是 GCM 密文，
-	// footer 里记了 keyID，密钥不对时在 open 阶段就报错，而不是等到查询时才炸）。
-	sstMagic     = "ARCSST03"
+	// ARCSST05：明文（0.17.0 起，索引/布隆块前多了 1 字节 flag）；ARCSST04：整文件加密
+	//（数据块/索引/布隆都是 GCM 密文，footer 里记了 keyID，密钥不对时在 open 阶段就报错，
+	// 而不是等到查询时才炸）。ARCSST03 是 0.16.x 及更早的明文格式，只能读、不再写：
+	// 老文件的索引块没有 flag 字节，硬按新格式解析会把内容首字节当成 flag（实测报
+	// "unknown meta flag 160"）。
+	sstMagic     = "ARCSST05"
+	sstMagicOld  = "ARCSST03"
 	sstMagicEnc  = "ARCSST04"
 	sstFooterLen = 48
 	sstFooterEnc = 56 // 多了 8 字节 keyID
@@ -51,7 +55,8 @@ type indexEntry struct {
 type sstWriter struct {
 	f     *os.File
 	bw    *bufio.Writer
-	c     *cipherBox // 非空时输出加密块
+	c      *cipherBox // 非空时输出加密块
+	legacy bool      // 仅测试用：产出 ARCSST03 老格式（meta 块不带 flag）
 	fileID uint64    // 作为 AAD 的一部分，防止密文在文件之间搬运
 	buf   []byte
 	off   int64
@@ -217,9 +222,12 @@ func decodeIndex(data []byte) ([]indexEntry, error) {
 func (w *sstWriter) writeMeta(plain []byte) (off int64, stored int, err error) {
 	off = w.off
 	var body []byte
-	if w.c != nil {
+	switch {
+	case w.c != nil:
 		body = append([]byte{metaAES}, w.c.seal(plain, encAAD(w.fileID, off))...)
-	} else {
+	case w.legacy:
+		body = plain
+	default:
 		body = append([]byte{metaRaw}, plain...)
 	}
 	var crc [4]byte
@@ -251,8 +259,11 @@ func (w *sstWriter) finish() (int64, error) {
 
 	magic := sstMagic
 	footerLen := sstFooterLen
-	if w.c != nil {
+	switch {
+	case w.c != nil:
 		magic, footerLen = sstMagicEnc, sstFooterEnc
+	case w.legacy:
+		magic = sstMagicOld
 	}
 	footer := make([]byte, footerLen)
 	copy(footer, magic)
@@ -321,7 +332,7 @@ func openSST(path string, cache *blockCache, c *cipherBox) (*sstReader, error) {
 		return nil, err
 	}
 	var footer []byte
-	encrypted := false
+	encrypted, legacy := false, false
 	switch {
 	case n == sstFooterEnc && string(probe[:8]) == sstMagicEnc:
 		encrypted, footer = true, probe
@@ -329,6 +340,12 @@ func openSST(path string, cache *blockCache, c *cipherBox) (*sstReader, error) {
 		footer = probe[n-sstFooterLen:]
 	case string(probe[:8]) == sstMagic:
 		footer = probe
+	case n == sstFooterEnc && string(probe[n-sstFooterLen:][:8]) == sstMagicOld:
+		// 0.16.x 的明文文件，但文件比 56 字节长（几乎总是），magic 在最后 48 字节里。
+		legacy, footer = true, probe[n-sstFooterLen:]
+	case string(probe[:8]) == sstMagicOld:
+		// 0.16.x 的明文文件：索引/布隆块无 flag 字节。
+		legacy, footer = true, probe
 	default:
 		f.Close()
 		return nil, fmt.Errorf("sst: bad magic: %s", path)
@@ -357,7 +374,7 @@ func openSST(path string, cache *blockCache, c *cipherBox) (*sstReader, error) {
 		return nil, fmt.Errorf("sst: bad footer: %s", path)
 	}
 
-	idx, err := readMeta(f, int64(indexOff), int(indexLen), id, c)
+	idx, err := readMeta(f, int64(indexOff), int(indexLen), id, c, legacy)
 	if err != nil {
 		f.Close()
 		return nil, fmt.Errorf("%s: index: %w", path, err)
@@ -367,7 +384,7 @@ func openSST(path string, cache *blockCache, c *cipherBox) (*sstReader, error) {
 		f.Close()
 		return nil, err
 	}
-	bl, err := readMeta(f, int64(bloomOff), int(bloomLen), id, c)
+	bl, err := readMeta(f, int64(bloomOff), int(bloomLen), id, c, legacy)
 	if err != nil {
 		f.Close()
 		return nil, fmt.Errorf("%s: bloom: %w", path, err)
@@ -379,13 +396,20 @@ func openSST(path string, cache *blockCache, c *cipherBox) (*sstReader, error) {
 }
 
 // readMeta 读一个索引块/布隆块（含 1 字节 flag 与 4 字节 CRC），必要时解密。
-func readMeta(f *os.File, off int64, stored int, fileID uint64, c *cipherBox) ([]byte, error) {
+// legacy=true 表示 ARCSST03 老文件：块里没有 flag 字节，整块就是内容。
+func readMeta(f *os.File, off int64, stored int, fileID uint64, c *cipherBox, legacy bool) ([]byte, error) {
 	buf := make([]byte, stored+4)
 	if _, err := f.ReadAt(buf, off); err != nil && err != io.EOF {
 		return nil, err
 	}
 	if crc32.ChecksumIEEE(buf[:stored]) != binary.LittleEndian.Uint32(buf[stored:]) {
 		return nil, fmt.Errorf("meta checksum mismatch")
+	}
+	if legacy {
+		if c != nil {
+			return nil, fmt.Errorf("%w: legacy plaintext meta block", ErrEncryptionRequired)
+		}
+		return buf[:stored], nil
 	}
 	if stored < 1 {
 		return nil, fmt.Errorf("meta too short")

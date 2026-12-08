@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"testing"
 )
 
@@ -95,4 +96,92 @@ func TestAuditChainDetectsTampering(t *testing.T) {
 		t.Logf("first bad seq = %d", rep2.FirstBadSeq)
 	}
 	_ = key
+}
+
+// 从 0.16.x 升上来时，库里已经有一批没有 Prev/Mac 的历史记录。它们不能被判成篡改，
+// 但必须如实报出「有多少条无法校验」，否则 verify 会永远红着，最后没人看。
+func TestAuditVerifyToleratesLegacyRows(t *testing.T) {
+	dir := t.TempDir()
+	e, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 手工塞 3 条 0.16.x 格式的记录（无 Prev/Mac），键格式与 Audit 一致。
+	for i := 1; i <= 3; i++ {
+		old := AuditEntry{Seq: uint64(i), Ts: uint64(100 + i), Time: "2026-01-01T00:00:00Z",
+			Actor: "user:admin", Action: "login.ok", Target: "admin", Result: "ok"}
+		val, _ := json.Marshal(old)
+		key := fmt.Sprintf("%s%020d|%06d", auditPrefix, old.Ts, old.Seq)
+		if _, err := e.db.Put(key, val); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		if err := e.Audit(AuditEntry{Actor: "user:admin", Action: "key.issue", Target: "n1"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rep, err := e.VerifyAudit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.OK || rep.Checked != 6 || rep.Legacy != 3 {
+		t.Fatalf("legacy rows should be reported, not treated as tampering: %+v", rep)
+	}
+	if rep.Tail == "" {
+		t.Fatalf("tail missing: %+v", rep)
+	}
+
+	// 无 MAC 记录出现在链中间（删掉一条真记录再塞一条假的）必须报错。
+	kv, err := e.db.NewSnapshot().Scan(auditPrefix, prefixEnd(auditPrefix), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := kv[len(kv)-1]
+	var en AuditEntry
+	_ = json.Unmarshal(last.Value, &en)
+	en.Mac, en.Prev = "", ""
+	val, _ := json.Marshal(en)
+	if _, err := e.db.Put(string(last.Key), val); err != nil {
+		t.Fatal(err)
+	}
+	rep, err = e.VerifyAudit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.OK || rep.BadReason == "" {
+		t.Fatalf("legacy row inside the chain must be rejected: %+v", rep)
+	}
+}
+
+// 审计条数超上限会裁掉最旧的一段，链头指针因此指向已删记录：必须报 head_trimmed，
+// 但不能报「篡改」，否则每次裁剪后监控都报警。
+func TestAuditVerifyAfterTrim(t *testing.T) {
+	dir := t.TempDir()
+	e, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 40; i++ {
+		if err := e.Audit(AuditEntry{Actor: "user:admin", Action: "login.ok", Result: "ok"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 手工裁掉最旧的 10 条，模拟 AuditKeep 触顶后的状态。
+	kv, err := e.db.NewSnapshot().Scan(auditPrefix, prefixEnd(auditPrefix), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10; i++ {
+		if _, err := e.db.Delete(string(kv[i].Key)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rep, err := e.VerifyAudit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.OK || !rep.HeadTrimmed || rep.Checked != 30 {
+		t.Fatalf("trimmed head must verify with head_trimmed=true: %+v", rep)
+	}
 }

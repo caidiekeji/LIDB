@@ -65,4 +65,8 @@
 2026-12-09 0.17.0 集合隔离：/v2/collections/{name} 与 SQL 表共用 -tables 白名单（doAuth 判 {name}），建集合也校验名字，GET /v2/collections 按白名单过滤
 2026-12-09 0.17.0 抗篡改审计：AuditEntry 加 prev/mac，HMAC-SHA256 链（-audit-key-file；无密钥退化为 SHA-256 链并在 verify 报 keyed=false），链尾单独存 #auditmeta|tail 供重启续写，GET /v2/audit/verify 从头重算并指出第一处断裂、head_trimmed 标出裁剪，-audit-mirror 提供库外 append-only 镜像
 2026-12-09 0.17.0 内置限流：令牌桶 per-key（按指纹，换 IP 不刷新）+ 全局，429 带 Retry-After，默认关闭（-rate-limit/-rate-burst/-rate-limit-global）
-2026-12-09 0.17.0 实测：加密实例重启后数据完整、磁盘无明文（卡号与租户名都搜不到）、无密钥/错密钥拒绝启动、明文库被加密模式拒绝并要求 -encrypt、迁移幂等；行/列策略 8 条 SQL 路径全部符合预期；审计链 keyed=true 校验通过；限流 burst 20 下第 30 次 429；httpcheck 163 项 0 失败
+2026-12-09 0.17.0 实测：加密实例重启后数据完整、磁盘无明文（卡号与租户名都搜不到）、无密钥/错密钥拒绝启动、明文库被加密模式拒绝并要求 -encrypt、迁移幂等；行/列策略 8 条 SQL 路径全部符合预期；审计链 keyed=true 校验通过；限流 burst 20 下第 30 次 429；httpcheck 164 项 0 失败
+2026-12-09 0.17.0 修升级即崩：明文 SST 升到 ARCSST05（索引/布隆块带 flag），ARCSST03 按 magic 走「meta 无 flag」老路径只读兼容——生产库 13 个 0.16 的 SST 打开时报 index: unknown meta flag 160，整个库起不来；补 legacy_test.go 钉住老格式与「加密模式遇老明文拒绝」
+2026-12-09 0.17.0 修审计 verify 的两个误报：0.16 记录无 prev/mac 时报 legacy 计数而不是「内容被改」；AuditKeep 裁剪后链头断裂报 head_trimmed 而不是篡改。链中间出现无 MAC 记录仍按篡改拒绝
+2026-12-09 0.17.0 修审计排序键：ts 从 db.LastTs() 改成墙钟纳秒+强制单调（#auditmeta|ts 存尾值），否则空库启动时 ts 恒 0、只靠随机起点的 seq 排，重启后新记录会排到旧记录前面（生产上已覆盖掉一条 0.16 记录）
+2026-12-09 0.17.0 生产 9712 升到 0.17.0 实测：0.16 明文库直接打开、13 个老 SST 全部可读、业务表与 Key 正常；httpcheck 164 项 0 失败；审计 verify checked=243 legacy=166 ok=true；加密实例（9714，带 audit key + mirror）同样 164 项 0 失败、verify keyed=true legacy=0、镜像最后一条 prev 与 tail 一致

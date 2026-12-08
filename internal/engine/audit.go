@@ -33,6 +33,8 @@ const (
 	// auditTailKey 存链尾 MAC：只用来「接着追加」，不用来做校验依据
 	// （校验永远遍历全链重算，否则改掉这一个键就能让链看着是好的）。
 	auditTailKey = "#auditmeta|tail"
+	// auditTsKey 存最后一条记录的排序 ts，重启后从这里接着往上递增。
+	auditTsKey = "#auditmeta|ts"
 	// AuditKeep 是审计保留条数上限：超出后裁掉最旧的，防止审计把盘写满
 	// （安全措施自己变成可用性故障是最常见的翻车方式）。
 	AuditKeep = 20000
@@ -102,7 +104,6 @@ func (e *Engine) Audit(en AuditEntry) error {
 		return fmt.Errorf("%w: audit action is required", ErrInvalid)
 	}
 	now := e.now()
-	en.Ts = e.db.LastTs()
 	en.Time = now.UTC().Format(time.RFC3339)
 	if en.Result == "" {
 		en.Result = "ok"
@@ -112,6 +113,15 @@ func (e *Engine) Audit(en AuditEntry) error {
 	// 链尾与写库在同一把锁里：两条并发审计若各自读到同一个 prev，
 	// 后写的那条会把链分叉，verify 就会把正常写入报成篡改。
 	e.auditMu.Lock()
+	// 排序 ts 用墙钟纳秒并强制单调：早先版本用 db.LastTs()，空库时是 0，
+	// 于是所有审计都挤在同一个 ts 上、只靠 seq 排序，而 seq 每次启动的起点不同，
+	// 重启后新记录的键可能排到旧记录前面 —— 审计顺序会乱，链也读不成一条。
+	ts := uint64(now.UnixNano())
+	if ts <= e.auditTs {
+		ts = e.auditTs + 1
+	}
+	en.Ts = ts
+	e.auditTs = ts
 	en.Prev = e.auditLast
 	en.Mac = auditMAC(e.auditKey, en)
 	// 键按 (ts, seq) 排序：字典序即时间序，倒序扫描就是「最近的事件在前」。
@@ -128,6 +138,7 @@ func (e *Engine) Audit(en AuditEntry) error {
 	e.auditLast = en.Mac
 	// 链尾单独存一份：重启后从这里接着写，不必为了拿一个 MAC 扫全表。
 	_, _ = e.db.Put(auditTailKey, []byte(en.Mac))
+	_, _ = e.db.Put(auditTsKey, []byte(strconv.FormatUint(ts, 10)))
 	sink := e.auditSink
 	e.auditMu.Unlock()
 	// 库外镜像：拿到完整记录（含 MAC）才能校验，所以由引擎回调出去写文件。
@@ -316,6 +327,20 @@ func (e *Engine) loadAuditTail() {
 	if val, err := e.db.Get(auditTailKey); err == nil && len(val) > 0 {
 		e.auditLast = string(val)
 	}
+	if val, err := e.db.Get(auditTsKey); err == nil && len(val) > 0 {
+		if ts, err := strconv.ParseUint(string(val), 10, 64); err == nil {
+			e.auditTs = ts
+		}
+	}
+	// 老库没有 auditTsKey：退一步取最后一条审计记录的 ts，保证新记录接在后面。
+	if e.auditTs == 0 {
+		if kv, err := e.db.NewSnapshot().Scan(auditPrefix, prefixEnd(auditPrefix), 0); err == nil && len(kv) > 0 {
+			var en AuditEntry
+			if json.Unmarshal(kv[len(kv)-1].Value, &en) == nil {
+				e.auditTs = en.Ts
+			}
+		}
+	}
 }
 
 // AuditVerifyReport 是一次链校验的结果。
@@ -326,11 +351,19 @@ type AuditVerifyReport struct {
 	BadReason   string `json:"bad_reason,omitempty"`
 	Keyed       bool   `json:"keyed"`        // true = HMAC 链；false = 纯哈希链（可被整体重算）
 	HeadTrimmed bool   `json:"head_trimmed"` // 最旧的记录已被裁剪，链头指针指向已删记录
+	Legacy      int    `json:"legacy"`       // 迁移前（0.16.x）的无 MAC 记录条数，无法校验
 	Tail        string `json:"tail,omitempty"`
 }
 
 // VerifyAudit 从头到尾重算整条链：既校验每条自己的 MAC，也校验 Prev 是否指向上一条的 MAC。
 // 只校验 MAC 不校验 Prev 会漏掉「删掉中间一条」；只校验 Prev 会漏掉「改一条的内容」。
+//
+// 两类「不是篡改」的情况必须区分出来，否则升级或裁剪之后 verify 会一直红着，
+// 最后所有人都学会无视它：
+//   - Legacy：0.16.x 及更早写下的记录没有 Prev/Mac。它们只能出现在链头之前，
+//     出现在链中间就是「删了中间记录、再塞一条无 MAC 的假记录」，按篡改处理。
+//   - HeadTrimmed：AuditKeep 上限会裁掉最旧的记录，首条记录的 Prev 因此指向已删记录；
+//     链头指针断了，但本条 MAC 仍然必须对得上。
 func (e *Engine) VerifyAudit() (AuditVerifyReport, error) {
 	rep := AuditVerifyReport{OK: true, Keyed: len(e.auditKey) > 0}
 	kv, err := e.db.NewSnapshot().Scan(auditPrefix, prefixEnd(auditPrefix), 0)
@@ -338,7 +371,14 @@ func (e *Engine) VerifyAudit() (AuditVerifyReport, error) {
 		return rep, err
 	}
 	prev := ""
-	for i, p := range kv {
+	chained := false // 是否已进入带 MAC 的链
+	fail := func(en AuditEntry, reason string) (AuditVerifyReport, error) {
+		rep.OK = false
+		rep.FirstBadSeq = en.Seq
+		rep.BadReason = reason
+		return rep, nil
+	}
+	for _, p := range kv {
 		var en AuditEntry
 		if json.Unmarshal(p.Value, &en) != nil {
 			rep.OK = false
@@ -346,22 +386,26 @@ func (e *Engine) VerifyAudit() (AuditVerifyReport, error) {
 			return rep, nil
 		}
 		rep.Checked++
-		if i == 0 && en.Prev != "" {
-			// 链头被裁剪过：这是正常的（AuditKeep 上限），但必须说出来，
-			// 否则「链完整」会被读成「从建库起一条没丢」。
-			rep.HeadTrimmed = true
+		if en.Mac == "" {
+			if chained {
+				return fail(en, "无 mac 的旧格式记录出现在带链的记录之后（中间有记录被删除或被伪造）")
+			}
+			rep.Legacy++
+			continue
 		}
-		if en.Prev != prev {
-			rep.OK = false
-			rep.FirstBadSeq = en.Seq
-			rep.BadReason = "prev 与上一条的 mac 不匹配（中间有记录被删除或被插入）"
-			return rep, nil
+		if !chained {
+			chained = true
+			if en.Prev != "" {
+				// 链头指针指向已删记录：要么是 0.16.x 之后首条记录接在旧记录后面（旧记录无 MAC，
+				// 所以 Prev 本该为空），要么是被 AuditKeep 裁掉了一段。两种都不算篡改，
+				// 但要让调用方知道「这条链不覆盖建库以来的全部历史」。
+				rep.HeadTrimmed = true
+			}
+		} else if en.Prev != prev {
+			return fail(en, "prev 与上一条的 mac 不匹配（中间有记录被删除或被插入）")
 		}
 		if want := auditMAC(e.auditKey, en); want != en.Mac {
-			rep.OK = false
-			rep.FirstBadSeq = en.Seq
-			rep.BadReason = "本条内容与 mac 不匹配（记录被修改）"
-			return rep, nil
+			return fail(en, "本条内容与 mac 不匹配（记录被修改）")
 		}
 		prev = en.Mac
 	}

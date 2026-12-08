@@ -291,7 +291,7 @@ curl -s -X POST http://127.0.0.1:9712/v2/sql -H "Authorization: Bearer $KEY" -H 
 | 默认值的回填 | `ALTER ADD COLUMN … DEFAULT x` 会重写存量行；表很大时这是一次全表写，心里要有数 |
 | 凭据 | 只有 API Key 一套（read / write / admin 三种作用域），SQL 与数据面共用 |
 
-验收脚本：`scripts/sqlcheck/httpcheck.py`（只用标准库，163 项，含只读 Key/表级 Key/行级策略的权限边界、审计链校验、CTE/递归 CTE/UNION/
+验收脚本：`scripts/sqlcheck/httpcheck.py`（只用标准库，164 项，含只读 Key/表级 Key/行级策略的权限边界、审计链校验、CTE/递归 CTE/UNION/
 窗口帧/外键级联/ALTER/会话事务/隔离级别）。
 
 ## 分片

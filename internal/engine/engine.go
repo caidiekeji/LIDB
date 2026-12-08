@@ -87,6 +87,7 @@ type Engine struct {
 	auditMu   sync.Mutex
 	auditKey  []byte
 	auditLast string
+	auditTs   uint64
 	auditSink func(AuditEntry)
 
 	// vecSegSize 是向量活跃段封盘阈值的默认值（来自引擎配置），集合级 Options 可覆盖。

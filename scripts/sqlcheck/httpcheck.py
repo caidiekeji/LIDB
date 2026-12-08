@@ -374,6 +374,9 @@ try:
     check("策略：别人的记录 404", code == 404, str(code))
     code, chk = http("GET", "/v2/audit/verify")
     check("审计链：校验通过", code == 200 and chk.get("ok") is True, f"{code} {chk}")
+    # 老库升上来时有一批 0.16.x 的无 MAC 记录：必须如实报成 legacy，而不是当成篡改。
+    check("审计链：旧格式记录单独计数", code == 200 and isinstance(chk.get("legacy"), int)
+          and isinstance(chk.get("keyed"), bool), f"{code} {chk}")
     code, _ = http("POST", "/v2/collections", {"name": "sqlcheck_vec", "dim": 4, "metric": "l2"}, pkey)
     check("集合：白名单外创建被拒", code == 403, str(code))
     code, lst = http("GET", "/v2/keys")
