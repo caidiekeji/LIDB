@@ -30,3 +30,5 @@
 2026-08-12 0.11.0 定位并修掉发布脚本的 rm 失败：项目目录在 FUSE 上，删运行中的二进制会留 .fuse* 占位（EBUSY），rmdir 报 Directory not empty；改为只清同版本产物 + 显式删占位 + 删不掉就失败说明原因，不静默跳过
 2026-08-12 0.11.0 module 改为 github.com/caidiekeji/LIDB（支持 go install），scripts/sqlcheck 换成 httpcheck.py（标准库 35 项），README/USAGE/ENGINE/COMPARISON 全部改成自家通道口径，示例端口统一 9712
 2026-08-12 0.11.1 go.mod 的 go 指令从 1.26.0 降到 1.23（代码只用到 1.23 的 http 路由模式），`go install` 不再要求最新工具链；版本号在 go install 场景从模块信息取，不再显示 dev
+2026-08-12 0.11.1 Windows 实机验证（GitHub Release 包直下）：版本串、建表/插入/排序、SHOW TABLES、DESCRIBE、只读 Key 写被拒 403、/v2/sql 返回 LIDB 0.11.1 全部通过
+2026-08-12 推送到 github.com/caidiekeji/LIDB：module 路径即仓库路径（go install @v0.11.1 实测可用，含 goproxy.cn + sumdb 默认流程），Release 挂六平台包
