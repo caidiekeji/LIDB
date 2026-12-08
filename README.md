@@ -387,6 +387,7 @@ tools/legacyfixture/      造一个更名前的库目录，用来验 `-migrate`
 | `USAGE.md` | 安装、启动、HTTP 接口、SQL 用法（面向使用者） |
 | `COMPARISON.md` | 与成熟数据库的逐项对照，含「明确未达项与原因」 |
 | `DECISIONS.md` | 决策记录：许可、发布、隔离级别、覆盖路径等取舍的理由与代价 |
+| `SCENARIOS.md` | 场景适配边界：适配什么、为什么做、为什么不做什么、判断依据与准入清单 |
 | `ENGINE.md` / `STORE-DESIGN.md` / `DESIGN-RAG.md` | 存储引擎、LSM 与向量检索的设计 |
 
 ## 许可
