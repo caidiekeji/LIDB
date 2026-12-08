@@ -43,7 +43,13 @@
     pre { margin: 0; padding: 12px; font-size: 12px; line-height: 1.6; overflow: auto; }
     details { margin-top: var(--space-8); }
     summary { cursor: pointer; font-size: var(--font-12); color: var(--color-text-muted); }
-    .err-box { border: 1px solid var(--color-danger); color: var(--color-danger); border-radius: var(--radius-8); padding: 12px; font-size: var(--font-13); background: color-mix(in srgb, var(--color-danger) 6%, var(--color-surface)); }
+    .err-box { border: 1px solid var(--color-danger); color: var(--color-danger); border-radius: var(--radius-8); padding: 12px; font-size: var(--font-13); background: color-mix(in srgb, var(--color-danger) 6%, var(--color-surface)); white-space: pre-wrap; }
+    .ok-mark { color: var(--color-ok); font-weight: 600; }
+    .err-mark { color: var(--color-danger); }
+    td.idx { color: var(--color-text-muted); font-size: 12px; width: 42px; }
+    td.stmt code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; color: var(--color-text); }
+    details .inner { margin-top: var(--space-8); }
+    details > summary { margin-bottom: var(--space-8); }
     .hint { font-size: var(--font-12); color: var(--color-text-muted); margin-top: var(--space-8); }
     .section { margin-top: var(--space-24); }
     .section h2 { font-size: var(--font-15); margin: 0 0 var(--space-8); font-weight: 600; }
@@ -58,7 +64,8 @@
     </div>
     <p class="lede">
       这个页面就是 LIDB 唯一的对外连接方式：一个 HTTP 端口上的 JSON + SQL。
-      填进服务首次启动打印的 API Key，下面直接跑语句——不需要任何数据库驱动。
+      填进服务首次启动打印的 API Key，下面直接跑语句——不需要任何数据库驱动。<br>
+      单条语句直接执行；<b>整段脚本也能贴</b>，按分号自动拆开逐条发、出错即停（因为服务端一条请求只收一条语句）。
     </p>
 
     <div class="row">
@@ -73,13 +80,14 @@
 
     <div class="section">
       <h2>SQL</h2>
-      <textarea id="sql" spellcheck="false">SELECT id, name, age, city FROM users ORDER BY age DESC</textarea>
+      <textarea id="sql" spellcheck="false">SELECT id, email, nickname, points FROM users ORDER BY points DESC</textarea>
       <div class="chips">
         <button class="chip" data-sql="SHOW TABLES">SHOW TABLES</button>
-        <button class="chip" data-sql="DESCRIBE users">DESCRIBE users</button>
-        <button class="chip" data-sql="SELECT COUNT(*) AS n, AVG(age) AS avg_age FROM users">COUNT / AVG</button>
-        <button class="chip" data-sql="SELECT city, COUNT(*) AS n FROM users GROUP BY city ORDER BY n DESC">GROUP BY city</button>
-        <button class="chip" data-sql="SELECT * FROM users WHERE name LIKE 'A%'">LIKE 'A%'</button>
+        <button class="chip" data-sql="DESCRIBE employees">DESCRIBE employees</button>
+        <button class="chip" data-sql="SELECT dept_id, COUNT(*) AS n, AVG(salary) AS avg_salary FROM employees GROUP BY dept_id ORDER BY n DESC">部门人数 / 均薪</button>
+        <button class="chip" data-sql="SELECT status, COUNT(*) AS n, SUM(total_amount) AS amount FROM orders GROUP BY status ORDER BY amount DESC">订单状态汇总</button>
+        <button class="chip" data-sql="SELECT name, title, salary FROM employees WHERE status = '在职' ORDER BY salary DESC LIMIT 5">在职薪资 TOP5</button>
+        <button class="chip" data-sql="SELECT user_id, ip, created_at FROM login_logs WHERE result = 'fail' ORDER BY created_at DESC">失败登录</button>
         <button class="chip" data-sql="SELECT version()">version()</button>
       </div>
       <div class="row">
@@ -158,34 +166,158 @@
       out.innerHTML = html;
     }
 
+    // 服务端一条请求只收一条语句，所以整段脚本要在前端按分号切开逐条发。
+    // 单引号内的分号不切（'a;b'），行注释 -- 跳过，'' 是转义的单引号。
+    function splitStatements(text) {
+      const out = [];
+      let buf = '';
+      let inq = false;
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (!inq && ch === '-' && text[i + 1] === '-') {
+          while (i < text.length && text[i] !== '\n') i++;
+          buf += '\n';
+          continue;
+        }
+        if (ch === "'") {
+          if (inq && text[i + 1] === "'") { buf += "''"; i++; continue; }
+          inq = !inq;
+          buf += ch;
+          continue;
+        }
+        if (ch === ';' && !inq) {
+          const st = buf.trim();
+          if (st) out.push(st);
+          buf = '';
+          continue;
+        }
+        buf += ch;
+      }
+      const tail = buf.trim();
+      if (tail) out.push(tail);
+      return out;
+    }
+
+    async function send(key, sql) {
+      const t0 = performance.now();
+      const resp = await fetch('/v2/sql', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sql: sql })
+      });
+      const data = await resp.json().catch(() => ({}));
+      const ms = Math.round(performance.now() - t0);
+      if (!resp.ok) {
+        const err = new Error((data && data.error && data.error.message) || ('HTTP ' + resp.status));
+        err.status = resp.status;
+        err.ms = ms;
+        throw err;
+      }
+      data.ms = ms;
+      return data;
+    }
+
+    function brief(st) {
+      const one = st.replace(/\s+/g, ' ').trim();
+      return one.length > 78 ? one.slice(0, 78) + '…' : one;
+    }
+
+    function esc(s) {
+      return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    async function runBatch(key, stmts) {
+      const t0 = performance.now();
+      const results = [];
+      let failed = -1;
+      for (let i = 0; i < stmts.length; i++) {
+        $('meta').textContent = '执行中 ' + (i + 1) + ' / ' + stmts.length;
+        try {
+          const data = await send(key, stmts[i]);
+          results.push({ sql: stmts[i], ok: true, data: data });
+        } catch (e) {
+          results.push({ sql: stmts[i], ok: false, err: e });
+          failed = i;
+          break; // 出错即停，后面的语句依赖前面的结果，硬跑下去没意义
+        }
+      }
+      const ms = Math.round(performance.now() - t0);
+      const done = results.filter((r) => r.ok).length;
+
+      let html = '<div class="meta" style="margin-top:0">共 ' + stmts.length + ' 条 · 成功 ' + done +
+        (failed >= 0 ? ' · 第 ' + (failed + 1) + ' 条失败，已停止' : '') + ' · ' + ms + ' ms</div>';
+      html += '<div class="result"><table><thead><tr><th>#</th><th>语句</th><th>结果</th></tr></thead><tbody>';
+      results.forEach((r, i) => {
+        let resCol;
+        if (r.ok) {
+          const d = r.data;
+          const rows = d.rows ? d.rows.length : 0;
+          resCol = '<span class="ok-mark">' + esc(d.tag || 'OK') + '</span>' +
+            (d.affected ? ' · 影响 ' + d.affected : '') +
+            (rows ? ' · ' + rows + ' 行' : '') + ' · ' + d.ms + ' ms';
+        } else {
+          resCol = '<span class="err-mark">' + esc(r.err.message) + '</span>';
+        }
+        html += '<tr><td class="idx">' + (i + 1) + '</td><td class="stmt"><code>' + esc(brief(r.sql)) +
+          '</code></td><td>' + resCol + '</td></tr>';
+      });
+      html += '</tbody></table></div>';
+
+      // 有结果集的话把最后一次查询的数据带出来，方便直接看
+      const last = results.filter((r) => r.ok && r.data.rows && r.data.rows.length).pop();
+      if (last) {
+        html += '<details open><summary>最后一条有结果的查询</summary><div class="inner">' + tableView(last.data) + '</div></details>';
+      }
+      const fails = results.filter((r) => !r.ok);
+      if (fails.length) {
+        html += '<div class="err-box" style="margin-top:12px">第 ' + (failed + 1) + ' 条失败：' + esc(fails[0].sql) +
+          '\n' + esc(fails[0].err.message) + '</div>';
+      }
+      $('out').innerHTML = html;
+      $('meta').textContent = ms + ' ms · ' + stmts.length + ' 条';
+      if (failed >= 0) {
+        setStatus(results[failed].err.status === 401 || results[failed].err.status === 403 ? 'Key 无效或权限不足' : '有语句失败', 'err');
+      } else {
+        setStatus('全部成功（' + done + ' 条）', 'ok');
+      }
+    }
+
+    function tableView(res) {
+      let html = '<div class="result"><table><thead><tr>';
+      res.columns.forEach((c) => { html += '<th>' + esc(c) + '</th>'; });
+      html += '</tr></thead><tbody>';
+      res.rows.forEach((row) => {
+        html += '<tr>';
+        row.forEach((v) => { html += cell(v); });
+        html += '</tr>';
+      });
+      html += '</tbody></table></div>';
+      return html;
+    }
+
     async function run() {
       const key = keyInput.value.trim();
-      const sql = $('sql').value.trim();
+      const text = $('sql').value.trim();
       if (!key) { setStatus('先填 API Key', 'err'); return; }
-      if (!sql) { setStatus('SQL 不能为空', 'err'); return; }
+      if (!text) { setStatus('SQL 不能为空', 'err'); return; }
+      const stmts = splitStatements(text);
+      if (stmts.length === 0) { setStatus('没解析出语句', 'err'); return; }
       setStatus('请求中…', '');
-      const t0 = performance.now();
+
+      if (stmts.length > 1) {
+        await runBatch(key, stmts);
+        return;
+      }
+
       try {
-        const resp = await fetch('/v2/sql', {
-          method: 'POST',
-          headers: { 'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sql: sql })
-        });
-        const ms = Math.round(performance.now() - t0);
-        const data = await resp.json();
-        if (!resp.ok) {
-          const msg = (data && data.error && data.error.message) || ('HTTP ' + resp.status);
-          $('out').innerHTML = '<div class="err-box">' + msg.replace(/</g, '&lt;') + '</div>';
-          $('meta').textContent = ms + ' ms';
-          setStatus(resp.status === 401 || resp.status === 403 ? 'Key 无效或权限不足' : '执行失败', 'err');
-          return;
-        }
+        const data = await send(key, stmts[0]);
         render(data);
-        $('meta').textContent = ms + ' ms · ' + (data.rows ? data.rows.length : 0) + ' 行 · ' + (data.tag || '');
+        $('meta').textContent = data.ms + ' ms · ' + (data.rows ? data.rows.length : 0) + ' 行 · ' + (data.tag || '');
         setStatus('OK', 'ok');
       } catch (e) {
-        $('out').innerHTML = '<div class="err-box">请求发不出去：' + e + '</div>';
-        setStatus('网络错误', 'err');
+        $('out').innerHTML = '<div class="err-box">' + esc(e.message) + '</div>';
+        $('meta').textContent = (e.ms || 0) + ' ms';
+        setStatus(e.status === 401 || e.status === 403 ? 'Key 无效或权限不足' : '执行失败', 'err');
       }
     }
 
