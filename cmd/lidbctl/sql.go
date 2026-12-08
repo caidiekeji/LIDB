@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -30,9 +32,15 @@ func runSQL(args []string) int {
 	base := fs.String("addr", "http://127.0.0.1:9712", "服务地址")
 	key := fs.String("key", os.Getenv("LIDB_KEY"), "API Key（也可用 LIDB_KEY 环境变量）")
 	query := fs.String("c", "", "要执行的 SQL；留空则进入交互式终端（或从管道读取）")
+	cacert := fs.String("cacert", "", "自签 CA 的 PEM 文件（服务用 -tls-cert 自签时给这个）")
+	insecure := fs.Bool("insecure", false, "跳过服务端证书校验（仅限本机调试，中间人可篡改结果）")
 	_ = fs.Parse(args)
 
-	c := &sqlClient{base: strings.TrimRight(*base, "/"), key: *key}
+	c, cerr := newClient(*base, *key, *cacert, *insecure)
+	if cerr != nil {
+		fmt.Fprintln(os.Stderr, cerr)
+		return 2
+	}
 	if c.key == "" {
 		fmt.Fprintln(os.Stderr, "缺少 API Key：用 -key 或 LIDB_KEY（服务首次启动会打印一把 admin Key）")
 		return 2
@@ -56,8 +64,44 @@ func runSQL(args []string) int {
 
 // sqlClient 是这份 CLI 唯一的 HTTP 出口：不引第三方库，保持零依赖。
 type sqlClient struct {
-	base string
-	key  string
+	base   string
+	key    string
+	client *http.Client
+}
+
+// newClient 构造 HTTP 客户端。默认用系统根证书校验服务端；
+// -cacert 追加自签 CA（自建内网最常见），-insecure 明确关闭校验（只给本机调试，
+// 名字写清楚代价：中间人可以任意改你看到的查询结果）。
+func newClient(base, key, cacert string, insecure bool) (*sqlClient, error) {
+	c := &sqlClient{base: strings.TrimRight(base, "/"), key: key}
+	tr := &http.Transport{}
+	switch {
+	case insecure:
+		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}
+	case cacert != "":
+		pem, err := os.ReadFile(cacert)
+		if err != nil {
+			return nil, fmt.Errorf("读 -cacert 失败: %v", err)
+		}
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("-cacert %s 里没有可用的 PEM 证书", cacert)
+		}
+		tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+	}
+	c.client = &http.Client{Timeout: 60 * time.Second, Transport: tr}
+	return c, nil
+}
+
+// httpClient 返回可用的客户端（零值 sqlClient 也能用）。
+func (c *sqlClient) httpClient() *http.Client {
+	if c.client != nil {
+		return c.client
+	}
+	return &http.Client{Timeout: 60 * time.Second}
 }
 
 type sqlResult struct {
@@ -78,8 +122,7 @@ func (c *sqlClient) exec(sql string) (*sqlResult, int) {
 	req.Header.Set("Authorization", "Bearer "+c.key)
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 60 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "请求失败（服务在 %s 吗？）: %v\n", c.base, err)
 		return nil, 1

@@ -65,11 +65,29 @@ func main() {
 	migrate := flag.Bool("migrate", false, "rewrite the pre-rename schema table and exit (old data dir, no server)")
 	resetAdmin := flag.Bool("reset-admin", false, "offline: create/reset the admin account with a random password and exit (no server, use when the admin credentials are lost)")
 	passwdUser := flag.String("passwd", "", "offline: set the password of this account (reads the new password from stdin or LIDB_PASSWORD) and exit")
+	tlsCert := flag.String("tls-cert", envOr("LIDB_TLS_CERT", ""), "PEM certificate file; with -tls-key the listener serves HTTPS only")
+	tlsKey := flag.String("tls-key", envOr("LIDB_TLS_KEY", ""), "PEM private key file; must be given together with -tls-cert")
+	metricsPublic := flag.Bool("metrics-public", envBool("LIDB_METRICS_PUBLIC", false), "serve /v2/metrics without an API key (default off: metrics need a read key)")
 	flag.Parse()
 	if *showVersion {
 		fmt.Printf("LIDB %s %s/%s (%s)\n", version(), runtime.GOOS, runtime.GOARCH, runtime.Version())
 		return
 	}
+	// TLS 只接受「证书和私钥都给」或者「都不给」：只给一个就退出，
+	// 绝不静默降级成明文 —— 用户以为开了 HTTPS 而实际是 http 是最坏的结果。
+	// 这项检查放在开库之前：参数不对就不该碰数据目录（更不该顺手 bootstrap 出一个新库）。
+	if (*tlsCert == "") != (*tlsKey == "") {
+		log.Fatalf("-tls-cert and -tls-key must be given together (got cert=%q key=%q)", *tlsCert, *tlsKey)
+	}
+	if *tlsCert != "" {
+		if _, err := os.Stat(*tlsCert); err != nil {
+			log.Fatalf("tls cert: %v", err)
+		}
+		if _, err := os.Stat(*tlsKey); err != nil {
+			log.Fatalf("tls key: %v", err)
+		}
+	}
+
 	// -shards 只在显式传了的时候才作为「期望值」校验；没传时以目录里的清单为准。
 	shardsExplicit := false
 	flag.Visit(func(f *flag.Flag) {
@@ -185,9 +203,15 @@ func main() {
 		log.Printf("SQL enabled on %s: POST /v2/sql (API key auth)", *addr)
 	}
 
-	app := api2.New(store).WithCluster(coord)
+	app := api2.New(store).WithCluster(coord).WithMetricsPublic(*metricsPublic)
 	if sqlDB != nil {
 		app = app.WithSQL(sqlDB) // POST /v2/sql：不装驱动也能跑 SQL 的自家通道
+	}
+	// 启动时清掉早已过期的登录退避记录，键空间不留垃圾。
+	if pruner, ok := store.(interface{ PruneLocks() int }); ok {
+		if n := pruner.PruneLocks(); n > 0 {
+			log.Printf("pruned %d expired login-throttle entries", n)
+		}
 	}
 	server := &http.Server{
 		Addr:              *addr,
@@ -206,9 +230,19 @@ func main() {
 	if err != nil {
 		log.Fatalf("listen %s: %v", *addr, err)
 	}
-	log.Printf("lidb listening on %s (dir=%s)", ln.Addr(), *dir)
+	if *tlsCert != "" {
+		log.Printf("lidb listening on %s (dir=%s, TLS on)", ln.Addr(), *dir)
+	} else {
+		log.Printf("lidb listening on %s (dir=%s, plaintext: put a TLS terminator in front before exposing it)", ln.Addr(), *dir)
+	}
 	go func() {
-		if err := server.Serve(ln); err != nil && err != http.ErrServerClosed {
+		var err error
+		if *tlsCert != "" {
+			err = server.ServeTLS(ln, *tlsCert, *tlsKey)
+		} else {
+			err = server.Serve(ln)
+		}
+		if err != nil && err != http.ErrServerClosed {
 			log.Fatalf("serve: %v", err)
 		}
 	}()
@@ -237,7 +271,8 @@ func routes(api http.Handler, webDir string) http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		files.ServeHTTP(w, r)
 	}))
-	return root
+	// 控制台同样要安全头（尤其 CSP）：api2 的中间件只覆盖 /v2/。
+	return api2.SecurityHeaders(root)
 }
 
 // bootstrapKey 在库内无 Key 时签发一把 admin Key 并打印一次（库内只存摘要）。

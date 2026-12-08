@@ -61,6 +61,10 @@ func main() {
 		os.Exit(runLogin(args))
 	case "passwd":
 		os.Exit(runSelfPasswd(args))
+	case "key":
+		os.Exit(runKey(args))
+	case "audit":
+		os.Exit(runAudit(args))
 	case "version", "-version", "--version":
 		fmt.Printf("LIDB ctl %s %s/%s (%s)\n", version(), runtime.GOOS, runtime.GOARCH, runtime.Version())
 	case "-h", "--help", "help":
@@ -80,6 +84,8 @@ func usage() {
   lidbctl login -user NAME               用户名密码换会话 token（打印 export LIDB_KEY=...）
   lidbctl passwd -old PW                 用当前 token 改自己的密码
   lidbctl user ls|add|passwd|scope|rm    账户管理（需要 admin 凭据）
+  lidbctl key ls|add|rm|prune             API Key 管理：列指纹、按最小权限签发、吊销
+  lidbctl audit [-limit N]                最近的审计事件（登录、DDL、账户与 Key 变更）
 `)
 	os.Exit(2)
 }

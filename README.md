@@ -115,8 +115,11 @@ go run ./tools/loadgen -url http://127.0.0.1:9712 -token $KEY -n 3000 -dim 64 -q
 |---|---|---|---|
 | GET | `/v2/health` | 无 | 健康检查 |
 | GET | `/v2/stats` | read | 引擎统计、缓存命中、请求计数、集合列表 |
-| GET | `/v2/metrics` | 无 | Prometheus 文本（含路由级延迟均值与峰值） |
-| GET/POST | `/v2/keys` | admin | 查询 Key 数量 / 签发新 Key |
+| GET | `/v2/metrics` | read | Prometheus 文本；默认要 Key，`-metrics-public` 可放开 |
+| GET/POST | `/v2/keys` | admin | 列表（指纹/作用域/表/DDL/过期，不含明文） / 签发（可带 `tables`、`allow_ddl`、`ttl_seconds`） |
+| DELETE | `/v2/keys/{fingerprint}` | admin | 按指纹吊销，下一次请求即 401 |
+| GET | `/v2/audit?limit=&since=` | admin | 审计：登录成败、账户与 Key 变更、DDL、被拒的越权访问 |
+| GET | `/v2/locks` | admin | 当前被登录退避锁住的键与剩余秒数 |
 | PUT/GET/DELETE | `/v2/tables/{table}/records/{id}` | write/read/write | 单条文档读写删 |
 | GET | `/v2/tables/{table}/records?prefix=&field=&value=&order=&after=&limit=` | read | 前缀/等值/排序三种列表，均支持游标翻页 |
 | DELETE | `/v2/tables/{table}/records?prefix=&limit=` | write | 按前缀范围删除（空前缀需 `all=1`，防误删整表） |
@@ -288,7 +291,7 @@ curl -s -X POST http://127.0.0.1:9712/v2/sql -H "Authorization: Bearer $KEY" -H 
 | 默认值的回填 | `ALTER ADD COLUMN … DEFAULT x` 会重写存量行；表很大时这是一次全表写，心里要有数 |
 | 凭据 | 只有 API Key 一套（read / write / admin 三种作用域），SQL 与数据面共用 |
 
-验收脚本：`scripts/sqlcheck/httpcheck.py`（只用标准库，131 项，含只读 Key 的权限边界、CTE/递归 CTE/UNION/
+验收脚本：`scripts/sqlcheck/httpcheck.py`（只用标准库，147 项，含只读 Key 与表级 Key 的权限边界、CTE/递归 CTE/UNION/
 窗口帧/外键级联/ALTER/会话事务/隔离级别）。
 
 ## 分片
@@ -355,6 +358,43 @@ curl -H 'X-Arc-Cluster-Token: s3cret' localhost:8081/v2/cluster/status
 概览（引擎/缓存/请求数）、文档（列表、按字段查询、写入、重建索引、单条读删）、
 向量（集合、写入、检索）、密钥（签发）、接口（契约与 curl 示例）。
 设计令牌在 `web/assets/app.css` 的 `:root` 与 `[data-theme="dark"]`，规则索引在 `.jie/`。
+
+## 安全
+
+默认姿态是**可信内网 + 少数运维**，不是「直接挂公网」。要对外提供服务，按下面这套做：
+
+```bash
+lidb -addr 127.0.0.1:9712 -dir /var/lib/lidb -web web     # 只监听本机，前面挂反代做 TLS
+# 或者自己终结 TLS（两个参数必须成对，只给一个直接退出，不静默降级成明文）
+lidb -addr 0.0.0.0:9712 -dir /var/lib/lidb -web web -tls-cert cert.pem -tls-key key.pem
+```
+
+**最小权限发 Key**（这是 0.16.0 的核心变化）：
+
+```bash
+lidbctl key add -name shop-api -scope write -tables orders,order_items,products
+lidbctl key add -name bi-ro    -scope read  -tables orders,order_items
+lidbctl key ls                 # 指纹、作用域、表、DDL、过期
+lidbctl key rm -fingerprint <前12位>
+lidbctl audit -limit 50        # 谁改了什么、谁被拒了
+```
+
+| 能力 | 状态 |
+|---|---|
+| TLS 监听 | 有（`-tls-cert` / `-tls-key`） |
+| 表级白名单 + DDL 独立授权 | 有；SQL 按语法树收集表名，子查询/CTE/JOIN/`INSERT…SELECT` 都覆盖 |
+| 外键级联不越权 | 有；`delete`/`update` 会校验级联闭包 |
+| Key 可列可吊销 | 有；只存 sha256 摘要，按指纹吊销 |
+| 审计 | 有；2 万条上限，超限裁旧；写失败打 stderr |
+| 登录退避 | 有；落盘，重启不清零 |
+| 密码策略 | 有；最短 10 位、禁弱口令、禁含用户名、禁连续序列 |
+| 安全响应头 | 有；`nosniff` / `DENY` / `no-referrer` / 接口 `no-store` / 控制台 CSP |
+| 数据与备份静态加密 | **没有**；用 LUKS / BitLocker / 云盘加密 |
+| 行级/列级权限 | **没有**；只有表级。需要行级隔离就拆表或拆库 |
+| 抗篡改审计 | **没有**；拿到磁盘/root 就能改。要合规请同时复制到外部 SIEM |
+| 请求限流 / WAF | **没有**；除登录退避外放在反代做 |
+
+细节与「Key 泄露怎么办」的处置流程见 `USAGE.md` 的「1.10 安全」。
 
 ## 目录结构
 

@@ -86,6 +86,14 @@ func (a *App) sqlExec(w http.ResponseWriter, r *http.Request) {
 	if len(res.Columns) > 0 {
 		affected = 0 // 查询没有「影响行数」，别让 3 行结果显示成 affected:3
 	}
+	// DDL 一定留痕：建表/删表/改表是「不可回滚的结构变更」，
+	// 出事后能回答「谁在几点删了表」比事后猜有用。
+	if in, aerr := sqlcore.Analyze(body.SQL); aerr == nil && in.NeedsDDL {
+		a.audit(engine.AuditEntry{
+			Actor: actorOf(r), Action: "ddl", Target: strings.Join(in.Tables, ","),
+			Result: "ok", Detail: sqlcore.FirstKeyword(body.SQL), Remote: clientIP(r),
+		})
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"columns":  res.Columns,
 		"rows":     rows,
@@ -154,21 +162,50 @@ func valueToJSON(v sqlcore.Value) any {
 	}
 }
 
-// authSQL 是 /v2/sql 的鉴权：读语句要 read，其余要 write。
-// 判据来自解析器给出的语句种类，不靠关键字子串猜。
+// stmtAnalysis 是 sqlcore.StmtInfo 的别名：接口层不复制一遍结构，避免两处漂移。
+type stmtAnalysis = sqlcore.StmtInfo
+
+func analyzeSQL(sql string) (stmtAnalysis, error) { return sqlcore.Analyze(sql) }
+
+// authSQL 给 SQL 通道做鉴权：先解析出「这是什么语句、碰哪些表、要不要 DDL」，
+// 再用它决定要求的作用域、表白名单与 DDL 许可。
+//
+// 为什么必须按语法树判定而不是看开头关键字：`WITH x AS (SELECT * FROM secret)
+// DELETE FROM orders` 与 `DELETE FROM orders WHERE id IN (SELECT id FROM b)`
+// 都会读写「开头那个词没提到的表」，只做字符串前缀判断等于没判。
 func (a *App) authSQL(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
 		r.Body = io.NopCloser(bytes.NewReader(raw)) // 回放给真正的处理器
+		if err != nil {
+			a.errs.Add(1)
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": map[string]string{
+				"code": "too_large", "message": "request body exceeds 8MB"}})
+			return
+		}
+		var body sqlRequest
+		if err := json.Unmarshal(raw, &body); err != nil {
+			a.errs.Add(1)
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]string{
+				"code": "invalid_argument", "message": "请求体不是合法 JSON: " + err.Error()}})
+			return
+		}
+		in, aerr := sqlcore.Analyze(body.SQL)
 		need := engine.ScopeWrite
-		if err == nil {
-			var body sqlRequest
-			if json.Unmarshal(raw, &body) == nil {
-				if kind, kerr := sqlcore.StatementKind(body.SQL); kerr == nil && (kind == "select" || kind == "set") {
-					need = engine.ScopeRead
-				}
+		if aerr == nil && !in.NeedsDDL {
+			switch in.Kind {
+			case "select", "set", "other":
+				need = engine.ScopeRead
 			}
 		}
-		a.auth(need, next)(w, r)
+		req, meta, ok := a.doAuth(w, r, need)
+		if !ok {
+			return
+		}
+		if _, msg := a.guardSQL(meta, body.SQL); msg != "" {
+			a.deny(w, req, http.StatusForbidden, "forbidden", msg, "sql.denied")
+			return
+		}
+		next(w, req)
 	}
 }

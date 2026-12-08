@@ -26,10 +26,10 @@ func (s *testServer) login(user, pass string) (int, map[string]any) {
 
 func TestLoginIssuesWorkingToken(t *testing.T) {
 	s := newTestServer(t)
-	if err := s.eng.CreateUser("alice", "s3cret-pass", engine.ScopeWrite); err != nil {
+	if err := s.eng.CreateUser("alice", "harbor-quiet-42", engine.ScopeWrite); err != nil {
 		t.Fatal(err)
 	}
-	code, out := s.login("alice", "s3cret-pass")
+	code, out := s.login("alice", "harbor-quiet-42")
 	if code != 200 {
 		t.Fatalf("login status = %d (%v)", code, out)
 	}
@@ -51,46 +51,46 @@ func TestLoginIssuesWorkingToken(t *testing.T) {
 
 func TestWrongPasswordIsRejected(t *testing.T) {
 	s := newTestServer(t)
-	if err := s.eng.CreateUser("alice", "s3cret-pass", engine.ScopeWrite); err != nil {
+	if err := s.eng.CreateUser("alice", "harbor-quiet-42", engine.ScopeWrite); err != nil {
 		t.Fatal(err)
 	}
 	if code, _ := s.login("alice", "nope-nope"); code != 401 {
 		t.Fatalf("wrong password status = %d", code)
 	}
-	if code, _ := s.login("ghost", "s3cret-pass"); code != 401 {
+	if code, _ := s.login("ghost", "harbor-quiet-42"); code != 401 {
 		t.Fatalf("unknown user status = %d", code)
 	}
 }
 
 func TestLoginThrottlesBruteForce(t *testing.T) {
 	s := newTestServer(t)
-	if err := s.eng.CreateUser("alice", "s3cret-pass", engine.ScopeWrite); err != nil {
+	if err := s.eng.CreateUser("alice", "harbor-quiet-42", engine.ScopeWrite); err != nil {
 		t.Fatal(err)
 	}
 	var last int
 	for i := 0; i < 7; i++ {
-		last, _ = s.login("alice", "bad-password")
+		last, _ = s.login("alice", "wrong-guess-1234")
 	}
 	if last != 429 {
 		t.Fatalf("after repeated failures status = %d, want 429", last)
 	}
 	// 退避期间正确密码也不放行：否则退避没有意义
-	if code, _ := s.login("alice", "s3cret-pass"); code != 429 {
+	if code, _ := s.login("alice", "harbor-quiet-42"); code != 429 {
 		t.Fatalf("throttle let a correct password through: %d", code)
 	}
 }
 
 func TestMustChangePasswordBlocksBusinessRoutes(t *testing.T) {
 	s := newTestServer(t)
-	if err := s.eng.CreateUser("bob", "temp-pass-1", engine.ScopeWrite); err != nil {
+	if err := s.eng.CreateUser("bob", "lantern-otter-7", engine.ScopeWrite); err != nil {
 		t.Fatal(err)
 	}
 	// 管理员重置成一次性密码
-	code, _ := s.do("POST", "/v2/users/bob/password", `{"password":"temp-pass-2"}`, s.key)
+	code, _ := s.do("POST", "/v2/users/bob/password", `{"password":"lantern-heron-8"}`, s.key)
 	if code != 200 {
 		t.Fatalf("reset password status = %d", code)
 	}
-	code, out := s.login("bob", "temp-pass-2")
+	code, out := s.login("bob", "lantern-heron-8")
 	if code != 200 || out["must_change"] != true {
 		t.Fatalf("login after reset: %d %v", code, out)
 	}
@@ -99,11 +99,11 @@ func TestMustChangePasswordBlocksBusinessRoutes(t *testing.T) {
 		t.Fatalf("one-time password token reached a business route: %d", code)
 	}
 	// 改密之后放行
-	code, body := s.do("POST", "/v2/auth/password", `{"old_password":"temp-pass-2","new_password":"real-pass-3"}`, tok)
+	code, body := s.do("POST", "/v2/auth/password", `{"old_password":"lantern-heron-8","new_password":"meadow-violet-93"}`, tok)
 	if code != 200 {
 		t.Fatalf("change password status = %d (%s)", code, body)
 	}
-	code, out = s.login("bob", "real-pass-3")
+	code, out = s.login("bob", "meadow-violet-93")
 	if code != 200 || out["must_change"] == true {
 		t.Fatalf("login after change: %d %v", code, out)
 	}
@@ -114,12 +114,12 @@ func TestMustChangePasswordBlocksBusinessRoutes(t *testing.T) {
 
 func TestPasswordChangeRevokesOldTokensOverHTTP(t *testing.T) {
 	s := newTestServer(t)
-	if err := s.eng.CreateUser("carol", "s3cret-pass", engine.ScopeWrite); err != nil {
+	if err := s.eng.CreateUser("carol", "harbor-quiet-42", engine.ScopeWrite); err != nil {
 		t.Fatal(err)
 	}
-	_, out := s.login("carol", "s3cret-pass")
+	_, out := s.login("carol", "harbor-quiet-42")
 	tok := out["key"].(string)
-	if code, _ := s.do("POST", "/v2/auth/password", `{"old_password":"s3cret-pass","new_password":"another-pass"}`, tok); code != 200 {
+	if code, _ := s.do("POST", "/v2/auth/password", `{"old_password":"harbor-quiet-42","new_password":"cobalt-lantern-55"}`, tok); code != 200 {
 		t.Fatalf("change password failed: %d", code)
 	}
 	if code, _ := s.do("GET", "/v2/stats", "", tok); code != 401 {
@@ -129,7 +129,7 @@ func TestPasswordChangeRevokesOldTokensOverHTTP(t *testing.T) {
 
 func TestUserAdminEndpoints(t *testing.T) {
 	s := newTestServer(t)
-	code, _ := s.do("POST", "/v2/users", `{"username":"dave","password":"dave-pass-1","scope":"read"}`, s.key)
+	code, _ := s.do("POST", "/v2/users", `{"username":"dave","password":"walnut-thicket-61","scope":"read"}`, s.key)
 	if code != 201 {
 		t.Fatalf("create user status = %d", code)
 	}
@@ -138,8 +138,8 @@ func TestUserAdminEndpoints(t *testing.T) {
 		t.Fatalf("list users: %d %s", code, body)
 	}
 	// 非 admin 不能开号
-	_, login := s.login("dave", "dave-pass-1")
-	if code, _ := s.do("POST", "/v2/users", `{"username":"eve","password":"eve-pass-11"}`, login["key"].(string)); code != 403 {
+	_, login := s.login("dave", "walnut-thicket-61")
+	if code, _ := s.do("POST", "/v2/users", `{"username":"eve","password":"pepper-thistle-72"}`, login["key"].(string)); code != 403 {
 		t.Fatalf("non-admin created a user: %d", code)
 	}
 	// 改角色
@@ -157,7 +157,7 @@ func TestUserAdminEndpoints(t *testing.T) {
 func TestLastAdminCannotBeRemoved(t *testing.T) {
 	s := newTestServer(t)
 	// 只有 alice 一个 admin
-	if err := s.eng.CreateUser("alice", "s3cret-pass", engine.ScopeAdmin); err != nil {
+	if err := s.eng.CreateUser("alice", "harbor-quiet-42", engine.ScopeAdmin); err != nil {
 		t.Fatal(err)
 	}
 	if code, body := s.do("DELETE", "/v2/users/alice", "", s.key); code != 409 {
@@ -167,7 +167,7 @@ func TestLastAdminCannotBeRemoved(t *testing.T) {
 		t.Fatalf("demoted last admin: %d", code)
 	}
 	// 再加一个 admin 之后就能删了
-	if err := s.eng.CreateUser("bob", "bob-pass-12", engine.ScopeAdmin); err != nil {
+	if err := s.eng.CreateUser("bob", "willow-badger-64", engine.ScopeAdmin); err != nil {
 		t.Fatal(err)
 	}
 	if code, body := s.do("DELETE", "/v2/users/alice", "", s.key); code != 200 {
@@ -177,10 +177,10 @@ func TestLastAdminCannotBeRemoved(t *testing.T) {
 
 func TestWhoAmI(t *testing.T) {
 	s := newTestServer(t)
-	if err := s.eng.CreateUser("alice", "s3cret-pass", engine.ScopeWrite); err != nil {
+	if err := s.eng.CreateUser("alice", "harbor-quiet-42", engine.ScopeWrite); err != nil {
 		t.Fatal(err)
 	}
-	_, out := s.login("alice", "s3cret-pass")
+	_, out := s.login("alice", "harbor-quiet-42")
 	code, body := s.do("GET", "/v2/auth/me", "", out["key"].(string))
 	if code != 200 || !strings.Contains(string(body), `"owner":"alice"`) {
 		t.Fatalf("whoami: %d %s", code, body)
@@ -200,10 +200,10 @@ func TestDeleteCollectionRoute(t *testing.T) {
 		t.Fatalf("second delete should be 404, got %d", code)
 	}
 	// 非 admin 不能删
-	if err := s.eng.CreateUser("reed", "reed-pass-1", engine.ScopeWrite); err != nil {
+	if err := s.eng.CreateUser("reed", "timber-marten-29", engine.ScopeWrite); err != nil {
 		t.Fatal(err)
 	}
-	_, login := s.login("reed", "reed-pass-1")
+	_, login := s.login("reed", "timber-marten-29")
 	if code, _ := s.do("POST", "/v2/collections", `{"name":"tmp2","dim":3}`, s.key); code != 201 {
 		t.Fatalf("setup create failed: %d", code)
 	}

@@ -313,30 +313,80 @@
   };
 
   views.keys = async function () {
-    page('密钥', '库内只保存 SHA-256 摘要，签发时明文只出现一次。作用域 read < write < admin。',
-      '<section class="section"><div class="section-head"><h2>当前数量</h2></div>' +
-      '<div id="k-count"><p class="muted">读取中…</p></div></section>' +
+    page('密钥', '库内只保存 SHA-256 摘要，签发时明文只出现一次。作用域 read < write < admin；表白名单留空=全库，DDL 默认只给 admin。',
       '<section class="section"><div class="section-head"><h2>签发</h2></div>' +
-      '<div class="row"><input class="input-narrow" id="k-name" placeholder="名称">' +
+      '<div class="row"><input class="input-narrow" id="k-name" placeholder="名称（给人看的）">' +
       '<select class="input-narrow" id="k-scope"><option value="read">read</option>' +
       '<option value="write">write</option><option value="admin">admin</option></select>' +
+      '<input class="input-narrow" id="k-tables" placeholder="允许的表，逗号分隔（留空=全库）"></div>' +
+      '<div class="row mt-16"><label class="muted"><input type="checkbox" id="k-ddl"> 允许 DDL</label>' +
+      '<input class="input-narrow" id="k-ttl" placeholder="有效期（如 720h，留空=永久）">' +
       '<button id="k-issue">签发</button></div>' +
-      '<div id="k-out" class="mt-16"></div></section>');
+      '<div id="k-out" class="mt-16"></div></section>' +
+      '<section class="section"><div class="section-head"><h2>现有密钥</h2></div>' +
+      '<div id="k-count"><p class="muted">读取中…</p></div>' +
+      '<div id="k-list" class="mt-16"></div></section>');
 
-    try {
-      var res = await api('/v2/keys');
-      document.getElementById('k-count').innerHTML = row('API Key 数', res.count);
-    } catch (e) { notice(e.message, 'error'); }
+    async function loadKeys() {
+      var list = document.getElementById('k-list');
+      try {
+        var res = await api('/v2/keys');
+        document.getElementById('k-count').innerHTML = row('API Key 数', res.count);
+        var keys = res.keys || [];
+        list.innerHTML = table(['指纹', '名字', '作用域', '表', 'DDL', '属主', '过期', '操作'],
+          keys.map(function (k) {
+            var exp = k.expires ? new Date(k.expires * 1000).toISOString().slice(0, 10) : '永久';
+            if (k.expired) exp = '已过期';
+            return '<tr><td class="mono">' + esc(k.fingerprint) + '</td><td>' + esc(k.name) + '</td>' +
+              '<td>' + esc(k.scope) + '</td>' +
+              '<td class="mono">' + esc((k.tables && k.tables.length) ? k.tables.join(', ') : '全库') + '</td>' +
+              '<td>' + (k.allow_ddl ? '是' : '') + '</td>' +
+              '<td>' + esc(k.owner || '') + '</td><td>' + esc(exp) + '</td>' +
+              '<td><button class="ghost" data-revoke="' + esc(k.fingerprint) + '">吊销</button></td></tr>';
+          }));
+        Array.prototype.forEach.call(list.querySelectorAll('[data-revoke]'), function (b) {
+          b.onclick = async function () {
+            var fp = b.getAttribute('data-revoke');
+            if (!window.confirm('吊销指纹 ' + fp + ' 的密钥？用它的一切客户端会立刻 401。')) return;
+            try {
+              await api('/v2/keys/' + encodeURIComponent(fp), { method: 'DELETE' });
+              notice('已吊销 ' + fp);
+              loadKeys();
+            } catch (e) { notice(e.message, 'error'); }
+          };
+        });
+      } catch (e) {
+        list.innerHTML = '<p class="muted">需要 admin 权限：' + esc(e.message) + '</p>';
+      }
+    }
 
     document.getElementById('k-issue').onclick = async function () {
       var name = document.getElementById('k-name').value.trim() || 'console';
       var scope = document.getElementById('k-scope').value;
+      var body = { name: name, scope: scope, allow_ddl: document.getElementById('k-ddl').checked };
+      var tabs = document.getElementById('k-tables').value.split(',').map(function (t) {
+        return t.trim();
+      }).filter(function (t) { return t; });
+      if (tabs.length) body.tables = tabs;
+      var ttl = document.getElementById('k-ttl').value.trim();
+      if (ttl) {
+        var m = ttl.match(/^(\d+)([smhd])$/);
+        if (!m) { notice('有效期写成 30m / 24h / 720h 这种形式', 'error'); return; }
+        var mult = { s: 1, m: 60, h: 3600, d: 86400 }[m[2]];
+        body.ttl_seconds = parseInt(m[1], 10) * mult;
+      }
       try {
-        var r = await api('/v2/keys', { method: 'POST', body: { name: name, scope: scope } });
+        var r = await api('/v2/keys', { method: 'POST', body: body });
         document.getElementById('k-out').innerHTML =
-          '<p class="muted">新密钥（仅显示一次，请立即保存）：</p><pre class="mono">' + esc(r.key) + '</pre>';
+          '<p class="muted">新密钥（仅显示一次，请立即保存）：</p><pre class="mono">' + esc(r.key) + '</pre>' +
+          row('指纹', r.fingerprint, true) + row('作用域', r.scope) +
+          row('表', (r.tables && r.tables.length) ? r.tables.join(', ') : '全库') +
+          row('DDL', r.allow_ddl ? '允许' : '不允许');
+        loadKeys();
       } catch (e) { notice(e.message, 'error'); }
     };
+
+    loadKeys();
   };
 
   views.users = async function () {

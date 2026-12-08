@@ -7,8 +7,8 @@ package api2
 //   - 会话 token 带过期时间与属主，改密/删号时按属主一次性作废（不然改密是假的）；
 //   - 「必须改密」的 token 只能用来自改密码或登出，其余路由一律 403，
 //     避免管理员发的一次性密码被拿去当长期凭据；
-//   - 失败计数按「用户名 + 来源地址」在内存里做指数退避，挡住脚本爆破；
-//     进程重启后计数清零，这是有意的：宁可放宽一点，也不把「被锁死」写进磁盘。
+//   - 失败计数落盘（engine.LoginFail），按「用户名|来源地址」指数退避：
+//     只放内存的话，攻击者等到进程重启就能把计数清零，慢速爆破几乎免费。
 
 import (
 	"encoding/json"
@@ -17,77 +17,12 @@ import (
 	"net"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/caidiekeji/LIDB/internal/engine"
 )
 
-const (
-	loginMaxFails   = 5
-	loginLockBase   = 30 * time.Second
-	loginLockMax    = 5 * time.Minute
-	maxLoginBodyLen = 1 << 16
-)
-
-type loginThrottle struct {
-	mu    sync.Mutex
-	state map[string]*loginState
-}
-
-type loginState struct {
-	fails int
-	until time.Time
-}
-
-func (t *loginThrottle) blocked(key string) time.Duration {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if s := t.state[key]; s != nil {
-		if d := time.Until(s.until); d > 0 {
-			return d
-		}
-	}
-	return 0
-}
-
-func (t *loginThrottle) fail(key string) time.Duration {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.state == nil {
-		t.state = map[string]*loginState{}
-	}
-	s := t.state[key]
-	if s == nil {
-		s = &loginState{}
-		t.state[key] = s
-	}
-	s.fails++
-	if s.fails < loginMaxFails {
-		return 0
-	}
-	// 超过阈值后按 2 的幂退避：30s、60s、120s… 上限 5 分钟。
-	over := s.fails - loginMaxFails
-	lock := loginLockBase << uint(min(over, 6))
-	if lock > loginLockMax {
-		lock = loginLockMax
-	}
-	s.until = time.Now().Add(lock)
-	return lock
-}
-
-func (t *loginThrottle) reset(key string) {
-	t.mu.Lock()
-	delete(t.state, key)
-	t.mu.Unlock()
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
+const maxLoginBodyLen = 1 << 16
 
 func clientIP(r *http.Request) string {
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
@@ -113,8 +48,10 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	}
 	name := strings.TrimSpace(body.Username)
 	key := name + "|" + clientIP(r)
-	if d := a.throttle.blocked(key); d > 0 {
+	if d := a.eng.LoginLocked(key); d > 0 {
 		a.errs.Add(1)
+		a.audit(engine.AuditEntry{Actor: "login:" + name, Action: "login.locked",
+			Result: "denied", Detail: "locked " + d.Round(time.Second).String(), Remote: clientIP(r)})
 		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(d.Seconds())+1))
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": map[string]string{
 			"code":    "too_many_attempts",
@@ -125,7 +62,9 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	sess, ok := a.eng.VerifyUser(name, body.Password)
 	if !ok {
 		a.errs.Add(1)
-		lock := a.throttle.fail(key)
+		lock := a.eng.LoginFail(key)
+		a.audit(engine.AuditEntry{Actor: "login:" + name, Action: "login.fail",
+			Target: name, Result: "denied", Detail: "bad username or password", Remote: clientIP(r)})
 		msg := "invalid username or password"
 		if lock > 0 {
 			msg = fmt.Sprintf("invalid username or password; locked for %s", lock.Round(time.Second))
@@ -134,7 +73,9 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 			"code": "unauthorized", "message": msg}})
 		return
 	}
-	a.throttle.reset(key)
+	a.eng.LoginOK(key)
+	a.audit(engine.AuditEntry{Actor: "login:" + name, Action: "login.ok",
+		Target: name, Result: "ok", Detail: "scope=" + sess.Scope, Remote: clientIP(r)})
 	ttl := time.Duration(body.TTLSeconds) * time.Second
 	tok, exp, err := a.eng.IssueSessionKey(sess.Username, sess.Scope, ttl, sess.MustChange)
 	if err != nil {
@@ -204,6 +145,8 @@ func (a *App) changePassword(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	a.audit(engine.AuditEntry{Actor: "user:" + info.Owner, Action: "password.change",
+		Target: info.Owner, Result: "ok", Remote: clientIP(r)})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"username": info.Owner,
 		"message":  "password changed; all sessions of this account were revoked, log in again",
@@ -217,6 +160,7 @@ func (a *App) logout(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	a.audit(engine.AuditEntry{Actor: actorOf(r), Action: "logout", Result: "ok", Remote: clientIP(r)})
 	writeJSON(w, http.StatusOK, map[string]any{"revoked": true})
 }
 
@@ -249,6 +193,9 @@ func (a *App) createUser(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	a.audit(engine.AuditEntry{Actor: actorOf(r), Action: "user.add",
+		Target: strings.TrimSpace(body.Username), Result: "ok",
+		Detail: "scope=" + scopeOr(body.Scope, engine.ScopeWrite), Remote: clientIP(r)})
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"username": strings.TrimSpace(body.Username), "scope": scopeOr(body.Scope, engine.ScopeWrite),
 	})
@@ -277,6 +224,8 @@ func (a *App) resetUserPassword(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	a.audit(engine.AuditEntry{Actor: actorOf(r), Action: "password.reset",
+		Target: name, Result: "ok", Detail: fmt.Sprintf("must_change=%v", must), Remote: clientIP(r)})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"username": name, "must_change": must,
 		"message": "password reset; every session of this account was revoked",
@@ -305,6 +254,8 @@ func (a *App) patchUser(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	a.audit(engine.AuditEntry{Actor: actorOf(r), Action: "user.scope",
+		Target: name, Result: "ok", Detail: "scope=" + body.Scope, Remote: clientIP(r)})
 	writeJSON(w, http.StatusOK, map[string]any{"username": name, "scope": body.Scope})
 }
 
@@ -322,6 +273,8 @@ func (a *App) deleteUser(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	a.audit(engine.AuditEntry{Actor: actorOf(r), Action: "user.rm",
+		Target: name, Result: "ok", Remote: clientIP(r)})
 	writeJSON(w, http.StatusOK, map[string]any{"username": name, "deleted": true})
 }
 

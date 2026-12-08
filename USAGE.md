@@ -172,9 +172,87 @@ lidb -dir /var/lib/lidb -passwd alice     # 重置指定账户（从 stdin 或 L
 | 改密 / 删号会作废该账户**全部**会话 | 否则「改密」只是改了个字段，旧 token 还能用 |
 | 管理员重置后默认「下次登录必须先改密」 | 一次性密码只能用来改密或登出，别的接口一律 403 |
 | 最后一个 admin 删不掉、也降不了级 | 防止在管理台上把自己锁在门外（真锁死了走 `-reset-admin`） |
-| 同一用户名 + 来源地址连续 5 次失败后退避 30 秒起（上限 5 分钟） | 挡脚本爆破；退避期间正确密码也不放行 |
+| 同一用户名 + 来源地址连续 5 次失败后退避 30 秒起（上限 5 分钟），**计数落盘** | 挡脚本爆破；只放内存的话，攻击者等到重启就清零 |
+| 密码最短 10 位，禁弱口令、禁含用户名、禁连续序列 | 8 位在 2026 年等于没有密码（PBKDF2 6 万轮的离线速度已经很高） |
 
 密码存储：PBKDF2-HMAC-SHA256，60000 轮、16 字节随机盐，库内只有盐与摘要（`#usr|<name>` 记录）。
+
+### 1.9.1 密码与登录的硬规则（续）
+
+密码最短 10 位，且不允许是弱口令表里的、不允许包含用户名、不允许是同一个字符重复或 `1234567890` 这种连续序列。
+规则只设下限，不强制大小写与符号——那只会逼出 `Password1!`。
+
+---
+
+## 1.10 安全：上线前要做的、已经做到的、做不到的
+
+这一节按「你现在该做什么」组织，不按功能列表排列。三条命令就能把最容易被扫到的口子关掉：
+
+```bash
+# 1) 进程只监听本机，前面挂 Nginx/Caddy/云负载均衡做 TLS
+lidb -addr 127.0.0.1:9712 -dir /var/lib/lidb -web web
+
+# 2) 或者让 lidb 自己终结 TLS（证书和私钥必须同时给，只给一个直接退出，不静默降级成明文）
+lidb -addr 0.0.0.0:9712 -dir /var/lib/lidb -web web \
+     -tls-cert /etc/lidb/fullchain.pem -tls-key /etc/lidb/privkey.pem
+
+# 3) 给每个调用方发一把「只够它用」的 Key，而不是共用 admin
+lidbctl key add -name shop-api -scope write -tables orders,order_items,products
+lidbctl key add -name bi-ro    -scope read  -tables orders,order_items
+```
+
+### 已经做到的（都有测试与实测）
+
+| 能力 | 用法 | 说明 |
+|---|---|---|
+| TLS | `-tls-cert` / `-tls-key` | 只给一半参数会退出；日志会写清是 TLS 还是明文 |
+| 表级白名单 | `lidbctl key add -tables a,b` | 留空=全库。REST 路径与 SQL 语句两条路都校验 |
+| DDL 独立授权 | 默认只给 admin，`-allow-ddl` 显式开 | 一个只写业务表的 Key 再也 `DROP TABLE` 不了 |
+| Key 可列可吊销 | `lidbctl key ls` / `key rm -fingerprint` | 列表只有指纹（sha256 前 12 位），明文不可找回 |
+| 审计 | `lidbctl audit`、`GET /v2/audit`（admin） | 登录成败、账户与 Key 变更、DDL、被拒的越权访问；保留 2 万条，超限裁旧 |
+| 指标要鉴权 | `/v2/metrics` 默认要 read Key | 确实要给 Prometheus 裸抓时用 `-metrics-public` 显式打开 |
+| 安全响应头 | 默认开 | `nosniff` / `X-Frame-Options: DENY` / `Referrer-Policy: no-referrer`；接口 `no-store`，控制台有 CSP |
+| 登录退避落盘 | 默认开 | 连续 5 次失败锁 30 秒起、上限 5 分钟；**重启进程不清零** |
+| 密码策略 | 默认开 | 最短 10 位、弱口令表、不得含用户名、不得是连续序列 |
+| 控制台 | `#/keys` 页 | 列表带指纹与吊销按钮，签发时可填表白名单/DDL/有效期 |
+
+**被拒的访问也会进审计**（`sql.denied`），所以「谁在拿越权 Key 试表」是看得见的。
+审计写失败会打到 stderr，不会静默吞掉。
+
+### 越权与绕过：这几条是专门堵过的
+
+- `SELECT * FROM orders WHERE id IN (SELECT id FROM secrets)`、`WITH x AS (SELECT * FROM secrets) SELECT * FROM orders`
+  这类把表藏在子树里的写法：鉴权按**语法树**收集表名（子查询、派生表、JOIN、CTE 展开、`INSERT … SELECT`），
+  不看开头关键字。
+- 外键级联：删除父行会 `ON DELETE CASCADE` 到子表，所以 `delete`/`update` 还要过一遍**级联闭包**——
+  只给了 `orders` 权限的 Key 删不了会连带清空 `order_items` 的行。
+- `/v2/changes` 是全库变更流，表级白名单的 Key 读不了它（否则等于全库读）。
+- 会话事务（`BEGIN` + 后续语句）里每条语句都单独校验，不能靠「先 BEGIN 再写」绕。
+
+### 没做到的，以及为什么
+
+这些不是「以后再说」，是明确的边界，别指望它：
+
+| 没做 | 原因 / 你该怎么做 |
+|---|---|
+| 数据文件、WAL、备份的静态加密 | 需要块级加密 + 密钥轮换 + 崩溃恢复语义，是独立的引擎工程，不是加个 AES 就行。用 LUKS / BitLocker / 云盘加密，或把备份放进加密存储 |
+| 行级权限、列级脱敏 | 本子集没有会话变量与主客体抽象，硬做会变成「看起来拦得住其实拦不住」。需要行级隔离就拆表或拆库 |
+| 向量集合的表级隔离 | `-tables` 只管 SQL 表/记录表；集合仍由作用域控制（`read` 能读所有集合） |
+| 审计的抗篡改 | 审计和数据在同一份存储里，拿到磁盘/root 的人可以删改它。要合规就同时往外部 syslog/SIEM 复制一份 |
+| 内置限流 / WAF | 除登录退避外没有请求限流。放在反代后面做 |
+| 防「合法但危险」的操作 | admin 仍然能删表、删库、删账户；审计只保证「事后查得到」，不保证「做不成」 |
+
+### Key 泄露了怎么办
+
+```bash
+lidbctl key ls                      # 找到那把的指纹
+lidbctl key rm -fingerprint <前12位> # 立刻作废（下一次请求就 401）
+lidbctl key prune -keep <还在用的指纹> # 或者一次性作废除保留项以外的全部
+lidbctl audit -limit 50             # 看它在你发现之前干了什么
+```
+
+只存摘要意味着**泄露的 Key 无法「查回明文」**，但指纹足够定位与吊销。
+如果泄露的是会话 token，改密会作废该账户全部会话；如果连 admin 都怀疑被拿走，走 `-reset-admin` 离线重置。
 
 ---
 
@@ -199,13 +277,16 @@ lidb -dir /var/lib/lidb -passwd alice     # 重置指定账户（从 stdin 或 L
 | `-migrate` | — | 把旧名系统表搬成 `__lidb_schema` 后退出（不监听端口，用于更名前的老目录） |
 | `-reset-admin` | — | 离线把 admin 密码重置为随机值并打印一次后退出（忘记凭据时用） |
 | `-passwd <用户>` | — | 离线设置指定账户的密码（stdin 或 `LIDB_PASSWORD`），改完退出 |
+| `-tls-cert` | 空 | PEM 证书；与 `-tls-key` 同时给才启用 HTTPS，只给一个直接退出 |
+| `-tls-key` | 空 | PEM 私钥；必须与 `-tls-cert` 成对 |
+| `-metrics-public` | 关 | 让 `/v2/metrics` 免鉴权（默认要 read Key） |
 | `-version` | — | 打印版本与平台后退出 |
 
 **端口固定 9712**：管理台、JSON API、SQL 通道都走它。1024 以上的端口不需要 root。
 真要改，只改 `-addr` 一处，再同步 systemd / `sc.exe`、防火墙、调用方 base URL。
 
 环境变量同名可用：`ADDR`、`LIDB_DIR`、`LIDB_WEB`、`LIDB_SHARDS`、`LIDB_NODE`、`LIDB_PEERS`、
-`LIDB_CLUSTER_TOKEN`、`LIDB_SQL`、
+`LIDB_CLUSTER_TOKEN`、`LIDB_SQL`、`LIDB_TLS_CERT`、`LIDB_TLS_KEY`、`LIDB_METRICS_PUBLIC`、
 `LIDB_FSYNC=1`（每次提交都 fsync）。
 
 `LIDB_FSYNC=1` 是唯一需要认真考虑的开关：默认是组提交的异步 fsync（掉电可能丢最后几十毫秒），

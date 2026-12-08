@@ -239,6 +239,38 @@ func (s *Shards) KeyInfo(tok string) (engine.KeyMeta, bool) { return s.engines[0
 
 func (s *Shards) RevokeKey(tok string) error { return s.engines[0].RevokeKey(tok) }
 
+// Key 管理、审计、登录退避都只落 0 号分片：它们描述的是「谁是谁」，
+// 不该因为分片数变化而分散成多份互相看不见的账本（同账户的取舍）。
+func (s *Shards) IssueKeyEx(sp engine.KeySpec) (string, error) {
+	s.barrier.RLock()
+	defer s.barrier.RUnlock()
+	return s.engines[0].IssueKeyEx(sp)
+}
+
+func (s *Shards) ListKeys() ([]engine.KeyEntry, error) { return s.engines[0].ListKeys() }
+
+func (s *Shards) RevokeKeyByFingerprint(fp string) (engine.KeyEntry, error) {
+	return s.engines[0].RevokeKeyByFingerprint(fp)
+}
+
+func (s *Shards) Audit(en engine.AuditEntry) error { return s.engines[0].Audit(en) }
+
+func (s *Shards) ListAudit(limit int, since uint64) ([]engine.AuditEntry, error) {
+	return s.engines[0].ListAudit(limit, since)
+}
+
+func (s *Shards) AuditCount() (int, error) { return s.engines[0].AuditCount() }
+
+func (s *Shards) LoginLocked(key string) time.Duration { return s.engines[0].LoginLocked(key) }
+
+func (s *Shards) LoginFail(key string) time.Duration { return s.engines[0].LoginFail(key) }
+
+func (s *Shards) LoginOK(key string) { s.engines[0].LoginOK(key) }
+
+func (s *Shards) LockKeys() (map[string]uint64, error) { return s.engines[0].LockKeys() }
+
+func (s *Shards) PruneLocks() int { return s.engines[0].PruneLocks() }
+
 // LastTs 取各分片的最大提交号：集群视角只需要单调上界。
 func (s *Shards) LastTs() uint64 {
 	s.barrier.RLock()

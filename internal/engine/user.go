@@ -23,6 +23,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -127,14 +128,72 @@ func validUsername(name string) error {
 	return nil
 }
 
-func validPassword(pw string) error {
-	if len(pw) < 8 {
-		return fmt.Errorf("%w: password must be at least 8 characters", ErrInvalid)
+// MinPasswordLen 是密码最短长度。8 位在 2026 年等于「没有密码」：
+// 一块消费级显卡对 PBKDF2-SHA256 6 万轮的离线速度已经到了每秒十几万次，
+// 8 位纯小写字母（26^8≈2e11）撑不过几十天，10 位混合字符才勉强够用。
+const MinPasswordLen = 10
+
+// weakPasswords 是一张小表：Top 100 里最常用于「照着改个后缀」的那几条，
+// 加上本项目自己的产品名。它挡不住针对性爆破，但能挡住绝大多数顺手密码。
+var weakPasswords = map[string]bool{
+	"1234567890": true, "12345678910": true, "0123456789": true,
+	"password": true, "password1": true, "password123": true, "passw0rd": true,
+	"qwertyuiop": true, "qwerty123": true, "1qaz2wsx3edc": true,
+	"admin12345": true, "administrator": true, "root12345": true,
+	"iloveyou12": true, "letmein123": true, "welcome123": true,
+	"abcd123456": true, "a123456789": true, "1q2w3e4r5t": true,
+	"lidb123456": true, "caidie1234": true, "changeme12": true,
+}
+
+// validPassword 校验密码强度：长度、弱口令、与用户名相关、字符单一性。
+// 规则是「下限」而不是「评分」：不做复杂度强制（必须含大写/符号），
+// 因为那只会逼出 Password1! 这种更难记也更好猜的东西。
+func validPassword(pw, username string) error {
+	if len(pw) < MinPasswordLen {
+		return fmt.Errorf("%w: password must be at least %d characters", ErrInvalid, MinPasswordLen)
 	}
 	if len(pw) > 256 {
 		return fmt.Errorf("%w: password longer than 256 bytes", ErrInvalid)
 	}
+	low := strings.ToLower(pw)
+	if weakPasswords[low] {
+		return fmt.Errorf("%w: password is a well-known weak one", ErrInvalid)
+	}
+	if u := strings.ToLower(username); len(u) >= 3 && strings.Contains(low, u) {
+		return fmt.Errorf("%w: password must not contain the username", ErrInvalid)
+	}
+	if sameRune(low) || monotonic(low) {
+		return fmt.Errorf("%w: password must not be a single repeated character or a run like 1234567890", ErrInvalid)
+	}
 	return nil
+}
+
+func sameRune(s string) bool {
+	r := []rune(s)
+	for i := 1; i < len(r); i++ {
+		if r[i] != r[0] {
+			return false
+		}
+	}
+	return true
+}
+
+// monotonic 判断整串是否是连续升/降序（1234567890 / abcdefghij / zyxwvutsrq）。
+func monotonic(s string) bool {
+	r := []rune(s)
+	if len(r) < 2 {
+		return true
+	}
+	up, down := true, true
+	for i := 1; i < len(r); i++ {
+		if r[i] != r[i-1]+1 {
+			up = false
+		}
+		if r[i] != r[i-1]-1 {
+			down = false
+		}
+	}
+	return up || down
 }
 
 func (e *Engine) getUser(name string) (userRec, bool) {
@@ -163,7 +222,7 @@ func (e *Engine) CreateUser(name, password, scope string) error {
 	if err := validUsername(name); err != nil {
 		return err
 	}
-	if err := validPassword(password); err != nil {
+	if err := validPassword(password, name); err != nil {
 		return err
 	}
 	if scope == "" {
@@ -190,7 +249,7 @@ func (e *Engine) CreateUser(name, password, scope string) error {
 // SetUserPassword 改密；mustChange 用于「管理员重置后强制改」。
 // 改密同时作废该账户名下所有会话 Key —— 否则旧 token 还能用，改密就是假的。
 func (e *Engine) SetUserPassword(name, password string, mustChange bool) error {
-	if err := validPassword(password); err != nil {
+	if err := validPassword(password, name); err != nil {
 		return err
 	}
 	u, ok := e.getUser(name)
@@ -378,4 +437,131 @@ func (e *Engine) RevokeKey(tok string) error {
 	}
 	_, err := e.db.Delete(authPrefix + h)
 	return err
+}
+
+// KeyEntry 是给管理面看的 Key 视图：只有摘要指纹，绝无明文 token。
+// 为什么要指纹：库内只存 sha256，明文发出去那一刻之后就没人能再拿到；
+// 要吊销/比对必须先能给这把 Key 一个稳定的名字，指纹就是这个名字。
+type KeyEntry struct {
+	Fingerprint string   `json:"fingerprint"`
+	Name        string   `json:"name"`
+	Scope       string   `json:"scope"`
+	Created     uint64   `json:"created"`
+	Expires     uint64   `json:"expires,omitempty"`
+	Owner       string   `json:"owner,omitempty"`
+	MustChange  bool     `json:"must_change,omitempty"`
+	Tables      []string `json:"tables,omitempty"`
+	AllowDDL    bool     `json:"allow_ddl,omitempty"`
+	Expired     bool     `json:"expired,omitempty"`
+	Session     bool     `json:"session,omitempty"` // 账户登录换来的 token
+}
+
+// KeyFingerprint 是 sha256 摘要的前 12 位十六进制（48 bit）：
+// 碰撞概率对「几百把 Key」这个量级可以忽略，足够短到能贴在 issue 里讨论。
+func KeyFingerprint(hash string) string {
+	if len(hash) < 12 {
+		return hash
+	}
+	return hash[:12]
+}
+
+// ListKeys 列出库里所有 Key 的元数据（含作用域、白名单、指纹、是否过期）。
+func (e *Engine) ListKeys() ([]KeyEntry, error) {
+	kv, err := e.db.NewSnapshot().Scan(authPrefix, prefixEnd(authPrefix), 0)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().Unix()
+	out := make([]KeyEntry, 0, len(kv))
+	for _, p := range kv {
+		var m KeyMeta
+		if json.Unmarshal(p.Value, &m) != nil {
+			continue
+		}
+		h := strings.TrimPrefix(string(p.Key), authPrefix)
+		out = append(out, KeyEntry{
+			Fingerprint: KeyFingerprint(h), Name: m.Name, Scope: m.Scope,
+			Created: m.Created, Expires: m.Expires, Owner: m.Owner, MustChange: m.MustChange,
+			// 展示「有效权限」而不是原始字段：admin 天生可 DDL，
+			// 列表里显示 false 会让人以为它不能建表。
+			Tables: m.Tables, AllowDDL: m.CanDDL(),
+			Expired: m.Expires > 0 && now > int64(m.Expires),
+			Session: m.Owner != "",
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Created != out[j].Created {
+			return out[i].Created < out[j].Created
+		}
+		return out[i].Fingerprint < out[j].Fingerprint
+	})
+	return out, nil
+}
+
+// RevokeKeyByFingerprint 按指纹吊销。要求指纹唯一命中：
+// 命中多把就报冲突而不是「全删」，避免一个手滑的短前缀批量作废生产凭据。
+func (e *Engine) RevokeKeyByFingerprint(fp string) (KeyEntry, error) {
+	fp = strings.ToLower(strings.TrimSpace(fp))
+	if len(fp) < 8 || len(fp) > 64 {
+		return KeyEntry{}, fmt.Errorf("%w: fingerprint must be 8-64 hex chars", ErrInvalid)
+	}
+	if _, err := hex.DecodeString(fp); err != nil {
+		return KeyEntry{}, fmt.Errorf("%w: fingerprint must be hex", ErrInvalid)
+	}
+	kv, err := e.db.NewSnapshot().Scan(authPrefix, prefixEnd(authPrefix), 0)
+	if err != nil {
+		return KeyEntry{}, err
+	}
+	var hits []string
+	for _, p := range kv {
+		h := strings.TrimPrefix(string(p.Key), authPrefix)
+		if strings.HasPrefix(h, fp) {
+			hits = append(hits, h)
+		}
+	}
+	switch {
+	case len(hits) == 0:
+		return KeyEntry{}, fmt.Errorf("%w: no key with fingerprint %q", arc.ErrNotFound, fp)
+	case len(hits) > 1:
+		return KeyEntry{}, fmt.Errorf("%w: fingerprint %q matches %d keys, use a longer prefix", ErrConflict, fp, len(hits))
+	}
+	h := hits[0]
+	val, _ := e.db.Get(authPrefix + h)
+	var m KeyMeta
+	_ = json.Unmarshal(val, &m)
+	entry := KeyEntry{
+		Fingerprint: KeyFingerprint(h), Name: m.Name, Scope: m.Scope, Created: m.Created,
+		Expires: m.Expires, Owner: m.Owner, Tables: m.Tables, AllowDDL: m.CanDDL(), Session: m.Owner != "",
+	}
+	if m.Owner != "" {
+		_, _ = e.db.Delete(sessPrefix + m.Owner + "|" + h)
+	}
+	if _, err := e.db.Delete(authPrefix + h); err != nil {
+		return KeyEntry{}, err
+	}
+	return entry, nil
+}
+
+// RevokeAllKeysExcept 批量清理：用于「一键把除自己以外的 Key 全作废」这类应急动作。
+// keep 里放要保留的指纹；返回作废数量。
+func (e *Engine) RevokeAllKeysExcept(keep []string) (int, error) {
+	keys, err := e.ListKeys()
+	if err != nil {
+		return 0, err
+	}
+	keepSet := map[string]bool{}
+	for _, k := range keep {
+		keepSet[strings.ToLower(strings.TrimSpace(k))] = true
+	}
+	n := 0
+	for _, k := range keys {
+		if keepSet[k.Fingerprint] {
+			continue
+		}
+		if _, err := e.RevokeKeyByFingerprint(k.Fingerprint); err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, nil
 }

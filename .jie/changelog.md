@@ -57,3 +57,4 @@
 2026-08-12 0.11.1 Windows 实机验证（GitHub Release 包直下）：版本串、建表/插入/排序、SHOW TABLES、DESCRIBE、只读 Key 写被拒 403、/v2/sql 返回 LIDB 0.11.1 全部通过
 2026-08-12 推送到 github.com/caidiekeji/LIDB：module 路径即仓库路径（go install @v0.11.1 实测可用，含 goproxy.cn + sumdb 默认流程），Release 挂六平台包
 2026-12-09 web(demo): SQL 示例补 6 个入口（CTE / UNION / 关联子查询 / LAG+ROWS 帧 / FULL JOIN 双向补空 / EXPLAIN 连接顺序与代价），沿用既有 chip 与设计令牌，未新增组件
+2026-12-09 0.16.0 安全加固：TLS（-tls-cert/-tls-key 成对，单给退出）、Key 表级白名单与 DDL 独立授权、Key 列表/指纹吊销、审计（2 万条）、metrics 要 Key、登录退避落盘、密码最短 10 位、安全响应头；控制台密钥页加列表与吊销，沿用既有 table/kv-row/ghost，未新增组件与令牌

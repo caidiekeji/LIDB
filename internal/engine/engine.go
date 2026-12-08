@@ -1053,6 +1053,34 @@ type KeyMeta struct {
 	Expires    uint64 `json:"expires,omitempty"`
 	Owner      string `json:"owner,omitempty"`
 	MustChange bool   `json:"must_change,omitempty"`
+
+	// Tables 是这把 Key 允许碰的表白名单（小写）；空表示全库。
+	// 为什么按表而不是按行：行级策略要在执行器里逐行判定，本子集没有会话变量
+	// 也没有主客体抽象，硬做会变成「看起来有权限其实拦不住」；表级是能真正
+	// 落地的边界，越权访问表在解析后、执行前就被挡掉。
+	Tables []string `json:"tables,omitempty"`
+	// AllowDDL 表示允许建表/删表/改表/建索引。默认只给 admin：
+	// 一个 write Key 能 DROP TABLE 等于它能毁掉整个库。
+	AllowDDL bool `json:"allow_ddl,omitempty"`
+}
+
+// AllowsTable 判断这把 Key 是否可访问表 t（空白名单=全库）。
+func (m KeyMeta) AllowsTable(t string) bool {
+	if len(m.Tables) == 0 {
+		return true
+	}
+	t = strings.ToLower(strings.TrimSpace(t))
+	for _, x := range m.Tables {
+		if x == t {
+			return true
+		}
+	}
+	return false
+}
+
+// CanDDL 判断能否改表结构：admin 天生可以，其它作用域要看 AllowDDL。
+func (m KeyMeta) CanDDL() bool {
+	return m.Scope == ScopeAdmin || m.AllowDDL
 }
 
 const (
@@ -1061,13 +1089,49 @@ const (
 	ScopeRead  = "read"
 )
 
+// TokenHash 是对外暴露的摘要函数：管理面用它算指纹，
+// 与库内 #auth|<hash> 的键完全一致（不另造一套哈希，避免「指纹对不上」）。
+func TokenHash(tok string) string { return hashToken(tok) }
+
 func hashToken(tok string) string {
 	sum := sha256.Sum256([]byte(tok))
 	return hex.EncodeToString(sum[:])
 }
 
-// IssueKey 生成一个 API Key，库内只保存摘要。
+// KeySpec 是签发一把 API Key 的完整规格。
+type KeySpec struct {
+	Name     string
+	Scope    string
+	Tables   []string      // 空 = 全库
+	AllowDDL bool          // 仅对非 admin 作用域有意义
+	TTL      time.Duration // 0 = 永不过期（会话 Key 由 IssueSessionKey 管）
+}
+
+// normalizeTables 统一表名大小写并去重，避免 "Orders" 与 "orders" 绕过白名单。
+func normalizeTables(in []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(in))
+	for _, t := range in {
+		t = strings.ToLower(strings.TrimSpace(t))
+		if t == "" || seen[t] {
+			continue
+		}
+		seen[t] = true
+		out = append(out, t)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// IssueKey 生成一个 API Key，库内只保存摘要。等价于「沿用旧默认」的 IssueKeyEx：
+// admin 可 DDL，write/read 不可 DDL、不限表。
 func (e *Engine) IssueKey(name, scope string) (string, error) {
+	return e.IssueKeyEx(KeySpec{Name: name, Scope: scope})
+}
+
+// IssueKeyEx 按规格签发 Key：作用域 + 表白名单 + 是否允许 DDL + 过期时间。
+func (e *Engine) IssueKeyEx(sp KeySpec) (string, error) {
+	scope := sp.Scope
 	if scope == "" {
 		scope = ScopeAdmin
 	}
@@ -1079,8 +1143,18 @@ func (e *Engine) IssueKey(name, scope string) (string, error) {
 		return "", err
 	}
 	tok := hex.EncodeToString(raw)
-	meta, _ := json.Marshal(KeyMeta{Name: name, Scope: scope, Created: e.db.LastTs()})
-	if _, err := e.db.Put(authPrefix+hashToken(tok), meta); err != nil {
+	meta := KeyMeta{
+		Name: sp.Name, Scope: scope, Created: e.db.LastTs(),
+		Tables: normalizeTables(sp.Tables), AllowDDL: sp.AllowDDL || scope == ScopeAdmin,
+	}
+	if sp.TTL > 0 {
+		meta.Expires = uint64(time.Now().Add(sp.TTL).Unix())
+	}
+	val, err := json.Marshal(meta)
+	if err != nil {
+		return "", err
+	}
+	if _, err := e.db.Put(authPrefix+hashToken(tok), val); err != nil {
 		return "", err
 	}
 	return tok, nil

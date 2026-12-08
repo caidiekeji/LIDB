@@ -2,7 +2,8 @@
 """LIDB 自家 SQL 通道的验收脚本：只用标准库，不需要任何数据库驱动。
 
 覆盖：建表/插入/查询/聚合/排序/类型、SHOW TABLES 与 DESCRIBE 自省、错误分类、
-只读 Key 的权限边界；关系能力（CTE/UNION/关联子查询/窗口与帧/命名窗口/LAG-LEAD/
+只读 Key 与表级 Key 的权限边界（含子查询夹带、DDL 授权、吊销后失效、指标鉴权、审计）；
+关系能力（CTE/UNION/关联子查询/窗口与帧/命名窗口/LAG-LEAD/
 RIGHT-FULL-CROSS/多列外键与级联/ALTER TABLE/唯一复合索引/代价优化器与 EXPLAIN）；
 以及会话事务（带 session 字段时 BEGIN/SAVEPOINT/ROLLBACK TO 跨请求有效）。
 
@@ -277,8 +278,72 @@ if READ_KEY:
 else:
     print("SKIP  只读 Key 用例（未设置 LIDB_READ_KEY）")
 
+# ---- 安全边界（0.16.0）：表级白名单 / DDL 独立授权 / Key 吊销 / 指标鉴权 / 审计 ----
+def http(method, path, body=None, key=None):
+    """普通 JSON 请求：返回 (状态码, 解析后的 body 或原文)。"""
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(ADDR + path, data=data, method=method,
+                                 headers={"Authorization": "Bearer " + (key or KEY),
+                                          "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read()
+            try:
+                return resp.status, json.loads(raw or b"{}")
+            except ValueError:
+                return resp.status, raw.decode(errors="replace")
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode()
+        try:
+            return e.code, json.loads(raw)
+        except Exception:
+            return e.code, raw
+
+ok("安全：建白名单表", "CREATE TABLE sqlcheck_sec (id TEXT PRIMARY KEY, n INT)")
+ok("安全：建越权表", "CREATE TABLE sqlcheck_secret (id TEXT PRIMARY KEY, n INT)")
+ok("安全：写入秘密表数据", "INSERT INTO sqlcheck_secret (id,n) VALUES ('s1', 42)")
+try:
+    code, issued = http("POST", "/v2/keys", {"name": "httpcheck-scoped", "scope": "write", "tables": ["sqlcheck_sec"]})
+    check("安全：签发表级 write Key", code == 201 and issued.get("tables") == ["sqlcheck_sec"], f"{code} {issued}")
+    skey = issued.get("key", "")
+    code, body = http("POST", "/v2/sql", {"sql": "DROP TABLE sqlcheck_secret"}, skey)
+    check("安全：write Key 无 DDL", code == 403, f"{code} {body}")
+    code, body = http("POST", "/v2/sql", {"sql": "SELECT * FROM sqlcheck_secret"}, skey)
+    check("安全：表级 Key 越权读被拒", code == 403, f"{code} {body}")
+    code, body = http("POST", "/v2/sql",
+                      {"sql": "SELECT * FROM sqlcheck_sec WHERE id IN (SELECT id FROM sqlcheck_secret)"}, skey)
+    check("安全：子查询夹带被拒", code == 403, f"{code} {body}")
+    code, body = http("POST", "/v2/sql", {"sql": "SELECT COUNT(*) FROM sqlcheck_sec"}, skey)
+    check("安全：白名单内可读", code == 200, f"{code} {body}")
+    code, body = http("GET", "/v2/changes?limit=5", None, skey)
+    check("安全：全库变更流对表级 Key 关闭", code == 403, f"{code}")
+    code, lst = http("GET", "/v2/keys")
+    fps = [k["fingerprint"] for k in lst.get("keys", []) if k.get("name") == "httpcheck-scoped"]
+    check("安全：密钥列表带指纹", code == 200 and len(fps) == 1, f"{code} {fps}")
+    if fps:
+        code, _ = http("DELETE", "/v2/keys/" + fps[0])
+        check("安全：按指纹吊销", code == 200, str(code))
+        code, body = http("POST", "/v2/sql", {"sql": "SELECT COUNT(*) FROM sqlcheck_sec"}, skey)
+        check("安全：吊销后立刻失效", code == 401, f"{code}")
+finally:
+    pass
+
+# 不带任何 Authorization 头去拿指标：默认必须 401（-metrics-public 时才放开）
+try:
+    with urllib.request.urlopen(ADDR + "/v2/metrics", timeout=30) as resp:
+        anon = resp.status
+except urllib.error.HTTPError as e:
+    anon = e.code
+check("安全：/v2/metrics 默认要 Key", anon == 401, str(anon))
+code, body = http("GET", "/v2/audit?limit=20")
+entries = body.get("entries", []) if isinstance(body, dict) else []
+check("安全：审计有记录", code == 200 and any(e.get("action") == "key.issue" for e in entries),
+      f"{code} n={len(entries)}")
+
 for t in ["sqlcheck_post", "sqlcheck_acc", "sqlcheck_emp", "sqlcheck_dept"]:
     ok("清理 " + t, "DROP TABLE " + t)
 ok("清理", "DROP TABLE sqlcheck_users")
+ok("清理 sqlcheck_sec", "DROP TABLE sqlcheck_sec")
+ok("清理 sqlcheck_secret", "DROP TABLE sqlcheck_secret")
 print(f"\n{passed} 项通过，{failed} 项失败")
 raise SystemExit(1 if failed else 0)

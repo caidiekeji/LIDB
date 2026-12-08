@@ -40,13 +40,19 @@ func runUser(args []string) int {
 	scope := fs.String("scope", "", "角色：read | write | admin")
 	password := fs.String("password", "", "密码；留空则交互式输入（不回显）")
 	noForce := fs.Bool("no-force", false, "重置后不强制对方下次登录改密")
+	cacert := fs.String("cacert", "", "自签 CA 的 PEM 文件")
+	insecure := fs.Bool("insecure", false, "跳过服务端证书校验（仅限本机调试）")
 	_ = fs.Parse(args[1:])
 
 	if *key == "" {
 		fmt.Fprintln(os.Stderr, "缺少凭据：用 -key 或 LIDB_KEY（可用 admin 账户登录换 token，见 lidbctl login）")
 		return 2
 	}
-	c := &sqlClient{base: strings.TrimRight(*base, "/"), key: *key}
+	c, cerr := newClient(*base, *key, *cacert, *insecure)
+	if cerr != nil {
+		fmt.Fprintln(os.Stderr, cerr)
+		return 2
+	}
 
 	switch sub {
 	case "ls":
@@ -95,7 +101,7 @@ func runUser(args []string) int {
 		}
 		pw := *password
 		if pw == "" {
-			pw = promptPassword("新密码（至少 8 位）：")
+			pw = promptPassword("新密码（至少 10 位，不能含用户名）：")
 		}
 		body, _ := json.Marshal(map[string]any{"password": pw, "must_change": !*noForce})
 		code, resp := c.doJSON("POST", "/v2/users/"+*name+"/password", body)
@@ -145,6 +151,8 @@ func runLogin(args []string) int {
 	user := fs.String("user", "", "用户名")
 	password := fs.String("password", "", "密码；留空则交互式输入")
 	ttl := fs.Int64("ttl", 0, "token 有效期（秒），默认 12 小时，上限 30 天")
+	cacert := fs.String("cacert", "", "自签 CA 的 PEM 文件")
+	insecure := fs.Bool("insecure", false, "跳过服务端证书校验（仅限本机调试）")
 	_ = fs.Parse(args)
 
 	if *user == "" {
@@ -156,7 +164,11 @@ func runLogin(args []string) int {
 		pw = promptPassword("密码：")
 	}
 	body, _ := json.Marshal(map[string]any{"username": *user, "password": pw, "ttl_seconds": *ttl})
-	c := &sqlClient{base: strings.TrimRight(*base, "/")}
+	c, cerr := newClient(*base, "", *cacert, *insecure)
+	if cerr != nil {
+		fmt.Fprintln(os.Stderr, cerr)
+		return 2
+	}
 	code, resp := c.doJSON("POST", "/v2/auth/login", body)
 	if code != 200 {
 		return reportHTTP("登录", code, resp)
@@ -193,7 +205,7 @@ func (c *sqlClient) doJSON(method, path string, body []byte) (int, []byte) {
 		req.Header.Set("Authorization", "Bearer "+c.key)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "请求失败: %v\n", err)
 		return 0, nil
@@ -252,6 +264,8 @@ func runSelfPasswd(args []string) int {
 	key := fs.String("key", os.Getenv("LIDB_KEY"), "会话 token（也可用 LIDB_KEY）")
 	oldPw := fs.String("old", "", "当前密码")
 	newPw := fs.String("new", "", "新密码；留空则交互式输入")
+	cacert := fs.String("cacert", "", "自签 CA 的 PEM 文件")
+	insecure := fs.Bool("insecure", false, "跳过服务端证书校验（仅限本机调试）")
 	_ = fs.Parse(args)
 
 	if *key == "" {
@@ -263,9 +277,13 @@ func runSelfPasswd(args []string) int {
 		op = promptPassword("当前密码：")
 	}
 	if np == "" {
-		np = promptPassword("新密码（至少 8 位）：")
+		np = promptPassword("新密码（至少 10 位，不能含用户名）：")
 	}
-	c := &sqlClient{base: strings.TrimRight(*base, "/"), key: *key}
+	c, cerr := newClient(*base, *key, *cacert, *insecure)
+	if cerr != nil {
+		fmt.Fprintln(os.Stderr, cerr)
+		return 2
+	}
 	body, _ := json.Marshal(map[string]any{"old_password": op, "new_password": np})
 	code, resp := c.doJSON("POST", "/v2/auth/password", body)
 	if code != 200 {

@@ -42,6 +42,20 @@ type Store interface {
 	KeyInfo(tok string) (engine.KeyMeta, bool)
 	RevokeKey(tok string) error
 
+	// Key 管理：按指纹列出与吊销（指纹=sha256 前 12 位，库里没有明文）。
+	IssueKeyEx(sp engine.KeySpec) (string, error)
+	ListKeys() ([]engine.KeyEntry, error)
+	RevokeKeyByFingerprint(fp string) (engine.KeyEntry, error)
+
+	// 审计与登录退避：都落在同一份存储里，重启不丢。
+	Audit(en engine.AuditEntry) error
+	ListAudit(limit int, since uint64) ([]engine.AuditEntry, error)
+	AuditCount() (int, error)
+	LoginLocked(key string) time.Duration
+	LoginFail(key string) time.Duration
+	LoginOK(key string)
+	LockKeys() (map[string]uint64, error)
+
 	PutRecordEx(table, id string, doc json.RawMessage, ttl int64, expect *int64) (uint64, error)
 	GetRecord(table, id string) (json.RawMessage, uint64, error)
 	DeleteRecordEx(table, id string, expect *int64) (uint64, error)
@@ -87,8 +101,9 @@ type App struct {
 	latMu sync.Mutex
 	lat   map[string]*routeLatency
 
-	// throttle 是登录失败退避；只在内存里，进程重启就清零（不为攻击者持久化状态）。
-	throttle loginThrottle
+	// metricsPublic 决定 /v2/metrics 是否免鉴权。默认 false：指标里有表数量、
+	// QPS、错误率、逐路由延迟，够攻击者做一轮侦察，没有理由裸奔。
+	metricsPublic bool
 }
 
 // routeLatency 记录单条路由的请求数、总耗时与最坏耗时，
@@ -125,9 +140,12 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("POST /v2/users/{name}/password", a.auth(engine.ScopeAdmin, a.fence(a.resetUserPassword)))
 	mux.HandleFunc("DELETE /v2/users/{name}", a.auth(engine.ScopeAdmin, a.fence(a.deleteUser)))
 	mux.HandleFunc("GET /v2/stats", a.auth(engine.ScopeRead, a.stats))
-	mux.HandleFunc("GET /v2/metrics", a.metrics)
+	mux.HandleFunc("GET /v2/metrics", a.metricsRoute())
 	mux.HandleFunc("GET /v2/keys", a.auth(engine.ScopeAdmin, a.listKeys))
 	mux.HandleFunc("POST /v2/keys", a.auth(engine.ScopeAdmin, a.fence(a.issueKey)))
+	mux.HandleFunc("DELETE /v2/keys/{fingerprint}", a.auth(engine.ScopeAdmin, a.fence(a.revokeKey)))
+	mux.HandleFunc("GET /v2/audit", a.auth(engine.ScopeAdmin, a.listAudit))
+	mux.HandleFunc("GET /v2/locks", a.auth(engine.ScopeAdmin, a.listLocks))
 
 	mux.HandleFunc("PUT /v2/tables/{table}/records/{id}", a.auth(engine.ScopeWrite, a.fence(a.putRecord)))
 	mux.HandleFunc("GET /v2/tables/{table}/records/{id}", a.auth(engine.ScopeRead, a.getRecord))
@@ -163,7 +181,15 @@ func (a *App) Routes() http.Handler {
 		mux.HandleFunc("GET /v2/cluster/status", a.clusterStatus)
 		mux.HandleFunc("POST /v2/merge", a.auth(engine.ScopeAdmin, a.mergeChanges))
 	}
-	return a.count(mux)
+	return a.count(securityHeaders(mux))
+}
+
+// metricsRoute 按开关决定 /v2/metrics 要不要 Key。
+func (a *App) metricsRoute() http.HandlerFunc {
+	if a.metricsPublic {
+		return a.metrics
+	}
+	return a.auth(engine.ScopeRead, a.metrics)
 }
 
 func (a *App) count(next http.Handler) http.Handler {
@@ -212,34 +238,6 @@ func fail(w http.ResponseWriter, err error) {
 		code, kind = http.StatusConflict, "conflict"
 	}
 	writeJSON(w, code, map[string]any{"error": map[string]string{"code": kind, "message": err.Error()}})
-}
-
-func (a *App) auth(need string, next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		tok := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
-		info, ok := a.eng.KeyInfo(tok)
-		if !ok {
-			a.errs.Add(1)
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": map[string]string{"code": "unauthorized", "message": "missing or invalid API key"}})
-			return
-		}
-		// 一次性密码换来的 token 只能自改密码或登出：否则「管理员发的临时密码」会被当长期凭据用。
-		if info.MustChange && !isPasswordSelfService(r.URL.Path) {
-			a.errs.Add(1)
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": map[string]string{
-				"code":    "password_change_required",
-				"message": "this account must change its password first: POST /v2/auth/password",
-			}})
-			return
-		}
-		scope := info.Scope
-		if !scopeAllows(scope, need) {
-			a.errs.Add(1)
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": map[string]string{"code": "forbidden", "message": "key scope " + scope + " cannot " + need}})
-			return
-		}
-		next(w, r)
-	}
 }
 
 // fence 是写栅栏：只有当前任期的主能写。旧主在收到更高任期后会退位，
@@ -342,32 +340,6 @@ func (a *App) metrics(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintf(&b, "lidb_collection_vectors{collection=%q} %d\n", c.Name, c.Count)
 	}
 	_, _ = io.WriteString(w, b.String())
-}
-
-func (a *App) listKeys(w http.ResponseWriter, _ *http.Request) {
-	n, err := a.eng.KeyCount()
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"count": n})
-}
-
-func (a *App) issueKey(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Name  string `json:"name"`
-		Scope string `json:"scope"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
-		fail(w, fmt.Errorf("%w: bad json: %v", engine.ErrInvalid, err))
-		return
-	}
-	tok, err := a.eng.IssueKey(body.Name, body.Scope)
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, map[string]any{"key": tok, "scope": body.Scope, "name": body.Name})
 }
 
 func (a *App) putRecord(w http.ResponseWriter, r *http.Request) {
@@ -758,6 +730,8 @@ func (a *App) deleteCollection(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	a.audit(engine.AuditEntry{Actor: actorOf(r), Action: "collection.drop",
+		Target: name, Result: "ok", Remote: clientIP(r)})
 	writeJSON(w, http.StatusOK, map[string]any{"name": name, "deleted": true})
 }
 

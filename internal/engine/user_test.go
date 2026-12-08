@@ -39,20 +39,20 @@ func TestPBKDF2MatchesReference(t *testing.T) {
 func TestUserLifecycle(t *testing.T) {
 	e := openEngine(t, t.TempDir())
 
-	if err := e.CreateUser("alice", "s3cret-pass", ScopeWrite); err != nil {
+	if err := e.CreateUser("alice", "harbor-quiet-42", ScopeWrite); err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, ok := e.VerifyUser("alice", "s3cret-pass"); !ok {
+	if _, ok := e.VerifyUser("alice", "harbor-quiet-42"); !ok {
 		t.Fatal("correct password rejected")
 	}
 	if _, ok := e.VerifyUser("alice", "wrong-pass"); ok {
 		t.Fatal("wrong password accepted")
 	}
-	if _, ok := e.VerifyUser("nobody", "s3cret-pass"); ok {
+	if _, ok := e.VerifyUser("nobody", "harbor-quiet-42"); ok {
 		t.Fatal("unknown user accepted")
 	}
 	// 重名必须报错而不是静默改掉别人的密码
-	if err := e.CreateUser("alice", "another-pass", ScopeWrite); err == nil {
+	if err := e.CreateUser("alice", "cobalt-lantern-55", ScopeWrite); err == nil {
 		t.Fatal("duplicate user accepted")
 	}
 	// 密码策略：短密码拒绝
@@ -60,14 +60,14 @@ func TestUserLifecycle(t *testing.T) {
 		t.Fatal("short password accepted")
 	}
 	// 用户名里的分隔符会污染索引空间，必须拒绝
-	if err := e.CreateUser("a|b", "s3cret-pass", ScopeWrite); err == nil {
+	if err := e.CreateUser("a|b", "harbor-quiet-42", ScopeWrite); err == nil {
 		t.Fatal("username with '|' accepted")
 	}
 }
 
 func TestPasswordChangeRevokesSessions(t *testing.T) {
 	e := openEngine(t, t.TempDir())
-	if err := e.CreateUser("alice", "s3cret-pass", ScopeWrite); err != nil {
+	if err := e.CreateUser("alice", "harbor-quiet-42", ScopeWrite); err != nil {
 		t.Fatal(err)
 	}
 	tok, _, err := e.IssueSessionKey("alice", ScopeWrite, time.Hour, false)
@@ -77,23 +77,23 @@ func TestPasswordChangeRevokesSessions(t *testing.T) {
 	if scope, ok := e.Authorize(tok); !ok || scope != ScopeWrite {
 		t.Fatalf("session token not accepted: %q %v", scope, ok)
 	}
-	if err := e.SetUserPassword("alice", "new-s3cret-pass", false); err != nil {
+	if err := e.SetUserPassword("alice", "glacier-cobalt-88", false); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := e.Authorize(tok); ok {
 		t.Fatal("old session token still valid after password change")
 	}
-	if _, ok := e.VerifyUser("alice", "s3cret-pass"); ok {
+	if _, ok := e.VerifyUser("alice", "harbor-quiet-42"); ok {
 		t.Fatal("old password still valid")
 	}
-	if _, ok := e.VerifyUser("alice", "new-s3cret-pass"); !ok {
+	if _, ok := e.VerifyUser("alice", "glacier-cobalt-88"); !ok {
 		t.Fatal("new password rejected")
 	}
 }
 
 func TestSessionExpiry(t *testing.T) {
 	e := openEngine(t, t.TempDir())
-	if err := e.CreateUser("alice", "s3cret-pass", ScopeRead); err != nil {
+	if err := e.CreateUser("alice", "harbor-quiet-42", ScopeRead); err != nil {
 		t.Fatal(err)
 	}
 	tok, _, err := e.IssueSessionKey("alice", ScopeRead, 50*time.Millisecond, false)
@@ -111,7 +111,7 @@ func TestSessionExpiry(t *testing.T) {
 
 func TestRevokeKeyAndDeleteUser(t *testing.T) {
 	e := openEngine(t, t.TempDir())
-	if err := e.CreateUser("alice", "s3cret-pass", ScopeWrite); err != nil {
+	if err := e.CreateUser("alice", "harbor-quiet-42", ScopeWrite); err != nil {
 		t.Fatal(err)
 	}
 	tok, _, _ := e.IssueSessionKey("alice", ScopeWrite, time.Hour, false)
@@ -140,7 +140,7 @@ func TestRevokeKeyAndDeleteUser(t *testing.T) {
 
 func TestListUsersDoesNotLeakSecrets(t *testing.T) {
 	e := openEngine(t, t.TempDir())
-	if err := e.CreateUser("alice", "s3cret-pass", ScopeAdmin); err != nil {
+	if err := e.CreateUser("alice", "harbor-quiet-42", ScopeAdmin); err != nil {
 		t.Fatal(err)
 	}
 	us, err := e.ListUsers()
