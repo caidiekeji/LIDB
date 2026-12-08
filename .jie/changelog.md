@@ -1,3 +1,4 @@
+2026-12-09 0.14.1 重启后主动推进压实：`Open` 末尾补 `kick()`——此前只在启动时拉起 maintenance，而 `afterCommit` 只在 memtable 攒满 4MB 时才踢一次，所以「重启前已攒够 L0 文件、重启后写入量不足一个 memtable」时压实永不触发；实测 L0=9 时全表扫描 0.35s→7.8s、`SUM` 8.1s、`GROUP BY` 6.0s，重启后压实回到 L0=0 即恢复。新增 `internal/arc/reopen_compact_test.go` 做因果验证（装 kick：L0 6→0；去掉 kick：5 秒仍是 6）
 2026-12-09 0.14.0 递归 CTE：`WITH RECURSIVE t(n) AS (base UNION [ALL] 递归段) …` 按「工作表现在 + 迭代求值」跑——每轮把上一轮新行物化成该 CTE 的内容喂给递归段，`UNION` 去重可终止环，轮次上限 1000、总行数上限 20 万，超了明确报错不卡死；自引用但没写 RECURSIVE 会提示而不是当成普通 CTE
 2026-12-09 0.14.0 CTE 主体放开成 DML：`WITH … INSERT/UPDATE/DELETE`（CTE 在 DML 的子查询里可见）；顺带补上 `INSERT … SELECT`（含 UNION / 带 WITH 的源），以及 UPDATE/DELETE 的 WHERE 里带子查询（原先直接「cannot evaluate expression」）
 2026-12-09 0.14.0 RANGE 值域帧：`RANGE BETWEEN n PRECEDING/FOLLOWING ...` 按排序键的值域取帧（并列行整组进出，降序时偏移方向跟着翻转）；多列/文本排序键无可定义加减，明确报错。实测 d01 薪资 18000/21000/23000/26000/42000，`RANGE 4000 PRECEDING` 给出 18000/39000/44000/49000/42000，与逐行手算一致
