@@ -380,6 +380,15 @@ tools/legacyfixture/      造一个更名前的库目录，用来验 `-migrate`
 第一版那套 `modernc.org/sqlite` 包装（`/v1` 接口、行级 CDC、备份）已在 0.10.0 里删除：
 它只是对照用的旧实现，留着会让人误以为这个项目在包别人的数据库。
 
+## 其它文档
+
+| 文件 | 内容 |
+|---|---|
+| `USAGE.md` | 安装、启动、HTTP 接口、SQL 用法（面向使用者） |
+| `COMPARISON.md` | 与成熟数据库的逐项对照，含「明确未达项与原因」 |
+| `DECISIONS.md` | 决策记录：许可、发布、隔离级别、覆盖路径等取舍的理由与代价 |
+| `ENGINE.md` / `STORE-DESIGN.md` / `DESIGN-RAG.md` | 存储引擎、LSM 与向量检索的设计 |
+
 ## 许可
 
 Apache License 2.0（见 `LICENSE`）。选它而不是 MIT 的原因很具体：这是要被别人嵌进自己服务里的存储层，
