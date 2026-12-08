@@ -42,12 +42,13 @@ jobs:
           VERSION: ${{ steps.ver.outputs.version }}
         run: ./scripts/release.sh
 
+      # 只挂资产，不动 Release 的名称与正文。
+      # 0.19.0 踩到过：这里带 name + generate_release_notes 会把手工写好的发布说明
+      # 覆盖成一行 "Full Changelog"。正文由发布者用 PATCH /releases/{id} 写。
       - name: 挂到 Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.ver.outputs.version }}
-          name: LIDB ${{ steps.ver.outputs.version }}
-          generate_release_notes: true
           files: |
             dist/*.tar.gz
             dist/*.zip
