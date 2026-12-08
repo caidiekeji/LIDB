@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LIDB · SQL 测试台</title>
+  <link rel="stylesheet" href="assets/app.css">
+  <style>
+    /* 只补这一页要用的排版，设计令牌全部沿用 app.css */
+    .demo { max-width: 980px; margin: 0 auto; padding: var(--space-32) var(--space-24) 64px; }
+    .demo-head { display: flex; align-items: baseline; gap: var(--space-12); flex-wrap: wrap; }
+    .demo-head h1 { margin: 0; font-size: var(--font-24); letter-spacing: -0.01em; }
+    .demo-head .tag { font-size: var(--font-12); color: var(--color-text-muted); border: 1px solid var(--color-border); border-radius: 999px; padding: 2px 10px; }
+    .lede { color: var(--color-text-muted); font-size: var(--font-13); margin: var(--space-8) 0 var(--space-24); line-height: 1.7; }
+    .row { display: flex; gap: var(--space-8); align-items: center; flex-wrap: wrap; }
+    .field { flex: 1 1 320px; display: flex; gap: var(--space-8); align-items: center; }
+    input[type="password"], input[type="text"], textarea {
+      font: inherit; font-size: var(--font-13); color: var(--color-text);
+      background: var(--color-surface); border: 1px solid var(--color-border);
+      border-radius: var(--radius-8); padding: 10px 12px; width: 100%;
+    }
+    textarea { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; line-height: 1.6; resize: vertical; min-height: 96px; }
+    input:focus, textarea:focus { outline: 2px solid color-mix(in srgb, var(--color-primary) 35%, transparent); outline-offset: 1px; border-color: var(--color-primary); }
+    button {
+      font: inherit; font-size: var(--font-13); cursor: pointer;
+      background: var(--color-surface); color: var(--color-text);
+      border: 1px solid var(--color-border); border-radius: var(--radius-8); padding: 9px 14px;
+    }
+    button:hover { border-color: var(--color-primary); color: var(--color-primary); }
+    button.primary { background: var(--color-primary); border-color: var(--color-primary); color: var(--color-primary-text); }
+    button.primary:hover { filter: brightness(1.06); color: var(--color-primary-text); }
+    .chips { display: flex; gap: var(--space-8); flex-wrap: wrap; margin: var(--space-12) 0; }
+    .chip { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; padding: 5px 10px; border-radius: 999px; border: 1px dashed var(--color-border); background: transparent; }
+    .meta { display: flex; gap: var(--space-16); font-size: var(--font-12); color: var(--color-text-muted); margin: var(--space-16) 0 var(--space-8); }
+    .status.ok { color: var(--color-ok); }
+    .status.err { color: var(--color-danger); }
+    .result { border: 1px solid var(--color-border); border-radius: var(--radius-8); background: var(--color-surface); overflow: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: var(--font-13); }
+    th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--color-border); white-space: pre; }
+    th { font-weight: 600; font-size: var(--font-12); color: var(--color-text-muted); background: color-mix(in srgb, var(--color-bg) 60%, var(--color-surface)); }
+    tr:last-child td { border-bottom: 0; }
+    td.null { color: var(--color-text-muted); font-style: italic; }
+    pre { margin: 0; padding: 12px; font-size: 12px; line-height: 1.6; overflow: auto; }
+    details { margin-top: var(--space-8); }
+    summary { cursor: pointer; font-size: var(--font-12); color: var(--color-text-muted); }
+    .err-box { border: 1px solid var(--color-danger); color: var(--color-danger); border-radius: var(--radius-8); padding: 12px; font-size: var(--font-13); background: color-mix(in srgb, var(--color-danger) 6%, var(--color-surface)); }
+    .hint { font-size: var(--font-12); color: var(--color-text-muted); margin-top: var(--space-8); }
+    .section { margin-top: var(--space-24); }
+    .section h2 { font-size: var(--font-15); margin: 0 0 var(--space-8); font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="demo">
+    <div class="demo-head">
+      <h1>LIDB · SQL 测试台</h1>
+      <span class="tag">POST /v2/sql</span>
+      <span class="tag" id="ver">版本查询中…</span>
+    </div>
+    <p class="lede">
+      这个页面就是 LIDB 唯一的对外连接方式：一个 HTTP 端口上的 JSON + SQL。
+      填进服务首次启动打印的 API Key，下面直接跑语句——不需要任何数据库驱动。
+    </p>
+
+    <div class="row">
+      <div class="field">
+        <input id="key" type="password" placeholder="API Key（服务启动日志里的 bootstrap API key）" autocomplete="off" spellcheck="false">
+      </div>
+      <button id="save">保存 Key</button>
+      <button id="clear">清除</button>
+      <span id="status" class="status"></span>
+    </div>
+    <p class="hint">Key 只存在本浏览器的 localStorage，不会发给除这个服务之外的任何地方。</p>
+
+    <div class="section">
+      <h2>SQL</h2>
+      <textarea id="sql" spellcheck="false">SELECT id, name, age, city FROM users ORDER BY age DESC</textarea>
+      <div class="chips">
+        <button class="chip" data-sql="SHOW TABLES">SHOW TABLES</button>
+        <button class="chip" data-sql="DESCRIBE users">DESCRIBE users</button>
+        <button class="chip" data-sql="SELECT COUNT(*) AS n, AVG(age) AS avg_age FROM users">COUNT / AVG</button>
+        <button class="chip" data-sql="SELECT city, COUNT(*) AS n FROM users GROUP BY city ORDER BY n DESC">GROUP BY city</button>
+        <button class="chip" data-sql="SELECT * FROM users WHERE name LIKE 'A%'">LIKE 'A%'</button>
+        <button class="chip" data-sql="SELECT version()">version()</button>
+      </div>
+      <div class="row">
+        <button class="primary" id="run">执行（Ctrl/⌘ + Enter）</button>
+        <span class="meta" id="meta"></span>
+      </div>
+    </div>
+
+    <div class="section">
+      <h2>结果</h2>
+      <div id="out"></div>
+    </div>
+  </div>
+
+  <script>
+  (function () {
+    const $ = (id) => document.getElementById(id);
+    const KEY_STORE = 'lidb_demo_key';
+    let lastJSON = null;
+
+    const keyInput = $('key');
+    const saved = localStorage.getItem(KEY_STORE);
+    if (saved) keyInput.value = saved;
+
+    $('save').onclick = () => {
+      localStorage.setItem(KEY_STORE, keyInput.value.trim());
+      setStatus('Key 已保存在本地', 'ok');
+    };
+    $('clear').onclick = () => {
+      localStorage.removeItem(KEY_STORE);
+      keyInput.value = '';
+      setStatus('已清除', '');
+    };
+
+    document.querySelectorAll('.chip').forEach((b) => {
+      b.onclick = () => { $('sql').value = b.dataset.sql; run(); };
+    });
+
+    $('run').onclick = run;
+    document.addEventListener('keydown', (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') run();
+    });
+
+    function setStatus(text, kind) {
+      const el = $('status');
+      el.textContent = text;
+      el.className = 'status ' + (kind || '');
+    }
+
+    function cell(v) {
+      if (v === null || v === undefined) return '<td class="null">NULL</td>';
+      const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
+      return '<td>' + s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</td>';
+    }
+
+    function render(res) {
+      const out = $('out');
+      lastJSON = res;
+      if (!res.columns || res.columns.length === 0) {
+        out.innerHTML = '<div class="result"><pre>' +
+          (res.tag || 'OK').replace(/</g, '&lt;') + (res.affected ? '\n影响行数 ' + res.affected : '') +
+          '</pre></div>';
+        return;
+      }
+      let html = '<div class="result"><table><thead><tr>';
+      res.columns.forEach((c) => { html += '<th>' + c + '</th>'; });
+      html += '</tr></thead><tbody>';
+      res.rows.forEach((row) => {
+        html += '<tr>';
+        row.forEach((v) => { html += cell(v); });
+        html += '</tr>';
+      });
+      html += '</tbody></table></div>';
+      html += '<details><summary>原始 JSON</summary><pre>' +
+        JSON.stringify(lastJSON, null, 2).replace(/</g, '&lt;') + '</pre></details>';
+      out.innerHTML = html;
+    }
+
+    async function run() {
+      const key = keyInput.value.trim();
+      const sql = $('sql').value.trim();
+      if (!key) { setStatus('先填 API Key', 'err'); return; }
+      if (!sql) { setStatus('SQL 不能为空', 'err'); return; }
+      setStatus('请求中…', '');
+      const t0 = performance.now();
+      try {
+        const resp = await fetch('/v2/sql', {
+          method: 'POST',
+          headers: { 'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sql: sql })
+        });
+        const ms = Math.round(performance.now() - t0);
+        const data = await resp.json();
+        if (!resp.ok) {
+          const msg = (data && data.error && data.error.message) || ('HTTP ' + resp.status);
+          $('out').innerHTML = '<div class="err-box">' + msg.replace(/</g, '&lt;') + '</div>';
+          $('meta').textContent = ms + ' ms';
+          setStatus(resp.status === 401 || resp.status === 403 ? 'Key 无效或权限不足' : '执行失败', 'err');
+          return;
+        }
+        render(data);
+        $('meta').textContent = ms + ' ms · ' + (data.rows ? data.rows.length : 0) + ' 行 · ' + (data.tag || '');
+        setStatus('OK', 'ok');
+      } catch (e) {
+        $('out').innerHTML = '<div class="err-box">请求发不出去：' + e + '</div>';
+        setStatus('网络错误', 'err');
+      }
+    }
+
+    // 启动时探一下服务版本，顺便验证这个页面确实连到了库
+    (async function ping() {
+      try {
+        const r = await fetch('/v2/health');
+        const d = await r.json().catch(() => ({}));
+        $('ver').textContent = d.version ? 'LIDB ' + d.version : '服务在线';
+      } catch (e) {
+        $('ver').textContent = '服务不可达';
+      }
+    })();
+  })();
+  </script>
+</body>
+</html>

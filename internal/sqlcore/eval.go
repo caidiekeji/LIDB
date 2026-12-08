@@ -190,7 +190,7 @@ func eval(e Expr, row map[string]Value, args []Value) (Value, error) {
 }
 
 // Version 是 version() 返回的字符串，启动时由 cmd 注入真实版本号。
-var Version = "LIDB dev (PostgreSQL 15 / MySQL 8.0 compatible)"
+var Version = "LIDB dev"
 
 // evalScalar 计算内置标量函数。只覆盖 ScalarFuncs 白名单，值都是真的。
 func evalScalar(name string) (Value, error) {

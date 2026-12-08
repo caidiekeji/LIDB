@@ -155,10 +155,8 @@ func main() {
 			log.Fatalf("SQL is not supported on this store type %T", store)
 		}
 		sqlDB = sqlcore.New(sqlcore.EngineStore{S: ds})
-		// SELECT version() 报真实构建版本，和 -version 口径一致
-		if v := version(); v != "dev" {
-			sqlcore.Version = "LIDB " + v
-		}
+		// SELECT version() 报真实构建版本，和 -version 口径一致（dev 构建就老实说 dev）
+		sqlcore.Version = "LIDB " + version()
 	}
 
 	// -migrate：只做一件事——把更名前的系统表搬成新名，然后退出。不起监听。
