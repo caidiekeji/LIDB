@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/caidiekeji/LIDB/internal/engine"
+	"github.com/caidiekeji/LIDB/internal/policy"
+	"github.com/caidiekeji/LIDB/internal/sqlcore"
 )
 
 type ctxKey int
@@ -139,6 +141,16 @@ func (a *App) doAuth(w http.ResponseWriter, r *http.Request, need string) (*http
 			"this key is not allowed to access table "+t, "sql.denied")
 		return r, info, false
 	}
+	// 向量集合与 SQL 表共用同一份白名单：集合名走 /v2/collections/{name}，
+	// 路径变量名是 {name}（不是 {table}），必须单独判一次，否则
+	//「只能访问 orders 的 Key」能对任意集合做写入、检索、删除。
+	if strings.HasPrefix(r.URL.Path, "/v2/collections/") {
+		if n := r.PathValue("name"); n != "" && !info.AllowsTable(n) {
+			a.deny(w, r, http.StatusForbidden, "collection_forbidden",
+				"this key is not allowed to access collection "+n, "sql.denied")
+			return r, info, false
+		}
+	}
 	// 全库级读端点：变更流会把每张表的写入都吐出来，表级白名单的 Key 不能读它，
 	// 否则「只能看 orders」的 Key 从 /v2/changes 就能读到 secrets 的内容。
 	if len(info.Tables) > 0 && r.URL.Path == "/v2/changes" {
@@ -197,6 +209,18 @@ func (a *App) guardSQL(meta engine.KeyMeta, sql string) (stmtAnalysis, string) {
 			return in, "this key is not allowed to access table " + t
 		}
 	}
+	// 列级策略：把语句引用的列全扫出来求交。不做「按表归属的精确判定」——
+	// JOIN 之后同名列可能来自不同表，精确归属要做完整名字解析，漏判的代价是静默越权。
+	// 误伤是可见的（换别名/改列名），所以宁可严。
+	if len(meta.Policy.Cols) > 0 {
+		cols, err := sqlcore.ColumnRefs(sql)
+		if err != nil {
+			return in, "cannot parse statement: " + err.Error()
+		}
+		if bad := meta.Policy.DeniedColumnIn(cols); bad != "" {
+			return in, "column " + bad + " is hidden by your key policy"
+		}
+	}
 	if len(meta.Tables) > 0 && a.sql != nil {
 		switch in.Kind {
 		case "delete", "update", "ddl":
@@ -231,11 +255,12 @@ func (a *App) listKeys(w http.ResponseWriter, r *http.Request) {
 // issueKey: POST /v2/keys {name, scope, tables?, allow_ddl?, ttl_seconds?}（admin）
 func (a *App) issueKey(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Name       string   `json:"name"`
-		Scope      string   `json:"scope"`
-		Tables     []string `json:"tables"`
-		AllowDDL   bool     `json:"allow_ddl"`
-		TTLSeconds int64    `json:"ttl_seconds"`
+		Name       string        `json:"name"`
+		Scope      string        `json:"scope"`
+		Tables     []string      `json:"tables"`
+		AllowDDL   bool          `json:"allow_ddl"`
+		TTLSeconds int64         `json:"ttl_seconds"`
+		Policy     policy.Policy `json:"policy"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
 		fail(w, fmt.Errorf("%w: bad json: %v", engine.ErrInvalid, err))
@@ -243,6 +268,7 @@ func (a *App) issueKey(w http.ResponseWriter, r *http.Request) {
 	}
 	spec := engine.KeySpec{
 		Name: body.Name, Scope: body.Scope, Tables: body.Tables, AllowDDL: body.AllowDDL,
+		Policy: body.Policy,
 	}
 	if body.TTLSeconds > 0 {
 		spec.TTL = time.Duration(body.TTLSeconds) * time.Second
@@ -255,12 +281,13 @@ func (a *App) issueKey(w http.ResponseWriter, r *http.Request) {
 	meta, _ := a.eng.KeyInfo(tok)
 	a.audit(engine.AuditEntry{
 		Actor: actorOf(r), Action: "key.issue", Target: body.Name, Result: "ok",
-		Detail: fmt.Sprintf("scope=%s tables=%v allow_ddl=%v", body.Scope, body.Tables, meta.AllowDDL),
+		Detail: fmt.Sprintf("scope=%s tables=%v allow_ddl=%v rows=%d cols=%d",
+			body.Scope, body.Tables, meta.AllowDDL, len(meta.Policy.Rows), len(meta.Policy.Cols)),
 		Remote: clientIP(r),
 	})
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"key": tok, "scope": meta.Scope, "name": body.Name,
-		"tables": meta.Tables, "allow_ddl": meta.AllowDDL,
+		"tables": meta.Tables, "allow_ddl": meta.AllowDDL, "policy": meta.Policy,
 		"fingerprint": engine.KeyFingerprint(engine.TokenHash(tok)),
 	})
 }
@@ -313,4 +340,22 @@ func (a *App) listLocks(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"locks": locks, "count": len(locks)})
+}
+
+// verifyAudit: GET /v2/audit/verify（admin）
+// 从头重算整条审计链，返回第一处断裂的位置。keyed=false 表示用的是纯哈希链，
+// 只能发现「随手改」，挡不住「整链重算」——这一点必须让调用方看见。
+func (a *App) verifyAudit(w http.ResponseWriter, r *http.Request) {
+	rep, err := a.eng.VerifyAudit()
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	a.audit(engine.AuditEntry{
+		Actor: actorOf(r), Action: "audit.verify", Target: "audit",
+		Result: map[bool]string{true: "ok", false: "error"}[rep.OK],
+		Detail: fmt.Sprintf("checked=%d keyed=%v trimmed=%v", rep.Checked, rep.Keyed, rep.HeadTrimmed),
+		Remote: clientIP(r),
+	})
+	writeJSON(w, http.StatusOK, rep)
 }

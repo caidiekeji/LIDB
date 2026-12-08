@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/caidiekeji/LIDB/internal/engine"
+	"github.com/caidiekeji/LIDB/internal/policy"
 	"github.com/caidiekeji/LIDB/internal/sqlcore"
 )
 
@@ -67,9 +68,17 @@ func (a *App) sqlExec(w http.ResponseWriter, r *http.Request) {
 	for _, p := range body.Params {
 		params = append(params, jsonToValue(p))
 	}
-	res, err := a.execSQL(body, params)
+	meta, _ := metaOf(r)
+	res, err := a.execSQL(body, params, meta)
 	if err != nil {
 		a.errs.Add(1)
+		// 策略拒绝是 403，不是 400：400 会被调用方当成「语句写错了」去改 SQL，
+		// 而真正的原因是这条 Key 看不到/写不了这些行。
+		if errors.Is(err, policy.ErrForbidden) || errors.Is(err, sqlcore.ErrForbidden) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": map[string]string{
+				"code": "forbidden", "message": err.Error()}})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]string{"code": "sql_error", "message": err.Error()}})
 		return
 	}
@@ -103,12 +112,17 @@ func (a *App) sqlExec(w http.ResponseWriter, r *http.Request) {
 }
 
 // execSQL 按有没有 session 走两条路。
-func (a *App) execSQL(body sqlRequest, params []sqlcore.Value) (*sqlcore.Result, error) {
+func (a *App) execSQL(body sqlRequest, params []sqlcore.Value, meta engine.KeyMeta) (*sqlcore.Result, error) {
+	var pol *policy.Policy
+	if !meta.PolicyEmpty() {
+		pol = &meta.Policy
+	}
 	if id := sessionID(body.Session); id != "" {
-		e := a.sqlSessions.acquire(id)
+		// 会话名带策略指纹：同名会话在不同策略的 Key 之间不能共享事务状态。
+		e := a.sqlSessions.acquire(id + "|" + policyTag(meta.Policy))
 		e.mu.Lock()
 		defer e.mu.Unlock()
-		ss := a.sqlSessions.open(e)
+		ss := a.sqlSessions.open(e, pol)
 		if ss == nil {
 			return nil, errSQLDisabled
 		}
@@ -117,7 +131,13 @@ func (a *App) execSQL(body sqlRequest, params []sqlcore.Value) (*sqlcore.Result,
 	if sqlcore.IsTxKeyword(sqlcore.FirstKeyword(body.SQL)) {
 		return nil, errNoSessionTx
 	}
-	return a.sql.Session().Exec(body.SQL, params)
+	db := a.sql
+	if pol != nil {
+		// 每条语句一个新 DB：DB 只是一个 Store 指针，开销可以忽略，
+		// 但策略因此天然按请求隔离，不会串到别的 Key。
+		db = sqlcore.New(sqlcore.NewPolicyStore(a.sql.Store(), *pol))
+	}
+	return db.Session().Exec(body.SQL, params)
 }
 
 // jsonToValue 把 JSON 标量转成 SQL 值。数字按字面量判断整数还是浮点。

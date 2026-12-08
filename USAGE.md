@@ -229,18 +229,63 @@ lidbctl key add -name bi-ro    -scope read  -tables orders,order_items
 - `/v2/changes` 是全库变更流，表级白名单的 Key 读不了它（否则等于全库读）。
 - 会话事务（`BEGIN` + 后续语句）里每条语句都单独校验，不能靠「先 BEGIN 再写」绕。
 
-### 没做到的，以及为什么
+### 0.17.0 起补齐的五项（都是破坏性变更，见本节末尾）
 
-这些不是「以后再说」，是明确的边界，别指望它：
+| 能力 | 怎么开 | 边界与取舍 |
+|---|---|---|
+| **静态加密** | `lidb -enc-key-file key.bin`（32 字节或 64 位 hex） | SST 数据块/索引块/布隆块、WAL 记录、MANIFEST、向量段全部落盘即密文（AES-256-GCM，每块随机 nonce，AAD 绑定文件号+偏移）。有明文目录时**拒绝启动**，必须先 `lidb -encrypt -enc-key-file key.bin` 离线迁移 |
+| **行级权限** | `key add -row "orders.tenant=acme,acme-sg"` | 只支持等值（`column ∈ {values}`）。判定在 SQL 执行器的 Store 层：SELECT/JOIN/子查询/聚合/UPDATE/DELETE 都只看得见自己的行；越界写直接拒绝 |
+| **列级权限** | `key add -deny-col "orders.card_no,orders.phone"` | 语句里出现被禁列即 403（含 WHERE / ORDER BY / 写入列）。`SELECT *` 不报错，但结果里没有该列（值是 null）——显式引用才会被拒 |
+| **向量集合隔离** | 与 `-tables` 共用同一份白名单 | 集合名和表名同一命名空间：`-tables orders,vectors` 才能碰 `vectors` 集合；集合列表也只列出白名单内的 |
+| **抗篡改审计** | `-audit-key-file audit.bin` + 可选 `-audit-mirror audit.log` | 每条审计带 `prev`/`mac`，形成 HMAC-SHA256 链；`GET /v2/audit/verify` 从头重算并指出第一处断裂。镜像文件是库外 append-only，库被清也在 |
+| **内置限流** | `-rate-limit 1200 -rate-burst 2400` | 令牌桶，per-key（按 Key 指纹，换 IP 不刷新）+ 全局，超限 429 带 `Retry-After`。默认**关闭**，因为打开会改变既有部署的时延曲线 |
+
+这些边界是刻意选的窄：
+
+- 行级策略**只支持等值**。更复杂的表达式（`amount < 1000`、函数、子查询）无法证明「真的拦得住」，
+  只能做成一堆 `WHERE` 注入，漏一条就是静默越权。
+- 策略 Key 用**单条记录** REST 端点（`/v2/tables/{t}/records/{id}`）没问题，用**列表 / 范围删除 / batch**
+  端点会被 403 挡回，要求走 SQL：分页过滤后总会出现空档，宁可让调用方换通道，也不给一个看起来正常、
+  实际漏行的列表。
+- 列级判定是「列名出现即拒绝」，不做跨表归属解析。JOIN 里有同名禁列会被误伤——这是可见的误伤，
+  比漏判好处理。
+
+### 迁移与升级（0.16.x → 0.17.0，破坏性）
+
+```bash
+# 1. 停服务，备份（这一步不能省：迁移是原地重写）
+systemctl stop lidb
+cp -a /var/lib/lidb /var/lib/lidb.bak-$(date +%F)
+
+# 2. 生成密钥（32 字节随机；放库外，别和数据目录在一起）
+head -c 32 /dev/urandom > /etc/lidb/enc.key && chmod 600 /etc/lidb/enc.key
+
+# 3. 离线迁移（明文 → 密文；可重跑，中途失败直接再跑一次）
+lidb -encrypt -dir /var/lib/lidb -enc-key-file /etc/lidb/enc.key
+
+# 4. 用加密模式启动
+lidb -dir /var/lib/lidb -enc-key-file /etc/lidb/enc.key -audit-key-file /etc/lidb/audit.key
+```
+
+**升级后必须重建 Key**：行/列策略是 Key 记录里的新字段，0.16.x 签发的 Key 没有策略
+（等价于「不限制」）。要收窄权限就重新签发、吊销旧的。
+
+其它破坏性变更：
+
+- 掉了 `-enc-key-file` 的加密目录**打不开**（`key does not match the data`），备份恢复时必须带上密钥。
+- 加密模式下向量段解密到匿名内存，不再是「页可回收的文件映射」：常驻内存回到按段数据量计
+  （这是换取密文的代价，写进 `DECISIONS.md` 的 ADR-021）。
+- 集合与表共用白名单后，只给了 SQL 表名的 Key 不能再读写任意集合。
+
+### 没做到的，以及为什么
 
 | 没做 | 原因 / 你该怎么做 |
 |---|---|
-| 数据文件、WAL、备份的静态加密 | 需要块级加密 + 密钥轮换 + 崩溃恢复语义，是独立的引擎工程，不是加个 AES 就行。用 LUKS / BitLocker / 云盘加密，或把备份放进加密存储 |
-| 行级权限、列级脱敏 | 本子集没有会话变量与主客体抽象，硬做会变成「看起来拦得住其实拦不住」。需要行级隔离就拆表或拆库 |
-| 向量集合的表级隔离 | `-tables` 只管 SQL 表/记录表；集合仍由作用域控制（`read` 能读所有集合） |
-| 审计的抗篡改 | 审计和数据在同一份存储里，拿到磁盘/root 的人可以删改它。要合规就同时往外部 syslog/SIEM 复制一份 |
-| 内置限流 / WAF | 除登录退避外没有请求限流。放在反代后面做 |
-| 防「合法但危险」的操作 | admin 仍然能删表、删库、删账户；审计只保证「事后查得到」，不保证「做不成」 |
+| 密钥轮换（在线换密钥） | 现在一把密钥到底，换密钥 = 再跑一次离线迁移。在线轮换要给「同一文件用两把密钥」留一套状态机，那是另一个量级的风险 |
+| 列级脱敏（返回掩码而不是隐藏） | 掩码会让人以为「这就是真值」。当前是拒绝或不出现在结果里，语义更硬 |
+| 行级策略支持范围/表达式 | 见上：只做能证明拦得住的等值 |
+| 防「合法但危险」的操作 | admin 仍然能删表、删库、删账户；审计只保证「事后查得到、改过查得出」，不保证「做不成」 |
+| 审计链的定期锚定 | 链只能证明「库里的记录没被改」。要更强就把 `/v2/audit/verify` 的 `tail` 定期抄到外部（或镜像文件已经做到了 append-only） |
 
 ### Key 泄露了怎么办
 
@@ -280,6 +325,13 @@ lidbctl audit -limit 50             # 看它在你发现之前干了什么
 | `-tls-cert` | 空 | PEM 证书；与 `-tls-key` 同时给才启用 HTTPS，只给一个直接退出 |
 | `-tls-key` | 空 | PEM 私钥；必须与 `-tls-cert` 成对 |
 | `-metrics-public` | 关 | 让 `/v2/metrics` 免鉴权（默认要 read Key） |
+| `-enc-key-file` | 空 | 静态加密密钥文件（32 字节或 64 位 hex）。给了就要求全库密文，遇到明文目录拒绝启动 |
+| `-encrypt` | — | 离线把数据目录迁成密文后退出（需同时给 `-enc-key-file`，且服务已停） |
+| `-audit-key-file` | 空 | 审计链的 HMAC 密钥（32 字节）。不给时退化成纯哈希链，`verify` 会报 `keyed=false` |
+| `-audit-mirror` | 空 | 每条审计同时追加写的库外文件（append-only） |
+| `-rate-limit` | `0` | 单 Key 每秒请求数（0=关闭）。生产建议打开 |
+| `-rate-burst` | `0` | 单 Key 突发容量；0 表示取 `2 × rate-limit` |
+| `-rate-limit-global` | `0` | 全进程每秒上限；0 表示取 `20 × rate-limit` |
 | `-version` | — | 打印版本与平台后退出 |
 
 **端口固定 9712**：管理台、JSON API、SQL 通道都走它。1024 以上的端口不需要 root。
@@ -287,7 +339,8 @@ lidbctl audit -limit 50             # 看它在你发现之前干了什么
 
 环境变量同名可用：`ADDR`、`LIDB_DIR`、`LIDB_WEB`、`LIDB_SHARDS`、`LIDB_NODE`、`LIDB_PEERS`、
 `LIDB_CLUSTER_TOKEN`、`LIDB_SQL`、`LIDB_TLS_CERT`、`LIDB_TLS_KEY`、`LIDB_METRICS_PUBLIC`、
-`LIDB_FSYNC=1`（每次提交都 fsync）。
+`LIDB_FSYNC=1`（每次提交都 fsync）、`LIDB_ENC_KEY_FILE`、`LIDB_AUDIT_KEY_FILE`、`LIDB_AUDIT_MIRROR`、
+`LIDB_RATE_LIMIT`、`LIDB_RATE_BURST`、`LIDB_RATE_LIMIT_GLOBAL`。
 
 `LIDB_FSYNC=1` 是唯一需要认真考虑的开关：默认是组提交的异步 fsync（掉电可能丢最后几十毫秒），
 打开后每次提交都落盘，写入吞吐会明显下降。**钱相关的数据打开它。**

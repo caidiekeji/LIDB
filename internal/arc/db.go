@@ -25,6 +25,10 @@ type Options struct {
 	// CompactBytesPerSec 限制压实写入速率（字节/秒），0 表示不限速。
 	// 大批量导入时把压实压在磁盘带宽的某个比例内，避免读延迟被压实打满。
 	CompactBytesPerSec int64
+	// EncryptionKey 非空时整个实例静态加密（32 字节，AES-256-GCM）：
+	// SST 块/索引/布隆、WAL 记录、向量段全部密文落盘。
+	// 一旦启用，目录里的明文文件会让 Open 直接失败——必须先跑 `lidb -encrypt` 迁移。
+	EncryptionKey []byte
 }
 
 func (o Options) norm() Options {
@@ -57,6 +61,7 @@ type DB struct {
 	wal       *wal
 	nextFile  atomic.Uint64
 	cache     *blockCache
+	crypt     *cipherBox
 	closed    bool
 
 	// 后台维护：刷盘与压实不再占用写线程，写入提交后立即返回。
@@ -90,6 +95,24 @@ func numFromPath(path string) uint64 {
 	return n
 }
 
+// fileIsEncryptedSST 只读 footer 的 magic 判断一个 SST 是否加密。
+func fileIsEncryptedSST(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.Size() < sstFooterEnc {
+		return false
+	}
+	buf := make([]byte, 8)
+	if _, err := f.ReadAt(buf, st.Size()-sstFooterEnc); err != nil {
+		return false
+	}
+	return string(buf) == sstMagicEnc
+}
+
 // Open 打开或创建数据库目录，回放全部 WAL 并装载 SSTable。
 func Open(dir string, opts Options) (*DB, error) {
 	opts.Dir = dir
@@ -97,7 +120,15 @@ func Open(dir string, opts Options) (*DB, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	d := &DB{opts: opts, mem: newMemtable(), cache: newBlockCache(opts.BlockCacheSize),
+	var crypt *cipherBox
+	if len(opts.EncryptionKey) > 0 {
+		c, err := newCipherBox(opts.EncryptionKey)
+		if err != nil {
+			return nil, err
+		}
+		crypt = c
+	}
+	d := &DB{opts: opts, mem: newMemtable(), cache: newBlockCache(opts.BlockCacheSize), crypt: crypt,
 		bgCh: make(chan struct{}, 1), stopCh: make(chan struct{})}
 	if err := d.loadManifest(); err != nil {
 		return nil, err
@@ -105,14 +136,27 @@ func Open(dir string, opts Options) (*DB, error) {
 	d.nextFile.Store(d.man.NextFile)
 
 	// 回放所有 WAL：崩溃可能发生在刷盘前后，全部回放可保证不丢数据。
-	wals, err := filepath.Glob(filepath.Join(dir, "wal-*.log"))
+	// 两种后缀都要找：加密升级时目录里可能同时存在旧 .log 与新 .enc，
+	// 只 Glob 一种会让另一半数据静默消失，那比启动失败糟得多。
+	plainWALs, err := filepath.Glob(filepath.Join(dir, "wal-*.log"))
 	if err != nil {
 		return nil, err
 	}
+	encWALs, err := filepath.Glob(filepath.Join(dir, "wal-*.enc"))
+	if err != nil {
+		return nil, err
+	}
+	if d.crypt != nil && len(plainWALs) > 0 {
+		return nil, fmt.Errorf("%w: %s", ErrEncryptionRequired, plainWALs[0])
+	}
+	if d.crypt == nil && len(encWALs) > 0 {
+		return nil, fmt.Errorf("%w: %s is encrypted but no key given", ErrWrongKey, encWALs[0])
+	}
+	wals := append(plainWALs, encWALs...)
 	sort.Strings(wals)
 	var maxTs uint64
 	for _, p := range wals {
-		ts, err := replayWAL(p, d.mem)
+		ts, err := replayWAL(p, d.mem, d.crypt)
 		if err != nil {
 			return nil, err
 		}
@@ -133,7 +177,7 @@ func Open(dir string, opts Options) (*DB, error) {
 			return nil, fmt.Errorf("arc: manifest level %d exceeds configured levels", lvl)
 		}
 		for _, fm := range files {
-			r, err := openSST(sstPath(dir, fm.Num), d.cache)
+			r, err := openSST(sstPath(dir, fm.Num), d.cache, d.crypt)
 			if err != nil {
 				return nil, err
 			}
@@ -151,6 +195,11 @@ func Open(dir string, opts Options) (*DB, error) {
 	}
 	for _, p := range orphans {
 		if !live[numFromPath(p)] {
+			// 加密模式下先确认这真是个加密文件：若是明文残留，保留它并报错，
+			// 让用户知道「这里有未迁移的数据」而不是把唯一副本删掉。
+			if d.crypt != nil && !fileIsEncryptedSST(p) {
+				return nil, fmt.Errorf("%w: %s", ErrEncryptionRequired, p)
+			}
 			_ = os.Remove(p)
 		}
 	}
@@ -160,7 +209,7 @@ func Open(dir string, opts Options) (*DB, error) {
 
 	// 开新 WAL 承接后续写入。
 	num := d.nextFile.Add(1)
-	w, err := openWAL(dir, num, opts.SyncWrites)
+	w, err := openWAL(dir, num, opts.SyncWrites, d.crypt)
 	if err != nil {
 		return nil, err
 	}
@@ -507,7 +556,7 @@ func (d *DB) flush(force bool) error {
 	d.mem = newMemtable()
 	oldWal := d.wal
 	num := d.nextFile.Add(1)
-	newWal, err := openWAL(d.opts.Dir, num, d.opts.SyncWrites)
+	newWal, err := openWAL(d.opts.Dir, num, d.opts.SyncWrites, d.crypt)
 	if err != nil {
 		d.mem = imm
 		d.imm = nil
@@ -830,7 +879,7 @@ func (d *DB) writeOutput(it iterator, target int64, background bool) ([]*sstRead
 		if err != nil {
 			return err
 		}
-		r, err := openSST(sstPath(d.opts.Dir, num), d.cache)
+		r, err := openSST(sstPath(d.opts.Dir, num), d.cache, d.crypt)
 		if err != nil {
 			return err
 		}
@@ -849,7 +898,7 @@ func (d *DB) writeOutput(it iterator, target int64, background bool) ([]*sstRead
 		if w == nil {
 			num = d.nextFile.Add(1)
 			var err error
-			w, err = newSSTWriter(sstPath(d.opts.Dir, num))
+			w, err = newSSTWriter(sstPath(d.opts.Dir, num), d.crypt)
 			if err != nil {
 				cleanup()
 				return nil, nil, err

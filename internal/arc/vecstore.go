@@ -37,6 +37,7 @@ type VecStore struct {
 	ids  []string         // 全局号 -> 记录 id（已删除为空串）
 	loc  []segRef         // 全局号 -> (段号, 段内号)；段号 -1 表示活跃段
 
+	crypt   *cipherBox
 	nextSeg int
 	dirty   bool
 	closed  bool
@@ -53,6 +54,9 @@ type VecStoreOptions struct {
 	// SegSize 是活跃段封盘阈值。太小 → 段多、查询慢；太大 → 活跃段常驻内存高。
 	SegSize int
 	Seed    int64
+	// EncryptionKey 与 arc.Options.EncryptionKey 同一把密钥：段文件整体加密。
+	// 加密后段数据解密到匿名内存，不再是「页可回收的文件映射」。
+	EncryptionKey []byte
 }
 
 const defaultSegSize = 20000
@@ -70,7 +74,15 @@ func OpenVecStore(opt VecStoreOptions) (*VecStore, error) {
 	if err := os.MkdirAll(opt.Dir, 0o755); err != nil {
 		return nil, err
 	}
-	v := &VecStore{opt: opt, byID: map[string]int32{}}
+	var crypt *cipherBox
+	if len(opt.EncryptionKey) > 0 {
+		c, err := newCipherBox(opt.EncryptionKey)
+		if err != nil {
+			return nil, err
+		}
+		crypt = c
+	}
+	v := &VecStore{opt: opt, byID: map[string]int32{}, crypt: crypt}
 	v.active = v.newActiveLocked()
 
 	files, err := filepath.Glob(filepath.Join(opt.Dir, "seg-*.vseg"))
@@ -79,7 +91,7 @@ func OpenVecStore(opt VecStoreOptions) (*VecStore, error) {
 	}
 	sort.Strings(files)
 	for _, path := range files {
-		g, err := openVecSeg(path)
+		g, err := openVecSeg(path, crypt)
 		if err != nil {
 			v.Close()
 			return nil, err
@@ -318,10 +330,10 @@ func (v *VecStore) sealLocked() error {
 	}
 	name := fmt.Sprintf("seg-%06d.vseg", v.nextSeg)
 	path := filepath.Join(v.opt.Dir, name)
-	if err := writeVecSeg(path, v.active); err != nil {
+	if err := writeVecSeg(path, v.active, v.crypt); err != nil {
 		return err
 	}
-	g, err := openVecSeg(path)
+	g, err := openVecSeg(path, v.crypt)
 	if err != nil {
 		return err
 	}

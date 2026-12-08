@@ -35,7 +35,8 @@ func runKey(args []string) int {
 	if len(args) == 0 {
 		fmt.Fprintln(os.Stderr, `用法：
   lidbctl key ls  [-addr URL] [-key KEY]
-  lidbctl key add -name NAME -scope read|write|admin [-tables a,b] [-allow-ddl] [-ttl 720h] [-addr URL] [-key KEY]
+  lidbctl key add -name NAME -scope read|write|admin [-tables a,b] [-allow-ddl] [-ttl 720h]
+                 [-row "t.col=v1,v2"] [-deny-col "t.c1,t.c2"] [-addr URL] [-key KEY]
   lidbctl key rm  -fingerprint FP [-addr URL] [-key KEY]
   lidbctl key prune -keep FP1,FP2 [-addr URL] [-key KEY]`)
 		return 2
@@ -49,6 +50,10 @@ func runKey(args []string) int {
 	tables := fs.String("tables", "", "允许访问的表，逗号分隔（留空=全库）")
 	allowDDL := fs.Bool("allow-ddl", false, "允许这条 Key 执行 DDL（默认不允许，admin 除外）")
 	ttl := fs.String("ttl", "", "有效期，如 24h / 720h（留空=永不过期）")
+	rowFlags := multiFlag{}
+	fs.Var(&rowFlags, "row", `行级策略 "表.列=值1,值2"（可重复）`)
+	colFlags := multiFlag{}
+	fs.Var(&colFlags, "deny-col", `列级策略 "表.列1,表.列2"（可重复；列名对这条 Key 不可见、不可写）`)
 	fp := fs.String("fingerprint", "", "要吊销的指纹（列表里的 fingerprint 列）")
 	keep := fs.String("keep", "", "保留这些指纹，其余全部作废（逗号分隔）")
 	cacert := fs.String("cacert", "", "自签 CA 的 PEM 文件")
@@ -79,6 +84,8 @@ func runKey(args []string) int {
 				Scope       string   `json:"scope"`
 				Tables      []string `json:"tables"`
 				AllowDDL    bool     `json:"allow_ddl"`
+				PolicyRows  int      `json:"policy_rows"`
+				PolicyCols  int      `json:"policy_cols"`
 				Owner       string   `json:"owner"`
 				Expires     uint64   `json:"expires"`
 				Expired     bool     `json:"expired"`
@@ -86,7 +93,7 @@ func runKey(args []string) int {
 		}
 		_ = json.Unmarshal(body, &out)
 		tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "指纹\t名字\t作用域\t表\tDDL\t属主\t过期")
+		fmt.Fprintln(tw, "指纹\t名字\t作用域\t表\tDDL\t策略\t属主\t过期")
 		for _, k := range out.Keys {
 			tbs := "全库"
 			if len(k.Tables) > 0 {
@@ -103,7 +110,11 @@ func runKey(args []string) int {
 			if owner == "" {
 				owner = "-"
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%v\t%s\t%s\n", k.Fingerprint, k.Name, k.Scope, tbs, k.AllowDDL, owner, exp)
+			pol := "-"
+			if k.PolicyRows > 0 || k.PolicyCols > 0 {
+				pol = fmt.Sprintf("行%d/列%d", k.PolicyRows, k.PolicyCols)
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%v\t%s\t%s\t%s\n", k.Fingerprint, k.Name, k.Scope, tbs, k.AllowDDL, pol, owner, exp)
 		}
 		_ = tw.Flush()
 		fmt.Printf("共 %d 把 Key（库内只有摘要，明文不可找回；泄露就 rm 掉重发）\n", out.Count)
@@ -131,6 +142,12 @@ func runKey(args []string) int {
 				return 2
 			}
 			payload["ttl_seconds"] = int64(d.Seconds())
+		}
+		if pol, err := buildPolicy(rowFlags, colFlags); err != nil {
+			fmt.Fprintf(os.Stderr, "-row/-deny-col 不合法: %v\n", err)
+			return 2
+		} else if pol != nil {
+			payload["policy"] = pol
 		}
 		body, _ := json.Marshal(payload)
 		code, resp := c.doJSON("POST", "/v2/keys", body)
@@ -240,4 +257,83 @@ func runAudit(args []string) int {
 	_ = tw.Flush()
 	fmt.Printf("共 %d 条（库内保留上限 %d 条，超出自动裁旧）\n", out.Total, 20000)
 	return 0
+}
+
+// multiFlag 收集可重复给出的 flag（-row 有时不止一条）。
+type multiFlag []string
+
+func (m *multiFlag) String() string { return strings.Join(*m, "; ") }
+func (m *multiFlag) Set(v string) error {
+	*m = append(*m, v)
+	return nil
+}
+
+// buildPolicy 把命令行写法转成 /v2/keys 的 policy 结构。
+//
+//	-row "orders.tenant=acme,acme-sg"      → rows: [{table:orders, column:tenant, values:[acme,acme-sg]}]
+//	-deny-col "orders.card_no,orders.phone" → cols: [{table:orders, columns:[card_no,phone]}]
+//
+// 解析失败一律报错退出：悄悄丢掉一条策略，等于给了比预期更大的权限。
+func buildPolicy(rows, cols multiFlag) (map[string]any, error) {
+	pol := map[string]any{}
+	if len(rows) > 0 {
+		arr := make([]map[string]any, 0, len(rows))
+		for _, raw := range rows {
+			spec := strings.TrimSpace(raw)
+			eq := strings.Index(spec, "=")
+			if eq <= 0 {
+				return nil, fmt.Errorf("缺少 = 或值：%q（应为 表.列=值1,值2）", raw)
+			}
+			left, right := spec[:eq], spec[eq+1:]
+			table, column, ok := strings.Cut(left, ".")
+			if !ok || table == "" || column == "" {
+				return nil, fmt.Errorf("列要写成 表.列：%q", left)
+			}
+			var vals []string
+			for _, v := range strings.Split(right, ",") {
+				if v = strings.TrimSpace(v); v != "" {
+					vals = append(vals, v)
+				}
+			}
+			if len(vals) == 0 {
+				return nil, fmt.Errorf("至少要给一个值：%q", raw)
+			}
+			arr = append(arr, map[string]any{
+				"table": strings.ToLower(strings.TrimSpace(table)),
+				"column": strings.TrimSpace(column),
+				"values": vals,
+			})
+		}
+		pol["rows"] = arr
+	}
+	if len(cols) > 0 {
+		byTable := map[string][]string{}
+		var order []string
+		for _, raw := range cols {
+			for _, one := range strings.Split(raw, ",") {
+				one = strings.TrimSpace(one)
+				if one == "" {
+					continue
+				}
+				table, column, ok := strings.Cut(one, ".")
+				if !ok || table == "" || column == "" {
+					return nil, fmt.Errorf("列要写成 表.列：%q", one)
+				}
+				table = strings.ToLower(strings.TrimSpace(table))
+				if _, seen := byTable[table]; !seen {
+					order = append(order, table)
+				}
+				byTable[table] = append(byTable[table], strings.TrimSpace(column))
+			}
+		}
+		arr := make([]map[string]any, 0, len(order))
+		for _, t := range order {
+			arr = append(arr, map[string]any{"table": t, "columns": byTable[t]})
+		}
+		pol["cols"] = arr
+	}
+	if len(pol) == 0 {
+		return nil, nil
+	}
+	return pol, nil
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"crypto/rand"
 	"flag"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/caidiekeji/LIDB/internal/api2"
+	"github.com/caidiekeji/LIDB/internal/arc"
 	"github.com/caidiekeji/LIDB/internal/cluster"
 	"github.com/caidiekeji/LIDB/internal/engine"
 	"github.com/caidiekeji/LIDB/internal/shard"
@@ -68,6 +70,13 @@ func main() {
 	tlsCert := flag.String("tls-cert", envOr("LIDB_TLS_CERT", ""), "PEM certificate file; with -tls-key the listener serves HTTPS only")
 	tlsKey := flag.String("tls-key", envOr("LIDB_TLS_KEY", ""), "PEM private key file; must be given together with -tls-cert")
 	metricsPublic := flag.Bool("metrics-public", envBool("LIDB_METRICS_PUBLIC", false), "serve /v2/metrics without an API key (default off: metrics need a read key)")
+	encKeyFile := flag.String("enc-key-file", envOr("LIDB_ENC_KEY_FILE", ""), "32-byte (or 64-hex) key file; encrypts SST/WAL/vector segments at rest")
+	auditKeyFile := flag.String("audit-key-file", envOr("LIDB_AUDIT_KEY_FILE", ""), "HMAC key for the tamper-evident audit chain (32 bytes / 64 hex, keep it outside the data dir)")
+	auditMirror := flag.String("audit-mirror", envOr("LIDB_AUDIT_MIRROR", ""), "append-only file that mirrors every audit record (kept outside the data dir)")
+	ratePerSec := flag.Float64("rate-limit", envFloat("LIDB_RATE_LIMIT", 0), "per-key requests per second (0 = disabled; enable this in production)")
+	rateBurst := flag.Int("rate-burst", envInt("LIDB_RATE_BURST", 0), "per-key burst capacity (0 = 2x rate-limit)")
+	globalPerSec := flag.Float64("rate-limit-global", envFloat("LIDB_RATE_LIMIT_GLOBAL", 0), "process-wide requests per second (0 = 20x per-key)")
+	encryptDir := flag.Bool("encrypt", false, "offline: migrate the data dir to encrypted-at-rest with -enc-key-file, then exit (stop the server first)")
 	flag.Parse()
 	if *showVersion {
 		fmt.Printf("LIDB %s %s/%s (%s)\n", version(), runtime.GOOS, runtime.GOARCH, runtime.Version())
@@ -96,14 +105,48 @@ func main() {
 		}
 	})
 
+	// 静态加密的密钥只从文件/环境变量来，不接受命令行明文：命令行会进 ps 与 shell history。
+	var encKey []byte
+	if *encKeyFile != "" {
+		k, err := arc.LoadKeyFile(*encKeyFile)
+		if err != nil {
+			log.Fatalf("enc key: %v", err)
+		}
+		encKey = k
+	}
+	if *encryptDir {
+		if encKey == nil {
+			log.Fatalf("-encrypt requires -enc-key-file (the key must exist before migration)")
+		}
+		// 离线迁移必须在服务停止时进行：确认没人监听同一目录没有可靠办法，
+		// 所以这里只做一件事——把库文件转成密文，然后退出。
+		rep, err := engine.MigrateEncrypt(*dir, encKey)
+		if err != nil {
+			log.Fatalf("加密迁移失败（数据未丢失，修复后可重跑）：%v", err)
+		}
+		log.Printf("加密迁移完成：%s", rep)
+		return
+	}
+
+	var auditKey []byte
+	if *auditKeyFile != "" {
+		k, err := arc.LoadKeyFile(*auditKeyFile)
+		if err != nil {
+			log.Fatalf("audit key: %v", err)
+		}
+		auditKey = k
+	}
+
 	engOpts := engine.Options{
 		Dir:                *dir,
+		AuditKey:           auditKey,
 		NodeID:             *nodeID,
 		SyncWrites:         os.Getenv("LIDB_FSYNC") == "1",
 		BlockCacheSize:     *cacheMB << 20,
 		CompactBytesPerSec: *compactMBps << 20,
 		TTLSweepInterval:   *ttlSweep,
 		VecSegSize:         *vecSeg,
+		EncryptionKey:      encKey,
 	}
 
 	// 单库与分片共用同一套接口层：Store 接口让 api2 不需要知道有没有分片。
@@ -203,7 +246,52 @@ func main() {
 		log.Printf("SQL enabled on %s: POST /v2/sql (API key auth)", *addr)
 	}
 
+	// 审计镜像：库外 append-only 文件。库被清空时它还在，这是「改库即改审计」的唯一破法。
+	if *auditMirror != "" {
+		mf, err := os.OpenFile(*auditMirror, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			log.Fatalf("audit mirror: %v", err)
+		}
+		defer mf.Close()
+		setSink := func(fn func(engine.AuditEntry)) {
+			if s, ok := store.(interface{ SetAuditSink(func(engine.AuditEntry)) }); ok {
+				s.SetAuditSink(fn)
+			} else {
+				// 拿不到入口就别假装挂上了：镜像静默失效比没有镜像更危险。
+				log.Fatalf("audit mirror: store %T does not support an audit sink", store)
+			}
+		}
+		setSink(func(en engine.AuditEntry) {
+			line, err := json.Marshal(en)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "lidb: audit mirror encode failed: %v\n", err)
+				return
+			}
+			if _, err := mf.Write(append(line, '\n')); err != nil {
+				fmt.Fprintf(os.Stderr, "lidb: audit mirror write failed: %v\n", err)
+				return
+			}
+			_ = mf.Sync() // 审计镜像不 fsync 就等于「可能少一条」，而少的那条永远是关键的那条
+		})
+		log.Printf("audit mirror: %s", *auditMirror)
+	}
+
 	app := api2.New(store).WithCluster(coord).WithMetricsPublic(*metricsPublic)
+	if *ratePerSec > 0 {
+		burst := *rateBurst
+		if burst <= 0 {
+			burst = int(*ratePerSec * 2)
+		}
+		gps := *globalPerSec
+		if gps <= 0 {
+			gps = *ratePerSec * 20
+		}
+		app = app.WithRateLimit(api2.RateLimitConfig{
+			PerKeyPerSec: *ratePerSec, PerKeyBurst: burst,
+			GlobalPerSec: gps, GlobalBurst: int(gps * 2),
+		})
+		log.Printf("rate limit: %v req/s per key (burst %d), %v req/s global", *ratePerSec, burst, gps)
+	}
 	if sqlDB != nil {
 		app = app.WithSQL(sqlDB) // POST /v2/sql：不装驱动也能跑 SQL 的自家通道
 	}
@@ -326,6 +414,15 @@ func envBool(k string, def bool) bool {
 func envInt(k string, def int) int {
 	if v := os.Getenv(k); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+func envFloat(k string, def float64) float64 {
+	if v := os.Getenv(k); v != "" {
+		if n, err := strconv.ParseFloat(v, 64); err == nil {
 			return n
 		}
 	}

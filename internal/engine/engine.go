@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/caidiekeji/LIDB/internal/arc"
+	"github.com/caidiekeji/LIDB/internal/policy"
 )
 
 // 键空间布局。所有键都以单字符类型前缀开头，避免不同对象互相踩踏。
@@ -79,6 +80,15 @@ type Engine struct {
 	// nodeID 是集群模式下的本节点身份；为空表示单机（不写合并水位）。
 	nodeID string
 
+	// encKey 是静态加密密钥（nil 表示不加密）；打开向量集合时要一起传下去。
+	encKey []byte
+
+	// 审计链：auditMu 串行化「读链尾→算 MAC→写库」，auditKey 是 HMAC 密钥。
+	auditMu   sync.Mutex
+	auditKey  []byte
+	auditLast string
+	auditSink func(AuditEntry)
+
 	// vecSegSize 是向量活跃段封盘阈值的默认值（来自引擎配置），集合级 Options 可覆盖。
 	vecSegSize int
 
@@ -120,6 +130,12 @@ type Options struct {
 	VecSegSize int
 	// NodeID 是集群模式下的节点身份：非空时本地写会记合并水位（见 merge.go）。
 	NodeID string
+	// AuditKey 是审计链的 HMAC 密钥（库外提供）。为空时用纯哈希链，
+	// 仍能发现未重算的篡改，但挡不住有写权限的人整链重算。
+	AuditKey []byte
+	// EncryptionKey 非空时整个数据目录静态加密（32 字节）：
+	// SST/WAL/向量段全部密文落盘。启用后明文目录会拒绝启动，需先 `lidb -encrypt`。
+	EncryptionKey []byte
 }
 
 func (o Options) arcOptions() arc.Options {
@@ -134,6 +150,7 @@ func (o Options) arcOptions() arc.Options {
 		LevelSize:          o.LevelSize,
 		BlockCacheSize:     o.BlockCacheSize,
 		CompactBytesPerSec: o.CompactBytesPerSec,
+		EncryptionKey:      o.EncryptionKey,
 	}
 }
 
@@ -151,6 +168,8 @@ func Open(opts Options) (*Engine, error) {
 	}
 	e := &Engine{
 		nodeID:     opts.NodeID,
+		encKey:     opts.EncryptionKey,
+		auditKey:   opts.AuditKey,
 		vecSegSize: opts.VecSegSize,
 		db:         db,
 		dir:        opts.Dir,
@@ -167,6 +186,9 @@ func Open(opts Options) (*Engine, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	// 恢复审计链尾：不恢复的话每次重启后新记录的 prev 都是空串，
+	// verify 会把「重启」当成「链被截断」。
+	e.loadAuditTail()
 	if opts.TTLSweepInterval > 0 {
 		e.sweepWG.Add(1)
 		go func() {
@@ -176,6 +198,9 @@ func Open(opts Options) (*Engine, error) {
 	}
 	return e, nil
 }
+
+// EncryptionEnabled 报告本实例是否启用了静态加密（只读诊断用）。
+func (e *Engine) EncryptionEnabled() bool { return len(e.encKey) > 0 }
 
 // Close 关闭引擎。可重复调用（测试与运维脚本会顺手关两次），第二次为空操作。
 func (e *Engine) Close() error {
@@ -677,7 +702,7 @@ func (e *Engine) CreateCollection(name string, dim int, metric string, opts Opti
 	}
 	vec, err := arc.OpenVecStore(arc.VecStoreOptions{
 		Dir: e.vecDir(name), Dim: dim, M: mOf(opts), EfConstruction: efOf(opts),
-		SegSize: e.segSizeOf(opts), Seed: 1,
+		SegSize: e.segSizeOf(opts), Seed: 1, EncryptionKey: e.encKey,
 	})
 	if err != nil {
 		return err
@@ -1009,7 +1034,7 @@ func (e *Engine) restoreCollection(name string, dim int, metric string, opts Opt
 	}
 	vec, err := arc.OpenVecStore(arc.VecStoreOptions{
 		Dir: e.vecDir(name), Dim: dim, M: mOf(opts), EfConstruction: efOf(opts),
-		SegSize: e.segSizeOf(opts), Seed: 1,
+		SegSize: e.segSizeOf(opts), Seed: 1, EncryptionKey: e.encKey,
 	})
 	if err != nil {
 		return nil, err
@@ -1055,14 +1080,18 @@ type KeyMeta struct {
 	MustChange bool   `json:"must_change,omitempty"`
 
 	// Tables 是这把 Key 允许碰的表白名单（小写）；空表示全库。
-	// 为什么按表而不是按行：行级策略要在执行器里逐行判定，本子集没有会话变量
-	// 也没有主客体抽象，硬做会变成「看起来有权限其实拦不住」；表级是能真正
-	// 落地的边界，越权访问表在解析后、执行前就被挡掉。
+	// 表级边界在解析后、执行前挡掉；行级/列级再看 Policy。
 	Tables []string `json:"tables,omitempty"`
+	// Policy 是行级（等值）与列级（拒绝）策略，在 SQL 执行器的 Store 层生效
+	// （见 sqlcore.PolicyStore）。集合名与表名共用 Tables 白名单。
+	Policy policy.Policy `json:"policy,omitempty"`
 	// AllowDDL 表示允许建表/删表/改表/建索引。默认只给 admin：
 	// 一个 write Key 能 DROP TABLE 等于它能毁掉整个库。
 	AllowDDL bool `json:"allow_ddl,omitempty"`
 }
+
+// PolicyEmpty 报告这把 Key 是否没有任何行/列策略。
+func (m KeyMeta) PolicyEmpty() bool { return m.Policy.Empty() }
 
 // AllowsTable 判断这把 Key 是否可访问表 t（空白名单=全库）。
 func (m KeyMeta) AllowsTable(t string) bool {
@@ -1105,6 +1134,7 @@ type KeySpec struct {
 	Tables   []string      // 空 = 全库
 	AllowDDL bool          // 仅对非 admin 作用域有意义
 	TTL      time.Duration // 0 = 永不过期（会话 Key 由 IssueSessionKey 管）
+	Policy   policy.Policy // 行级/列级策略（空 = 不限制）
 }
 
 // normalizeTables 统一表名大小写并去重，避免 "Orders" 与 "orders" 绕过白名单。
@@ -1120,6 +1150,40 @@ func normalizeTables(in []string) []string {
 		out = append(out, t)
 	}
 	sort.Strings(out)
+	return out
+}
+
+// normalizePolicy 统一策略里的表名与列名大小写（与白名单同口径），
+// 并清掉空规则：一条「列名为空」的规则会让整张表对所有行都不匹配，
+// 那种"意外全禁"不是调用方想要的。
+func normalizePolicy(p policy.Policy, tables []string) policy.Policy {
+	var out policy.Policy
+	for _, r := range p.Rows {
+		t := strings.ToLower(strings.TrimSpace(r.Table))
+		c := strings.TrimSpace(r.Column)
+		if t == "" || c == "" || len(r.Values) == 0 {
+			continue
+		}
+		vals := make([]string, 0, len(r.Values))
+		for _, v := range r.Values {
+			vals = append(vals, v)
+		}
+		out.Rows = append(out.Rows, policy.RowRule{Table: t, Column: c, Values: vals})
+	}
+	for _, cr := range p.Cols {
+		t := strings.ToLower(strings.TrimSpace(cr.Table))
+		var cols []string
+		for _, c := range cr.Columns {
+			if c = strings.TrimSpace(c); c != "" {
+				cols = append(cols, c)
+			}
+		}
+		if t == "" || len(cols) == 0 {
+			continue
+		}
+		out.Cols = append(out.Cols, policy.ColRule{Table: t, Columns: cols})
+	}
+	_ = tables
 	return out
 }
 
@@ -1146,6 +1210,7 @@ func (e *Engine) IssueKeyEx(sp KeySpec) (string, error) {
 	meta := KeyMeta{
 		Name: sp.Name, Scope: scope, Created: e.db.LastTs(),
 		Tables: normalizeTables(sp.Tables), AllowDDL: sp.AllowDDL || scope == ScopeAdmin,
+		Policy: normalizePolicy(sp.Policy, sp.Tables),
 	}
 	if sp.TTL > 0 {
 		meta.Expires = uint64(time.Now().Add(sp.TTL).Unix())

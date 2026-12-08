@@ -6,10 +6,14 @@ package api2
 // 语义。不带 session 的请求仍然是一条语句一个自动事务——不会假装开了事务。
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/caidiekeji/LIDB/internal/policy"
 	"github.com/caidiekeji/LIDB/internal/sqlcore"
 )
 
@@ -22,13 +26,18 @@ type sqlSession struct {
 	mu   sync.Mutex
 	ss   *sqlcore.Session
 	last time.Time
+	// pol 是该会话绑定的行/列策略指纹；非空时会话用自己的 DB（策略包在 Store 外面），
+	// 而不是共享 a.sql——否则同一个 session id 被另一把 Key 复用时，事务状态会跨权限串。
+	pol string
+	db  *sqlcore.DB
 }
 
 type sessionPool struct {
-	mu  sync.Mutex
-	m   map[string]*sqlSession
-	db  *sqlcore.DB
-	now func() time.Time
+	mu   sync.Mutex
+	m    map[string]*sqlSession
+	db   *sqlcore.DB
+	base sqlcore.Store // 策略会话从这层重新包，而不是复用已包过的 Store
+	now  func() time.Time
 }
 
 func newSessionPool() *sessionPool {
@@ -77,18 +86,55 @@ func (p *sessionPool) acquire(id string) *sqlSession {
 func (p *sessionPool) bindDB(db *sqlcore.DB) {
 	p.mu.Lock()
 	p.db = db
+	if db != nil {
+		p.base = db.Store()
+	}
 	p.mu.Unlock()
 }
 
-// open 在持锁状态下拿到（必要时创建）真实会话。
-func (p *sessionPool) open(s *sqlSession) *sqlcore.Session {
+// baseStore 返回未包策略的原始 Store（策略会话在它外面再包一层）。
+func (p *sessionPool) baseStore() sqlcore.Store {
 	p.mu.Lock()
-	db := p.db
-	p.mu.Unlock()
-	if s.ss == nil && db != nil {
-		s.ss = db.Session()
+	defer p.mu.Unlock()
+	return p.base
+}
+
+// open 在持锁状态下拿到（必要时创建）真实会话。
+// pol 非空时用「策略包着的 Store」新建一个专属 DB，避免与共享会话互相污染。
+func (p *sessionPool) open(s *sqlSession, pol *policy.Policy) *sqlcore.Session {
+	if s.ss != nil {
+		return s.ss
 	}
+	var db *sqlcore.DB
+	if pol != nil && !pol.Empty() {
+		base := p.baseStore()
+		if base == nil {
+			return nil
+		}
+		db = sqlcore.New(sqlcore.NewPolicyStore(base, *pol))
+	} else {
+		p.mu.Lock()
+		db = p.db
+		p.mu.Unlock()
+	}
+	if db == nil {
+		return nil
+	}
+	s.ss = db.Session()
 	return s.ss
+}
+
+// policyTag 是策略的短指纹：不同策略必须落到不同会话，否则事务状态会跨权限串。
+func policyTag(p policy.Policy) string {
+	if p.Empty() {
+		return ""
+	}
+	b, err := json.Marshal(p)
+	if err != nil {
+		return "pol"
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:4])
 }
 
 // sessionID 只做基本规整：长度限制 + 去空白，避免把任意字符串当 key。

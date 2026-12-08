@@ -112,7 +112,7 @@ func TestLZDecodeRejects(t *testing.T) {
 func TestBlockUsesLZAndStillReadsFlate(t *testing.T) {
 	raw := bytes.Repeat([]byte(`{"k":"v","body":"重复"}`), 200)
 	path := t.TempDir() + "/lz.sst"
-	w, err := newSSTWriter(path)
+	w, err := newSSTWriter(path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestBlockUsesLZAndStillReadsFlate(t *testing.T) {
 	}
 	old := append([]byte{blockFlate}, appendUvarint(nil, uint64(len(raw)))...)
 	old = append(old, zbuf.Bytes()...)
-	got, err := decodeBlock(old)
+	got, err := decodeBlock(old, nil, 0, 0)
 	if err != nil {
 		t.Fatalf("老 flate 块读不了: %v", err)
 	}

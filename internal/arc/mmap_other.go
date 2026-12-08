@@ -16,4 +16,11 @@ func mapFile(f *os.File, size int) ([]byte, error) {
 	return buf, nil
 }
 
+func anonMap(size int) ([]byte, error) {
+	if size == 0 {
+		return nil, nil
+	}
+	return make([]byte, size), nil
+}
+
 func unmapFile([]byte) error { return nil }

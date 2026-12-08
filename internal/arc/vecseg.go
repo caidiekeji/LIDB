@@ -28,7 +28,10 @@ import (
 // 为什么用定长邻接：段是只读的，随机访问必须 O(1)；变长邻接要额外的偏移表，
 // 而偏移表本身又是一份内存。定长把「节点号 → 邻接位置」变成一次乘法。
 const (
-	vecSegMagic  = "ARCVSG01"
+	vecSegMagic = "ARCVSG01" // 明文段
+	vecSegEnc   = "ARCVSG02" // 加密段：[64 字节明文头][整段密文]
+	// keyID 放在头的保留区（[40:48]），密钥不对时在 open 阶段就能报出来。
+	vecSegKeyOff = 40
 	vecSegHeader = 64
 )
 
@@ -50,13 +53,14 @@ type vecSeg struct {
 	adjOff  int
 	stride  int
 
-	tomb *tombSet
+	encrypted bool
+	tomb      *tombSet
 }
 
 func align4(n int) int { return (n + 3) &^ 3 }
 
 // writeVecSeg 把内存里的 HNSW 落成一个段文件（先写 tmp 再 rename）。
-func writeVecSeg(path string, h *HNSW) error {
+func writeVecSeg(path string, h *HNSW, c *cipherBox) error {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 
@@ -109,14 +113,25 @@ func writeVecSeg(path string, h *HNSW) error {
 			}
 		}
 	}
+	out := buf
+	if c != nil {
+		// 头部留明文（dim/count/entry 只是结构信息），但要参与 AAD：
+		// 改一个 count 就会让整段解密失败，不会解出「半段向量」。
+		copy(buf[0:8], vecSegEnc)
+		binary.LittleEndian.PutUint64(buf[vecSegKeyOff:], c.keyID)
+		ct := c.seal(buf[vecSegHeader:], buf[:vecSegHeader])
+		out = make([]byte, 0, vecSegHeader+len(ct))
+		out = append(out, buf[:vecSegHeader]...)
+		out = append(out, ct...)
+	}
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, buf, 0o644); err != nil {
+	if err := os.WriteFile(tmp, out, 0o644); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)
 }
 
-func openVecSeg(path string) (*vecSeg, error) {
+func openVecSeg(path string, c *cipherBox) (*vecSeg, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -130,17 +145,58 @@ func openVecSeg(path string) (*vecSeg, error) {
 		f.Close()
 		return nil, fmt.Errorf("vecseg: %s 太短", path)
 	}
-	data, err := mapFile(f, int(st.Size()))
-	if err != nil {
+	head := make([]byte, vecSegHeader)
+	if _, err := f.ReadAt(head, 0); err != nil {
 		f.Close()
 		return nil, err
 	}
-	if string(data[0:8]) != vecSegMagic {
-		unmapFile(data)
+	var data []byte
+	encrypted := string(head[0:8]) == vecSegEnc
+	switch {
+	case string(head[0:8]) == vecSegMagic:
+		if c != nil {
+			f.Close()
+			return nil, fmt.Errorf("%w: 向量段 %s 是明文", ErrEncryptionRequired, path)
+		}
+		data, err = mapFile(f, int(st.Size()))
+		if err != nil {
+			f.Close()
+			return nil, err
+		}
+	case encrypted:
+		// 加密段不能 mmap 直接读：数据区是密文，随机访问必须先有明文。
+		// 解密到匿名内存（不落盘、不进 Go 堆），代价是这段数据常驻，
+		// 换掉的是 mmap 的「页可回收」——这是一次明确的取舍，见 DECISIONS。
+		if c == nil {
+			f.Close()
+			return nil, fmt.Errorf("%w: 向量段 %s 已加密", ErrWrongKey, path)
+		}
+		if binary.LittleEndian.Uint64(head[vecSegKeyOff:]) != c.keyID {
+			f.Close()
+			return nil, fmt.Errorf("%w: 向量段 %s", ErrWrongKey, path)
+		}
+		ct := make([]byte, st.Size()-vecSegHeader)
+		if _, err := f.ReadAt(ct, vecSegHeader); err != nil {
+			f.Close()
+			return nil, err
+		}
+		plain, derr := c.open(ct, head)
+		if derr != nil {
+			f.Close()
+			return nil, fmt.Errorf("%s: %w", path, derr)
+		}
+		data, err = anonMap(vecSegHeader + len(plain))
+		if err != nil {
+			f.Close()
+			return nil, err
+		}
+		copy(data, head)
+		copy(data[vecSegHeader:], plain)
+	default:
 		f.Close()
 		return nil, fmt.Errorf("vecseg: %s 魔数不对", path)
 	}
-	g := &vecSeg{path: path, f: f, data: data}
+	g := &vecSeg{path: path, f: f, data: data, encrypted: encrypted}
 	g.dim = int(binary.LittleEndian.Uint32(data[8:]))
 	g.m = int(binary.LittleEndian.Uint32(data[12:]))
 	g.maxLvls = int(binary.LittleEndian.Uint32(data[16:]))
@@ -149,17 +205,15 @@ func openVecSeg(path string) (*vecSeg, error) {
 	g.maxLvl = int(int32(binary.LittleEndian.Uint32(data[32:])))
 	g.m0 = 2 * g.m
 	if g.m <= 0 || g.dim <= 0 || g.maxLvls <= 0 {
-		unmapFile(data)
-		f.Close()
+		g.close()
 		return nil, fmt.Errorf("vecseg: %s 头部非法", path)
 	}
 	g.vecOff = vecSegHeader
 	g.metaOff = align4(g.vecOff + g.count*g.dim*4)
 	g.adjOff = align4(g.metaOff + g.count*2)
 	g.stride = (g.m0 + (g.maxLvls-1)*g.m) * 4
-	if int(st.Size()) < g.adjOff+g.count*g.stride {
-		unmapFile(data)
-		f.Close()
+	if len(data) < g.adjOff+g.count*g.stride {
+		g.close()
 		return nil, fmt.Errorf("vecseg: %s 长度不足（%d 字节）", path, st.Size())
 	}
 	g.tomb = newTombSet(g.count)

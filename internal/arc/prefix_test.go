@@ -9,7 +9,7 @@ import (
 func TestPrefixCompressionRatio(t *testing.T) {
 	dir := t.TempDir()
 	path := dir + "/p.sst"
-	w, err := newSSTWriter(path)
+	w, err := newSSTWriter(path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -291,7 +291,7 @@ curl -s -X POST http://127.0.0.1:9712/v2/sql -H "Authorization: Bearer $KEY" -H 
 | 默认值的回填 | `ALTER ADD COLUMN … DEFAULT x` 会重写存量行；表很大时这是一次全表写，心里要有数 |
 | 凭据 | 只有 API Key 一套（read / write / admin 三种作用域），SQL 与数据面共用 |
 
-验收脚本：`scripts/sqlcheck/httpcheck.py`（只用标准库，147 项，含只读 Key 与表级 Key 的权限边界、CTE/递归 CTE/UNION/
+验收脚本：`scripts/sqlcheck/httpcheck.py`（只用标准库，163 项，含只读 Key/表级 Key/行级策略的权限边界、审计链校验、CTE/递归 CTE/UNION/
 窗口帧/外键级联/ALTER/会话事务/隔离级别）。
 
 ## 分片
@@ -385,14 +385,17 @@ lidbctl audit -limit 50        # 谁改了什么、谁被拒了
 | 表级白名单 + DDL 独立授权 | 有；SQL 按语法树收集表名，子查询/CTE/JOIN/`INSERT…SELECT` 都覆盖 |
 | 外键级联不越权 | 有；`delete`/`update` 会校验级联闭包 |
 | Key 可列可吊销 | 有；只存 sha256 摘要，按指纹吊销 |
-| 审计 | 有；2 万条上限，超限裁旧；写失败打 stderr |
+| 审计 | 有；2 万条上限，超限裁旧；写失败打 stderr；HMAC 链防篡改 |
 | 登录退避 | 有；落盘，重启不清零 |
 | 密码策略 | 有；最短 10 位、禁弱口令、禁含用户名、禁连续序列 |
 | 安全响应头 | 有；`nosniff` / `DENY` / `no-referrer` / 接口 `no-store` / 控制台 CSP |
-| 数据与备份静态加密 | **没有**；用 LUKS / BitLocker / 云盘加密 |
-| 行级/列级权限 | **没有**；只有表级。需要行级隔离就拆表或拆库 |
-| 抗篡改审计 | **没有**；拿到磁盘/root 就能改。要合规请同时复制到外部 SIEM |
-| 请求限流 / WAF | **没有**；除登录退避外放在反代做 |
+| 静态加密 | 有；`-enc-key-file` 让 SST 块/索引/布隆、WAL、MANIFEST、向量段全变密文（AES-256-GCM，块级 AAD 防搬移）；旧库要 `lidb -encrypt` 离线迁移 |
+| 行级 / 列级权限 | 有；Key 上带 `row`（等值）与 `deny-col` 策略，落在 SQL 执行器的 Store 层，JOIN/子查询/聚合/UPDATE 全部受限 |
+| 向量集合隔离 | 有；集合名与表名共用 `-tables` 白名单（含列表过滤与创建校验） |
+| 抗篡改审计 | 有；每条记录带 `prev`/`mac` 的 HMAC 链，`GET /v2/audit/verify` 指出第一处断裂；可选 `-audit-mirror` 库外 append-only 镜像 |
+| 请求限流 | 有；令牌桶 per-key + 全局，超限 429 + `Retry-After`（默认关闭，`-rate-limit` 打开） |
+| WAF | **没有**；放在反代做（限流已在进程内解决，规则类拦截仍需 WAF） |
+| 密钥轮换 | **没有**；换密钥 = 再跑一次离线迁移 |
 
 细节与「Key 泄露怎么办」的处置流程见 `USAGE.md` 的「1.10 安全」。
 

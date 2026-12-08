@@ -16,6 +16,7 @@ import (
 	"github.com/caidiekeji/LIDB/internal/arc"
 	"github.com/caidiekeji/LIDB/internal/cluster"
 	"github.com/caidiekeji/LIDB/internal/engine"
+	"github.com/caidiekeji/LIDB/internal/policy"
 	"github.com/caidiekeji/LIDB/internal/shard"
 	"github.com/caidiekeji/LIDB/internal/sqlcore"
 )
@@ -51,6 +52,7 @@ type Store interface {
 	Audit(en engine.AuditEntry) error
 	ListAudit(limit int, since uint64) ([]engine.AuditEntry, error)
 	AuditCount() (int, error)
+	VerifyAudit() (engine.AuditVerifyReport, error)
 	LoginLocked(key string) time.Duration
 	LoginFail(key string) time.Duration
 	LoginOK(key string)
@@ -104,6 +106,10 @@ type App struct {
 	// metricsPublic 决定 /v2/metrics 是否免鉴权。默认 false：指标里有表数量、
 	// QPS、错误率、逐路由延迟，够攻击者做一轮侦察，没有理由裸奔。
 	metricsPublic bool
+
+	// rl 非空时开启令牌桶限流（per-key + 全局）；rls 是被拒请求计数。
+	rl  *limiter
+	rls atomic.Uint64
 }
 
 // routeLatency 记录单条路由的请求数、总耗时与最坏耗时，
@@ -117,6 +123,7 @@ type routeLatency struct {
 func New(e Store) *App {
 	return &App{eng: e, lat: make(map[string]*routeLatency)}
 }
+
 
 // WithCluster 挂上选主协调器。nil 表示单机模式：不栅栏、不暴露集群端点。
 func (a *App) WithCluster(c *cluster.Coordinator) *App {
@@ -145,6 +152,7 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("POST /v2/keys", a.auth(engine.ScopeAdmin, a.fence(a.issueKey)))
 	mux.HandleFunc("DELETE /v2/keys/{fingerprint}", a.auth(engine.ScopeAdmin, a.fence(a.revokeKey)))
 	mux.HandleFunc("GET /v2/audit", a.auth(engine.ScopeAdmin, a.listAudit))
+	mux.HandleFunc("GET /v2/audit/verify", a.auth(engine.ScopeAdmin, a.verifyAudit))
 	mux.HandleFunc("GET /v2/locks", a.auth(engine.ScopeAdmin, a.listLocks))
 
 	mux.HandleFunc("PUT /v2/tables/{table}/records/{id}", a.auth(engine.ScopeWrite, a.fence(a.putRecord)))
@@ -181,7 +189,12 @@ func (a *App) Routes() http.Handler {
 		mux.HandleFunc("GET /v2/cluster/status", a.clusterStatus)
 		mux.HandleFunc("POST /v2/merge", a.auth(engine.ScopeAdmin, a.mergeChanges))
 	}
-	return a.count(securityHeaders(mux))
+	// 顺序：限流最外层（拒绝时不花鉴权与审计开销）→ 安全头 → 计数。
+	h := a.count(securityHeaders(mux))
+	if a.rl != nil {
+		h = a.rateLimit(h)
+	}
+	return h
 }
 
 // metricsRoute 按开关决定 /v2/metrics 要不要 Key。
@@ -236,6 +249,12 @@ func fail(w http.ResponseWriter, err error) {
 		code, kind = http.StatusNotFound, "not_found"
 	case errors.Is(err, engine.ErrConflict):
 		code, kind = http.StatusConflict, "conflict"
+	case errors.Is(err, policy.ErrForbidden):
+		// 行/列策略拒绝必须是 403：500 会让调用方以为是服务故障并重试，
+		// 而重试永远不会成功。
+		code, kind = http.StatusForbidden, "forbidden"
+	case errors.Is(err, sqlcore.ErrForbidden):
+		code, kind = http.StatusForbidden, "forbidden"
 	}
 	writeJSON(w, code, map[string]any{"error": map[string]string{"code": kind, "message": err.Error()}})
 }
@@ -349,6 +368,14 @@ func (a *App) putRecord(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	// 行策略在写入时判定：不允许把行写到策略范围外（否则 UPDATE 一次就能搬走一整行）。
+	if meta, ok := metaOf(r); ok && !meta.PolicyEmpty() {
+		if err := meta.Policy.CheckWrite(table, id, json.RawMessage(body)); err != nil {
+			a.errs.Add(1)
+			fail(w, err)
+			return
+		}
+	}
 	ttl, err := queryInt(r, "ttl")
 	if err != nil {
 		fail(w, err)
@@ -370,10 +397,20 @@ func (a *App) putRecord(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) getRecord(w http.ResponseWriter, r *http.Request) {
-	doc, ts, err := a.eng.GetRecord(r.PathValue("table"), r.PathValue("id"))
+	table := r.PathValue("table")
+	doc, ts, err := a.eng.GetRecord(table, r.PathValue("id"))
 	if err != nil {
 		fail(w, err)
 		return
+	}
+	// 不在策略内的行按「不存在」返回：404 而不是 403，后者等于确认这行存在。
+	if meta, ok := metaOf(r); ok && !meta.PolicyEmpty() {
+		if !meta.Policy.AllowsRow(table, doc) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]string{
+				"code": "not_found", "message": "record not found"}})
+			return
+		}
+		doc = meta.Policy.Strip(table, doc)
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("X-Arc-Ts", strconv.FormatUint(ts, 10))
@@ -382,12 +419,22 @@ func (a *App) getRecord(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) deleteRecord(w http.ResponseWriter, r *http.Request) {
+	table, id := r.PathValue("table"), r.PathValue("id")
 	expect, err := expectOf(r)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	ts, err := a.eng.DeleteRecordEx(r.PathValue("table"), r.PathValue("id"), expect)
+	// 删之前先确认这行归自己：否则知道 id 就能删掉别人策略范围内的行。
+	if meta, ok := metaOf(r); ok && !meta.PolicyEmpty() {
+		doc, _, gerr := a.eng.GetRecord(table, id)
+		if gerr != nil || !meta.Policy.AllowsRow(table, doc) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]string{
+				"code": "not_found", "message": "record not found"}})
+			return
+		}
+	}
+	ts, err := a.eng.DeleteRecordEx(table, id, expect)
 	if err != nil {
 		a.errs.Add(1)
 		fail(w, err)
@@ -460,6 +507,14 @@ func pageJSON(w http.ResponseWriter, p engine.Page) {
 }
 
 func (a *App) listRecords(w http.ResponseWriter, r *http.Request) {
+	// 行策略下的列表分页无法保证「每页都满、游标仍连续」：过滤掉的行会变成空档。
+	// 与其给一个看起来正常、实际漏行的列表，不如明确让这类 Key 走 SQL（SQL 的策略是精确的）。
+	if meta, ok := metaOf(r); ok && !meta.PolicyEmpty() {
+		a.deny(w, r, http.StatusForbidden, "policy_requires_sql",
+			"this key has row/column policies: use POST /v2/sql (SELECT ... FROM "+r.PathValue("table")+
+				") instead of the record list endpoint", "sql.denied")
+		return
+	}
 	limit := 100
 	if v := r.URL.Query().Get("limit"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 1000 {
@@ -552,6 +607,11 @@ type batchRequest struct {
 }
 
 func (a *App) batchRecords(w http.ResponseWriter, r *http.Request) {
+	if meta, ok := metaOf(r); ok && !meta.PolicyEmpty() {
+		a.deny(w, r, http.StatusForbidden, "policy_requires_sql",
+			"this key has row/column policies: use SQL statements so every row can be checked against the policy", "sql.denied")
+		return
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
 	if err != nil {
 		fail(w, err)
@@ -617,6 +677,11 @@ func (a *App) setSortKeys(w http.ResponseWriter, r *http.Request) {
 // deleteRange 删除一段 id 前缀：DELETE /v2/tables/{t}/records?prefix=u-&limit=100。
 // 空前缀等于清空整表，必须显式带 all=1 —— 误删整表的代价太大，不做「省略即全删」的推断。
 func (a *App) deleteRange(w http.ResponseWriter, r *http.Request) {
+	if meta, ok := metaOf(r); ok && !meta.PolicyEmpty() {
+		a.deny(w, r, http.StatusForbidden, "policy_requires_sql",
+			"this key has row/column policies: bulk delete by id prefix cannot be checked row by row; use SQL DELETE with a condition", "sql.denied")
+		return
+	}
 	q := r.URL.Query()
 	prefix := q.Get("prefix")
 	table := r.PathValue("table")
@@ -713,6 +778,13 @@ func (a *App) createCollection(w http.ResponseWriter, r *http.Request) {
 		fail(w, fmt.Errorf("%w: bad json: %v", engine.ErrInvalid, err))
 		return
 	}
+	// 建集合也要过白名单：否则一把表级 Key 可以先建一个自己名字的集合，
+	// 再从 /v2/collections/{name} 把整库向量搬进去（写入越多，这份「白名单」越像装饰）。
+	if meta, ok := metaOf(r); ok && !meta.AllowsTable(body.Name) {
+		a.deny(w, r, http.StatusForbidden, "collection_forbidden",
+			"this key is not allowed to create collection "+body.Name, "sql.denied")
+		return
+	}
 	if err := a.eng.CreateCollection(body.Name, body.Dim, body.Metric, engine.Options{}); err != nil {
 		a.errs.Add(1)
 		fail(w, err)
@@ -735,8 +807,21 @@ func (a *App) deleteCollection(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"name": name, "deleted": true})
 }
 
-func (a *App) listCollections(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"collections": a.eng.Collections()})
+func (a *App) listCollections(w http.ResponseWriter, r *http.Request) {
+	all := a.eng.Collections()
+	// 表级 Key 只该看见自己的集合：列表本身就是一份「库里有啥」的清单，
+	// 不筛等于把白名单绕过去（虽然读不到内容，但名字也会泄漏业务结构）。
+	meta, restricted := metaOf(r)
+	if restricted && len(meta.Tables) > 0 {
+		kept := make([]engine.CollectionInfo, 0, len(all))
+		for _, c := range all {
+			if meta.AllowsTable(c.Name) {
+				kept = append(kept, c)
+			}
+		}
+		all = kept
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"collections": all})
 }
 
 func (a *App) upsertVector(w http.ResponseWriter, r *http.Request) {

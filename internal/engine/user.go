@@ -454,6 +454,10 @@ type KeyEntry struct {
 	AllowDDL    bool     `json:"allow_ddl,omitempty"`
 	Expired     bool     `json:"expired,omitempty"`
 	Session     bool     `json:"session,omitempty"` // 账户登录换来的 token
+	// PolicyRows / PolicyCols 是行/列策略的规则条数（0 表示不限制）。
+	// 列表里给计数而不是完整规则：运维只需要看「这把 Key 是不是被收窄了」。
+	PolicyRows int `json:"policy_rows,omitempty"`
+	PolicyCols int `json:"policy_cols,omitempty"`
 }
 
 // KeyFingerprint 是 sha256 摘要的前 12 位十六进制（48 bit）：
@@ -487,6 +491,7 @@ func (e *Engine) ListKeys() ([]KeyEntry, error) {
 			Tables: m.Tables, AllowDDL: m.CanDDL(),
 			Expired: m.Expires > 0 && now > int64(m.Expires),
 			Session: m.Owner != "",
+			PolicyRows: len(m.Policy.Rows), PolicyCols: len(m.Policy.Cols),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -532,6 +537,7 @@ func (e *Engine) RevokeKeyByFingerprint(fp string) (KeyEntry, error) {
 	entry := KeyEntry{
 		Fingerprint: KeyFingerprint(h), Name: m.Name, Scope: m.Scope, Created: m.Created,
 		Expires: m.Expires, Owner: m.Owner, Tables: m.Tables, AllowDDL: m.CanDDL(), Session: m.Owner != "",
+		PolicyRows: len(m.Policy.Rows), PolicyCols: len(m.Policy.Cols),
 	}
 	if m.Owner != "" {
 		_, _ = e.db.Delete(sessPrefix + m.Owner + "|" + h)

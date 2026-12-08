@@ -14,7 +14,7 @@ import (
 func TestBlockCompressionRatio(t *testing.T) {
 	dir := t.TempDir()
 	path := dir + "/z.sst"
-	w, err := newSSTWriter(path)
+	w, err := newSSTWriter(path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +42,7 @@ func TestBlockCompressionRatio(t *testing.T) {
 	}
 
 	// 读回校验：所有键与值必须与写入一致。
-	r, err := openSST(path, newBlockCache(4<<20))
+	r, err := openSST(path, newBlockCache(4<<20), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestBlockCompressionRatio(t *testing.T) {
 func TestBlockCompressionFallback(t *testing.T) {
 	dir := t.TempDir()
 	path := dir + "/r.sst"
-	w, err := newSSTWriter(path)
+	w, err := newSSTWriter(path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestBlockCompressionFallback(t *testing.T) {
 func TestBlockCorruptionDetected(t *testing.T) {
 	dir := t.TempDir()
 	path := dir + "/c.sst"
-	w, err := newSSTWriter(path)
+	w, err := newSSTWriter(path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestBlockCorruptionDetected(t *testing.T) {
 	if _, err := w.finish(); err != nil {
 		t.Fatal(err)
 	}
-	r, err := openSST(path, newBlockCache(1<<20))
+	r, err := openSST(path, newBlockCache(1<<20), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,7 @@ func TestDecodeBlockRejects(t *testing.T) {
 	raw := []byte("hello")
 	rawBlock := append([]byte{blockRaw}, appendUvarint(nil, uint64(len(raw)))...)
 	rawBlock = append(rawBlock, raw...)
-	if got, err := decodeBlock(rawBlock); err != nil || !bytes.Equal(got, raw) {
+	if got, err := decodeBlock(rawBlock, nil, 0, 0); err != nil || !bytes.Equal(got, raw) {
 		t.Fatalf("raw 块解码失败: %v", err)
 	}
 	cases := map[string][]byte{
@@ -147,13 +147,13 @@ func TestDecodeBlockRejects(t *testing.T) {
 		"长度不符":   append(append([]byte{blockRaw}, appendUvarint(nil, 3)...), raw...),
 	}
 	for name, blk := range cases {
-		if _, err := decodeBlock(blk); err == nil {
+		if _, err := decodeBlock(blk, nil, 0, 0); err == nil {
 			t.Errorf("%s 应报错", name)
 		}
 	}
 	// rawLen 超上限必须拒绝，避免损坏数据触发巨量分配。
 	huge := append([]byte{blockFlate}, appendUvarint(nil, 128<<20)...)
-	if _, err := decodeBlock(huge); err == nil {
+	if _, err := decodeBlock(huge, nil, 0, 0); err == nil {
 		t.Error("超大 rawLen 应被拒绝")
 	}
 }

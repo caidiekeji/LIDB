@@ -58,3 +58,11 @@
 2026-08-12 推送到 github.com/caidiekeji/LIDB：module 路径即仓库路径（go install @v0.11.1 实测可用，含 goproxy.cn + sumdb 默认流程），Release 挂六平台包
 2026-12-09 web(demo): SQL 示例补 6 个入口（CTE / UNION / 关联子查询 / LAG+ROWS 帧 / FULL JOIN 双向补空 / EXPLAIN 连接顺序与代价），沿用既有 chip 与设计令牌，未新增组件
 2026-12-09 0.16.0 安全加固：TLS（-tls-cert/-tls-key 成对，单给退出）、Key 表级白名单与 DDL 独立授权、Key 列表/指纹吊销、审计（2 万条）、metrics 要 Key、登录退避落盘、密码最短 10 位、安全响应头；控制台密钥页加列表与吊销，沿用既有 table/kv-row/ghost，未新增组件与令牌
+2026-12-09 0.17.0 静态加密：新增 internal/arc/crypt.go（AES-256-GCM，每块随机 nonce，AAD 绑文件号+块偏移）；SST 块/索引/布隆加密（blockAES=3、metaAES=1、magic ARCSST04 + keyID）、WAL 换成 wal-*.enc（头部 ARCSWAL1+keyID，记录 AAD 用 WAL 号——这里踩过坑：用 numFromPath 只认 sst-*.sst 会对 WAL 返回 0，重启回放必失败，已加 TestEncryptedWALReplay）、MANIFEST 加密（ARCMNF01）、向量段整段加密（ARCVSG02，解密到匿名内存，放弃文件 mmap 的页可回收）
+2026-12-09 0.17.0 离线迁移：lidb -encrypt -enc-key-file 把明文库原地升级（重写 SST→切 MANIFEST→删旧文件→换加密 WAL，幂等可重跑），加密模式遇到明文文件拒绝启动；Engine.MigrateEncrypt 与 arc.MigrateEncrypt 两条入口，迁移会顺手重加密 idx/*.vec/seg-*.vseg
+2026-12-09 0.17.0 行/列权限：新增 internal/policy（Key 上的 rows 等值规则与 cols 拒绝规则）、internal/sqlcore/policy.go（PolicyStore 包在 Store 外：读过滤行+裁列、写校验行键与禁列、策略表禁 DeleteAll、分页过滤后继续翻页凑满）、sqlcore.ColumnRefs（列级拒绝靠语句里出现列名判定，保守但不漏）
+2026-12-09 0.17.0 策略的 HTTP 面：单条记录读写按策略精确判定（别人的行 404 不泄漏存在性、越界写 403），列表/范围删除/batch 对策略 Key 明确 403 要求走 SQL；sqlExec 把策略拒绝映射成 403（原来一律 400）；会话池按「session 名+策略指纹」隔离，避免跨权限共用事务
+2026-12-09 0.17.0 集合隔离：/v2/collections/{name} 与 SQL 表共用 -tables 白名单（doAuth 判 {name}），建集合也校验名字，GET /v2/collections 按白名单过滤
+2026-12-09 0.17.0 抗篡改审计：AuditEntry 加 prev/mac，HMAC-SHA256 链（-audit-key-file；无密钥退化为 SHA-256 链并在 verify 报 keyed=false），链尾单独存 #auditmeta|tail 供重启续写，GET /v2/audit/verify 从头重算并指出第一处断裂、head_trimmed 标出裁剪，-audit-mirror 提供库外 append-only 镜像
+2026-12-09 0.17.0 内置限流：令牌桶 per-key（按指纹，换 IP 不刷新）+ 全局，429 带 Retry-After，默认关闭（-rate-limit/-rate-burst/-rate-limit-global）
+2026-12-09 0.17.0 实测：加密实例重启后数据完整、磁盘无明文（卡号与租户名都搜不到）、无密钥/错密钥拒绝启动、明文库被加密模式拒绝并要求 -encrypt、迁移幂等；行/列策略 8 条 SQL 路径全部符合预期；审计链 keyed=true 校验通过；限流 burst 20 下第 30 次 429；httpcheck 163 项 0 失败

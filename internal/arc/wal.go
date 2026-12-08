@@ -14,10 +14,16 @@ import (
 
 // wal 是追加写的预写日志：每条记录是 [crc32(4)][len(4)][payload]。
 // 恢复时遇到长度越界或校验失败即视为尾部残写，截断到最后一个完整记录。
+//
+// 加密模式下文件变成 wal-%06d.enc，头部 16 字节是 ["ARCSWAL1"][keyID]，
+// payload 换成 GCM 密文（len 记的是密文长度，CRC 也覆盖密文）。
+// 头部不是密文：它只说明「这文件是加密的、用哪把钥匙」，不含任何业务内容。
 type wal struct {
 	f    *os.File
 	path string
 	sync bool
+	c    *cipherBox
+	num  uint64
 
 	mu     sync.Mutex // 保护文件写入与 off/synced/closed
 	off    int64      // 已写入字节数
@@ -45,17 +51,81 @@ type op struct {
 	del bool
 }
 
-func walPath(dir string, num uint64) string {
+const (
+	walHeaderMagic = "ARCSWAL1"
+	walHeaderLen   = 16
+)
+
+// walPath 返回 WAL 文件名：加密模式用 .enc，明文模式沿用 .log。
+// walNumFromPath 从 wal-000123.log / wal-000123.enc 解析文件号。
+func walNumFromPath(path string) uint64 {
+	base := filepath.Base(path)
+	var n uint64
+	if _, err := fmt.Sscanf(base, "wal-%06d.", &n); err != nil {
+		return 0
+	}
+	return n
+}
+
+func walPath(dir string, num uint64, c *cipherBox) string {
+	if c != nil {
+		return filepath.Join(dir, fmt.Sprintf("wal-%06d.enc", num))
+	}
 	return filepath.Join(dir, fmt.Sprintf("wal-%06d.log", num))
 }
 
-func openWAL(dir string, num uint64, syncWrites bool) (*wal, error) {
-	path := walPath(dir, num)
+func openWAL(dir string, num uint64, syncWrites bool, c *cipherBox) (*wal, error) {
+	path := walPath(dir, num, c)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	return &wal{f: f, path: path, sync: syncWrites}, nil
+	w := &wal{f: f, path: path, sync: syncWrites, c: c, num: num}
+	if c != nil {
+		st, err := f.Stat()
+		if err != nil {
+			f.Close()
+			return nil, err
+		}
+		if st.Size() == 0 {
+			hdr := make([]byte, walHeaderLen)
+			copy(hdr, walHeaderMagic)
+			binary.LittleEndian.PutUint64(hdr[8:], c.keyID)
+			if _, err := f.Write(hdr); err != nil {
+				f.Close()
+				return nil, err
+			}
+			if err := f.Sync(); err != nil {
+				f.Close()
+				return nil, err
+			}
+			w.off = walHeaderLen
+		} else {
+			// 已存在（同一文件号被重新打开）：校验头部后接着追加。
+			hdr := make([]byte, walHeaderLen)
+			if _, err := f.ReadAt(hdr, 0); err != nil {
+				f.Close()
+				return nil, err
+			}
+			if string(hdr[:8]) != walHeaderMagic {
+				f.Close()
+				return nil, fmt.Errorf("%w: %s is not an encrypted WAL", ErrEncryptionRequired, path)
+			}
+			if binary.LittleEndian.Uint64(hdr[8:]) != c.keyID {
+				f.Close()
+				return nil, fmt.Errorf("%w: %s", ErrWrongKey, path)
+			}
+			w.off = st.Size()
+		}
+	} else {
+		st, err := f.Stat()
+		if err != nil {
+			f.Close()
+			return nil, err
+		}
+		w.off = st.Size()
+	}
+	return w, nil
 }
 
 func encodeBatch(ts uint64, ops []op) []byte {
@@ -80,12 +150,16 @@ func encodeBatch(ts uint64, ops []op) []byte {
 // 通过 syncAt 触发，这样多个并发提交才能合并成一次 fsync。
 func (w *wal) append(ts uint64, ops []op) (int64, error) {
 	payload := encodeBatch(ts, ops)
+
+	w.mu.Lock()
+	if w.c != nil {
+		// AAD 用「记录起始偏移」：同一文件内上下挪动记录也会认证失败。
+		payload = w.c.seal(payload, encAAD(w.num, w.off))
+	}
 	rec := make([]byte, 8+len(payload))
 	binary.LittleEndian.PutUint32(rec[0:4], crc32.ChecksumIEEE(payload))
 	binary.LittleEndian.PutUint32(rec[4:8], uint32(len(payload)))
 	copy(rec[8:], payload)
-
-	w.mu.Lock()
 	n, err := w.f.Write(rec)
 	w.off += int64(n)
 	target := w.off
@@ -178,7 +252,7 @@ func (w *wal) close() error {
 }
 
 // replayWAL 回放日志到内存表，返回最后提交序号与是否需要截断。
-func replayWAL(path string, mem *memtable) (lastTs uint64, err error) {
+func replayWAL(path string, mem *memtable, c *cipherBox) (lastTs uint64, err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -194,6 +268,25 @@ func replayWAL(path string, mem *memtable) (lastTs uint64, err error) {
 	}
 	off := 0
 	good := 0
+	// 用 WAL 文件名里的号，不能用 numFromPath——那个只认 "sst-%06d.sst"，
+	// 对 wal-000002.enc 会返回 0，AAD 就和写入时对不上（解密必然失败）。
+	fileID := walNumFromPath(path)
+	encrypted := false
+	if len(data) >= walHeaderLen && string(data[:8]) == walHeaderMagic {
+		encrypted = true
+		if c == nil {
+			return 0, fmt.Errorf("%w: %s is encrypted", ErrEncryptionRequired, path)
+		}
+		if binary.LittleEndian.Uint64(data[8:16]) != c.keyID {
+			return 0, fmt.Errorf("%w: %s", ErrWrongKey, path)
+		}
+		off, good = walHeaderLen, walHeaderLen
+	} else if c != nil {
+		// 加密模式遇到明文 WAL：拒绝启动，避免「重放明文后以为自己是加密库」。
+		if len(data) > 0 {
+			return 0, fmt.Errorf("%w: %s", ErrEncryptionRequired, path)
+		}
+	}
 	for off+8 <= len(data) {
 		want := binary.LittleEndian.Uint32(data[off : off+4])
 		n := int(binary.LittleEndian.Uint32(data[off+4 : off+8]))
@@ -203,6 +296,14 @@ func replayWAL(path string, mem *memtable) (lastTs uint64, err error) {
 		payload := data[off+8 : off+8+n]
 		if crc32.ChecksumIEEE(payload) != want {
 			break
+		}
+		if encrypted {
+			plain, derr := c.open(payload, encAAD(fileID, int64(off)))
+			if derr != nil {
+				// 认证失败不是「残尾」，是数据被动过或密钥不对：不能当成正常截断吞掉。
+				return 0, fmt.Errorf("%s: %w", path, derr)
+			}
+			payload = plain
 		}
 		ts, ops, err := decodeBatch(payload)
 		if err != nil {

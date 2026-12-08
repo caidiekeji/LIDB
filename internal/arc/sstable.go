@@ -17,11 +17,22 @@ const (
 	// ARCSST03：在 ARCSST02 的块内键前缀压缩之上，给每个数据块加一层通用压缩。
 	// 块布局：[flag 1B][rawLen uvarint][payload]，flag=0 原文、flag=1 flate（仅读兼容）、
 	// flag=2 自研 LZ 编码（见 lz.go，新写入一律用它）。
-	sstMagic = "ARCSST03"
+	// ARCSST03：明文；ARCSST04：整文件加密（数据块/索引/布隆都是 GCM 密文，
+	// footer 里记了 keyID，密钥不对时在 open 阶段就报错，而不是等到查询时才炸）。
+	sstMagic     = "ARCSST03"
+	sstMagicEnc  = "ARCSST04"
+	sstFooterLen = 48
+	sstFooterEnc = 56 // 多了 8 字节 keyID
 
 	blockRaw   = byte(0)
 	blockFlate = byte(1) // 历史文件的块，只读不写
 	blockLZ    = byte(2)
+	blockAES   = byte(3) // 加密块：payload = [nonce][ct+tag]
+
+	// index/bloom 也有一个 flag 字节：0 明文、1 加密。索引里全是 key（表名+文档 id），
+	// 只加密数据块而让索引裸着，等于把「有哪些 id」白送出去。
+	metaRaw = byte(0)
+	metaAES = byte(1)
 
 	// 压缩收益不到 10% 就不存压缩块：4KB 小块 + 随机内容时 flate 会略微变大。
 	compressMinGain = 9
@@ -40,6 +51,8 @@ type indexEntry struct {
 type sstWriter struct {
 	f     *os.File
 	bw    *bufio.Writer
+	c     *cipherBox // 非空时输出加密块
+	fileID uint64    // 作为 AAD 的一部分，防止密文在文件之间搬运
 	buf   []byte
 	off   int64
 	count int
@@ -54,13 +67,14 @@ type sstWriter struct {
 	znam int64   // 实际写入磁盘的块字节数
 }
 
-func newSSTWriter(path string) (*sstWriter, error) {
+func newSSTWriter(path string, c *cipherBox) (*sstWriter, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	w := &sstWriter{f: f, bw: bufio.NewWriterSize(f, 64*1024),
-		zlz: make([]byte, 0, sstBlockSize), lzt: make([]int32, lzTableSize)}
+	w := &sstWriter{f: f, bw: bufio.NewWriterSize(f, 64*1024), c: c,
+		fileID: numFromPath(path),
+		zlz:    make([]byte, 0, sstBlockSize), lzt: make([]int32, lzTableSize)}
 	return w, nil
 }
 
@@ -107,11 +121,32 @@ func (w *sstWriter) flushBlock() error {
 		flag = blockLZ
 		payload = w.zlz
 	}
+	if w.c != nil {
+		// 内层先按「flag + payload」，再整体加密：压缩方式也是信息，
+		// 让外层 flag 只有 blockAES 一种，攻击者连「这块压没压缩」都看不出来。
+		inner := make([]byte, 0, 1+len(payload))
+		inner = append(inner, flag)
+		inner = append(inner, payload...)
+		aad := encAAD(w.fileID, w.off)
+		enc := w.c.seal(inner, aad)
+		flag = blockAES
+		buf := make([]byte, 0, 1+binary.MaxVarintLen64+len(enc))
+		buf = append(buf, flag)
+		buf = appendUvarint(buf, uint64(len(raw)))
+		buf = append(buf, enc...)
+		payload = nil
+		return w.writeBlock(buf, len(raw))
+	}
 	// 块头参与 CRC：读侧先校验再解压，压缩数据被篡改时不会喂给 flate。
 	block := make([]byte, 0, 1+binary.MaxVarintLen64+len(payload))
 	block = append(block, flag)
 	block = appendUvarint(block, uint64(len(raw)))
 	block = append(block, payload...)
+	return w.writeBlock(block, len(raw))
+}
+
+// writeBlock 落盘一个块（块体 + CRC），更新索引与偏移。
+func (w *sstWriter) writeBlock(block []byte, rawLen int) error {
 
 	var crc [4]byte
 	binary.LittleEndian.PutUint32(crc[:], crc32.ChecksumIEEE(block))
@@ -121,7 +156,7 @@ func (w *sstWriter) flushBlock() error {
 	if _, err := w.bw.Write(crc[:]); err != nil {
 		return err
 	}
-	w.zraw += int64(len(raw))
+	w.zraw += int64(rawLen)
 	w.znam += int64(len(block))
 	w.index = append(w.index, indexEntry{last: w.last, off: w.off, size: int64(len(block))})
 	w.off += int64(len(block)) + 4
@@ -178,36 +213,53 @@ func decodeIndex(data []byte) ([]indexEntry, error) {
 	return out, nil
 }
 
+// writeMeta 写索引块或布隆块：加密时前面加 1 字节 flag，密文以当前位置为 AAD。
+func (w *sstWriter) writeMeta(plain []byte) (off int64, stored int, err error) {
+	off = w.off
+	var body []byte
+	if w.c != nil {
+		body = append([]byte{metaAES}, w.c.seal(plain, encAAD(w.fileID, off))...)
+	} else {
+		body = append([]byte{metaRaw}, plain...)
+	}
+	var crc [4]byte
+	binary.LittleEndian.PutUint32(crc[:], crc32.ChecksumIEEE(body))
+	if _, err := w.bw.Write(body); err != nil {
+		return 0, 0, err
+	}
+	if _, err := w.bw.Write(crc[:]); err != nil {
+		return 0, 0, err
+	}
+	w.off += int64(len(body)) + 4
+	return off, len(body), nil
+}
+
 func (w *sstWriter) finish() (int64, error) {
 	if err := w.flushBlock(); err != nil {
 		return 0, err
 	}
-	indexOff := w.off
 	idx := encodeIndex(w.index)
-	var crc [4]byte
-	binary.LittleEndian.PutUint32(crc[:], crc32.ChecksumIEEE(idx))
-	if _, err := w.bw.Write(idx); err != nil {
+	indexOff, indexLen, err := w.writeMeta(idx)
+	if err != nil {
 		return 0, err
 	}
-	if _, err := w.bw.Write(crc[:]); err != nil {
-		return 0, err
-	}
-	w.off += int64(len(idx)) + 4
-
-	bloomOff := w.off
 	bl := newBloom(w.keys).encode()
-	binary.LittleEndian.PutUint32(crc[:], crc32.ChecksumIEEE(bl))
-	if _, err := w.bw.Write(bl); err != nil {
+	bloomOff, bloomLen, err := w.writeMeta(bl)
+	if err != nil {
 		return 0, err
 	}
-	if _, err := w.bw.Write(crc[:]); err != nil {
-		return 0, err
-	}
-	w.off += int64(len(bl)) + 4
 
-	footer := make([]byte, 48)
-	copy(footer, sstMagic)
-	vals := []uint64{uint64(indexOff), uint64(len(idx)), uint64(bloomOff), uint64(len(bl)), uint64(w.count)}
+	magic := sstMagic
+	footerLen := sstFooterLen
+	if w.c != nil {
+		magic, footerLen = sstMagicEnc, sstFooterEnc
+	}
+	footer := make([]byte, footerLen)
+	copy(footer, magic)
+	vals := []uint64{uint64(indexOff), uint64(indexLen), uint64(bloomOff), uint64(bloomLen), uint64(w.count)}
+	if w.c != nil {
+		vals = append(vals, w.c.keyID)
+	}
 	for i, v := range vals {
 		binary.LittleEndian.PutUint64(footer[8+i*8:], v)
 	}
@@ -220,7 +272,7 @@ func (w *sstWriter) finish() (int64, error) {
 	if err := w.f.Sync(); err != nil {
 		return 0, err
 	}
-	return w.off + 48, w.f.Close()
+	return w.off + int64(footerLen), w.f.Close()
 }
 
 // sstReader 以只读方式打开 SSTable，索引与布隆常驻内存，数据块按需 ReadAt。
@@ -229,6 +281,8 @@ type sstReader struct {
 	path              string
 	num               uint64
 	cache             *blockCache
+	c                 *cipherBox
+	encrypted         bool
 	index             []indexEntry
 	bloom             *bloom
 	size              int64
@@ -239,7 +293,7 @@ type sstReader struct {
 	refs atomic.Int32
 }
 
-func openSST(path string, cache *blockCache) (*sstReader, error) {
+func openSST(path string, cache *blockCache, c *cipherBox) (*sstReader, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -249,18 +303,52 @@ func openSST(path string, cache *blockCache) (*sstReader, error) {
 		f.Close()
 		return nil, err
 	}
-	if st.Size() < 48 {
+	if st.Size() < sstFooterLen {
 		f.Close()
 		return nil, fmt.Errorf("sst: file too small: %s", path)
 	}
-	footer := make([]byte, 48)
-	if _, err := f.ReadAt(footer, st.Size()-48); err != nil {
+	id := numFromPath(path)
+	// 两种 footer 长度不同，先按较长的读，用 magic 判定实际是哪种。
+	// （只读 48 字节去认 magic 会认错：加密 footer 的前 8 字节是 indexOff。）
+	probe := make([]byte, sstFooterEnc)
+	n := int64(sstFooterLen)
+	if st.Size() >= sstFooterEnc {
+		n = sstFooterEnc
+	}
+	probe = probe[:n]
+	if _, err := f.ReadAt(probe, st.Size()-n); err != nil {
 		f.Close()
 		return nil, err
 	}
-	if string(footer[:8]) != sstMagic {
+	var footer []byte
+	encrypted := false
+	switch {
+	case n == sstFooterEnc && string(probe[:8]) == sstMagicEnc:
+		encrypted, footer = true, probe
+	case n == sstFooterEnc && string(probe[n-sstFooterLen:][:8]) == sstMagic:
+		footer = probe[n-sstFooterLen:]
+	case string(probe[:8]) == sstMagic:
+		footer = probe
+	default:
 		f.Close()
 		return nil, fmt.Errorf("sst: bad magic: %s", path)
+	}
+	// 加密文件必须有密钥；密钥不对在打开时就报出来，别等着查询时报「数据损坏」。
+	if encrypted {
+		if c == nil {
+			f.Close()
+			return nil, fmt.Errorf("%w: %s is encrypted", ErrWrongKey, path)
+		}
+		keyID := binary.LittleEndian.Uint64(footer[48:56])
+		if keyID != c.keyID {
+			f.Close()
+			return nil, fmt.Errorf("%w: %s keyID=%016x current=%016x", ErrWrongKey, path, keyID, c.keyID)
+		}
+	} else if c != nil {
+		// 加密模式下遇到明文文件：直接拒绝，由 `lidb -encrypt` 迁移。
+		// 静默接受明文会让「开启了加密」变成一句谎话。
+		f.Close()
+		return nil, fmt.Errorf("%w: %s", ErrEncryptionRequired, path)
 	}
 	get := func(i int) uint64 { return binary.LittleEndian.Uint64(footer[8+i*8:]) }
 	indexOff, indexLen, bloomOff, bloomLen, count := get(0), get(1), get(2), get(3), get(4)
@@ -269,33 +357,51 @@ func openSST(path string, cache *blockCache) (*sstReader, error) {
 		return nil, fmt.Errorf("sst: bad footer: %s", path)
 	}
 
-	idx := make([]byte, indexLen+4)
-	if _, err := f.ReadAt(idx, int64(indexOff)); err != nil {
+	idx, err := readMeta(f, int64(indexOff), int(indexLen), id, c)
+	if err != nil {
 		f.Close()
-		return nil, err
+		return nil, fmt.Errorf("%s: index: %w", path, err)
 	}
-	if crc32.ChecksumIEEE(idx[:indexLen]) != binary.LittleEndian.Uint32(idx[indexLen:]) {
-		f.Close()
-		return nil, fmt.Errorf("sst: index checksum mismatch")
-	}
-	entries, err := decodeIndex(idx[:indexLen])
+	entries, err := decodeIndex(idx)
 	if err != nil {
 		f.Close()
 		return nil, err
 	}
-	bl := make([]byte, bloomLen+4)
-	if _, err := f.ReadAt(bl, int64(bloomOff)); err != nil {
+	bl, err := readMeta(f, int64(bloomOff), int(bloomLen), id, c)
+	if err != nil {
 		f.Close()
-		return nil, err
+		return nil, fmt.Errorf("%s: bloom: %w", path, err)
 	}
-	if crc32.ChecksumIEEE(bl[:bloomLen]) != binary.LittleEndian.Uint32(bl[bloomLen:]) {
-		f.Close()
-		return nil, fmt.Errorf("sst: bloom checksum mismatch")
-	}
-	r := &sstReader{f: f, path: path, num: numFromPath(path), cache: cache,
-		index: entries, bloom: decodeBloom(bl[:bloomLen]), size: st.Size(), count: int(count)}
+	r := &sstReader{f: f, path: path, num: id, cache: cache, c: c,
+		index: entries, bloom: decodeBloom(bl), size: st.Size(), count: int(count), encrypted: encrypted}
 	r.refs.Store(1)
 	return r, nil
+}
+
+// readMeta 读一个索引块/布隆块（含 1 字节 flag 与 4 字节 CRC），必要时解密。
+func readMeta(f *os.File, off int64, stored int, fileID uint64, c *cipherBox) ([]byte, error) {
+	buf := make([]byte, stored+4)
+	if _, err := f.ReadAt(buf, off); err != nil && err != io.EOF {
+		return nil, err
+	}
+	if crc32.ChecksumIEEE(buf[:stored]) != binary.LittleEndian.Uint32(buf[stored:]) {
+		return nil, fmt.Errorf("meta checksum mismatch")
+	}
+	if stored < 1 {
+		return nil, fmt.Errorf("meta too short")
+	}
+	flag, body := buf[0], buf[1:stored]
+	switch flag {
+	case metaRaw:
+		return body, nil
+	case metaAES:
+		if c == nil {
+			return nil, fmt.Errorf("%w: encrypted meta block", ErrWrongKey)
+		}
+		return c.open(body, encAAD(fileID, off))
+	default:
+		return nil, fmt.Errorf("unknown meta flag %d", flag)
+	}
 }
 
 // acquire 由读者在持有 d.mu 读锁时调用，保证不会与层内摘除并发。
@@ -320,7 +426,7 @@ func (r *sstReader) readBlock(e indexEntry) ([]byte, error) {
 	if crc32.ChecksumIEEE(buf[:e.size]) != binary.LittleEndian.Uint32(buf[e.size:]) {
 		return nil, fmt.Errorf("sst: block checksum mismatch in %s", r.path)
 	}
-	out, err := decodeBlock(buf[:e.size])
+	out, err := decodeBlock(buf[:e.size], r.c, r.num, e.off)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", r.path, err)
 	}
@@ -330,7 +436,7 @@ func (r *sstReader) readBlock(e indexEntry) ([]byte, error) {
 
 // decodeBlock 还原一个数据块的原文；flag=0 直接切片，flag=1 走 flate 解压。
 // 解压长度受块头 rawLen 约束，避免损坏数据被解成巨量内存。
-func decodeBlock(stored []byte) ([]byte, error) {
+func decodeBlock(stored []byte, c *cipherBox, fileID uint64, off int64) ([]byte, error) {
 	if len(stored) < 2 {
 		return nil, fmt.Errorf("sst: block too short")
 	}
@@ -340,6 +446,39 @@ func decodeBlock(stored []byte) ([]byte, error) {
 		return nil, fmt.Errorf("sst: bad block header")
 	}
 	payload := stored[1+n:]
+	if flag == blockAES {
+		if c == nil {
+			return nil, fmt.Errorf("%w: encrypted block", ErrWrongKey)
+		}
+		plain, err := c.open(payload, encAAD(fileID, off))
+		if err != nil {
+			return nil, err
+		}
+		// 解开后按内层 flag 继续解压：加密包着压缩，顺序不能反。
+		if len(plain) < 1 {
+			return nil, fmt.Errorf("sst: empty encrypted payload")
+		}
+		inner := plain[0]
+		rest := plain[1:]
+		switch inner {
+		case blockRaw:
+			if uint64(len(rest)) != rawLen {
+				return nil, fmt.Errorf("sst: raw block length mismatch")
+			}
+			return rest, nil
+		case blockLZ:
+			if rawLen > lzMaxBlock {
+				return nil, fmt.Errorf("sst: block too large: %d", rawLen)
+			}
+			out, err := lzDecode(rest, int(rawLen))
+			if err != nil {
+				return nil, fmt.Errorf("sst: %w", err)
+			}
+			return out, nil
+		default:
+			return nil, fmt.Errorf("sst: unknown inner flag %d", inner)
+		}
+	}
 	switch flag {
 	case blockRaw:
 		if uint64(len(payload)) != rawLen {

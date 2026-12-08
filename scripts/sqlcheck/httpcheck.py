@@ -279,7 +279,7 @@ else:
     print("SKIP  只读 Key 用例（未设置 LIDB_READ_KEY）")
 
 # ---- 安全边界（0.16.0）：表级白名单 / DDL 独立授权 / Key 吊销 / 指标鉴权 / 审计 ----
-def http(method, path, body=None, key=None):
+def http(method, path, body=None, key=None):  # noqa: D401
     """普通 JSON 请求：返回 (状态码, 解析后的 body 或原文)。"""
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(ADDR + path, data=data, method=method,
@@ -340,7 +340,51 @@ entries = body.get("entries", []) if isinstance(body, dict) else []
 check("安全：审计有记录", code == 200 and any(e.get("action") == "key.issue" for e in entries),
       f"{code} n={len(entries)}")
 
-for t in ["sqlcheck_post", "sqlcheck_acc", "sqlcheck_emp", "sqlcheck_dept"]:
+# ---------- 0.17.0：行/列策略、审计链、集合隔离 ----------
+ok("策略：建表", "CREATE TABLE sqlcheck_rows (id TEXT PRIMARY KEY, tenant TEXT, card_no TEXT, n INT)")
+ok("策略：写 acme 行", "INSERT INTO sqlcheck_rows (id,tenant,card_no,n) VALUES ('r-a1','acme','6222-1111',1)")
+ok("策略：写 beta 行", "INSERT INTO sqlcheck_rows (id,tenant,card_no,n) VALUES ('r-b1','beta','6222-2222',2)")
+try:
+    code, issued = http("POST", "/v2/keys", {
+        "name": "httpcheck-policy", "scope": "write", "tables": ["sqlcheck_rows"],
+        "policy": {
+            "rows": [{"table": "sqlcheck_rows", "column": "tenant", "values": ["acme"]}],
+            "cols": [{"table": "sqlcheck_rows", "columns": ["card_no"]}],
+        },
+    })
+    check("策略：签发带行/列策略的 Key", code == 201 and issued.get("policy"), f"{code} {issued}")
+    pkey = issued.get("key", "")
+    code, body = http("POST", "/v2/sql", {"sql": "SELECT id,tenant FROM sqlcheck_rows"}, pkey)
+    rows = body.get("rows", []) if isinstance(body, dict) else []
+    check("策略：只能读到自己的行", code == 200 and len(rows) == 1 and rows[0][1] == "acme", f"{code} {body}")
+    code, body = http("POST", "/v2/sql", {"sql": "SELECT id FROM sqlcheck_rows WHERE id='r-b1'"}, pkey)
+    check("策略：点名别人的行也读不到", code == 200 and body.get("rows") == [], f"{code} {body}")
+    code, _ = http("POST", "/v2/sql", {"sql": "SELECT card_no FROM sqlcheck_rows"}, pkey)
+    check("策略：被禁列直接拒绝", code == 403, str(code))
+    code, _ = http("POST", "/v2/sql",
+                   {"sql": "INSERT INTO sqlcheck_rows (id,tenant,n) VALUES ('r-x','beta',9)"}, pkey)
+    check("策略：写到别的租户被拒", code == 403, str(code))
+    code, _ = http("POST", "/v2/sql", {"sql": "UPDATE sqlcheck_rows SET tenant='beta' WHERE id='r-a1'"}, pkey)
+    check("策略：改行逃逸被拒", code == 403, str(code))
+    code, body = http("POST", "/v2/sql", {"sql": "DELETE FROM sqlcheck_rows WHERE id='r-b1'"}, pkey)
+    check("策略：删不到别人的行", code == 200 and body.get("affected") == 0, f"{code} {body}")
+    code, _ = http("GET", "/v2/tables/sqlcheck_rows/records?limit=5", None, pkey)
+    check("策略：列表端点要求走 SQL", code == 403, str(code))
+    code, _ = http("GET", "/v2/tables/sqlcheck_rows/records/r-b1", None, pkey)
+    check("策略：别人的记录 404", code == 404, str(code))
+    code, chk = http("GET", "/v2/audit/verify")
+    check("审计链：校验通过", code == 200 and chk.get("ok") is True, f"{code} {chk}")
+    code, _ = http("POST", "/v2/collections", {"name": "sqlcheck_vec", "dim": 4, "metric": "l2"}, pkey)
+    check("集合：白名单外创建被拒", code == 403, str(code))
+    code, lst = http("GET", "/v2/keys")
+    fps = [k["fingerprint"] for k in lst.get("keys", []) if k.get("name") == "httpcheck-policy"]
+    if fps:
+        code, _ = http("DELETE", "/v2/keys/" + fps[0])
+        check("策略：吊销", code == 200, str(code))
+finally:
+    pass
+
+for t in ["sqlcheck_post", "sqlcheck_acc", "sqlcheck_emp", "sqlcheck_dept", "sqlcheck_rows"]:
     ok("清理 " + t, "DROP TABLE " + t)
 ok("清理", "DROP TABLE sqlcheck_users")
 ok("清理 sqlcheck_sec", "DROP TABLE sqlcheck_sec")

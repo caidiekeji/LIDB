@@ -261,6 +261,19 @@ func (s *Shards) ListAudit(limit int, since uint64) ([]engine.AuditEntry, error)
 
 func (s *Shards) AuditCount() (int, error) { return s.engines[0].AuditCount() }
 
+// VerifyAudit 只校验 0 号引擎：审计（含 Key/账户/登录）是全局数据，只写在分片 0。
+func (s *Shards) VerifyAudit() (engine.AuditVerifyReport, error) { return s.engines[0].VerifyAudit() }
+
+// SetAuditSink 给每个引擎挂上镜像回调（多分片时只有分片 0 会产生审计）。
+func (s *Shards) SetAuditSink(fn func(engine.AuditEntry)) {
+	for _, e := range s.engines {
+		e.SetAuditSink(fn)
+	}
+}
+
+// SetEncryptKey 不适用：密钥在 Open 时确定，迁移走 lidb -encrypt。
+func (s *Shards) EncryptionEnabled() bool { return s.engines[0].EncryptionEnabled() }
+
 func (s *Shards) LoginLocked(key string) time.Duration { return s.engines[0].LoginLocked(key) }
 
 func (s *Shards) LoginFail(key string) time.Duration { return s.engines[0].LoginFail(key) }
