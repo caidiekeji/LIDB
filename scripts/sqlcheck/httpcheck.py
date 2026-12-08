@@ -207,6 +207,67 @@ ok("整体回滚", "ROLLBACK", session="sqlcheck-tx2")
 r = ok("回滚后不残留", "SELECT COUNT(*) FROM sqlcheck_dept WHERE id = 't3'")
 check("ROLLBACK 生效", r and r["rows"][0][0] == 0, str(r and r["rows"]))
 
+# ---- 递归 CTE / WITH + DML / 隔离级别 / RANGE 偏移帧 / 连接符 ----
+ok("建树表", "CREATE TABLE sqlcheck_tree (id TEXT PRIMARY KEY, up TEXT)")
+ok("写树", "INSERT INTO sqlcheck_tree (id,up) VALUES ('1',''), ('2','1'), ('3','2'), ('4','3')")
+r = ok("递归 CTE 向上爬",
+       "WITH RECURSIVE walk(id) AS (SELECT '4' UNION ALL SELECT t.up FROM sqlcheck_tree t JOIN walk w ON t.id = w.id WHERE t.up <> '') "
+       "SELECT id FROM walk ORDER BY id")
+check("递归结果 4 层", r and r["rows"] == [["1"], ["2"], ["3"], ["4"]], str(r and r["rows"]))
+r = ok("递归 CTE 计数",
+       "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10) SELECT COUNT(*) FROM n")
+check("递归出 10 行", r and r["rows"][0][0] == 10, str(r and r["rows"]))
+ok("建副本表", "CREATE TABLE sqlcheck_tree2 (id TEXT PRIMARY KEY)")
+r = ok("WITH + INSERT SELECT",
+       "WITH RECURSIVE walk(id) AS (SELECT '4' UNION ALL SELECT t.up FROM sqlcheck_tree t JOIN walk w ON t.id = w.id WHERE t.up <> '') "
+       "INSERT INTO sqlcheck_tree2 (id) SELECT id FROM walk")
+check("插了 4 行", r and r["affected"] == 4, str(r))
+r = ok("计数副本", "SELECT COUNT(*) FROM sqlcheck_tree2")
+check("副本 4 行", r and r["rows"][0][0] == 4, str(r and r["rows"]))
+ok("WITH + DELETE",
+   "WITH gone AS (SELECT id FROM sqlcheck_tree2 WHERE id = '1') DELETE FROM sqlcheck_tree2 WHERE id IN (SELECT id FROM gone)")
+r = ok("删除生效", "SELECT COUNT(*) FROM sqlcheck_tree2")
+check("副本剩 3 行", r and r["rows"][0][0] == 3, str(r and r["rows"]))
+
+# 隔离级别：可重复读看到的是事务开始时的快照
+ok("隔离会话 BEGIN", "BEGIN ISOLATION LEVEL REPEATABLE READ", session="sqlcheck-iso")
+r = ok("快照内首读", "SELECT COUNT(*) FROM sqlcheck_tree2", session="sqlcheck-iso")
+before = r["rows"][0][0] if r else -1
+ok("外部插入", "INSERT INTO sqlcheck_tree2 (id) VALUES ('9')")
+r = ok("快照内再读", "SELECT COUNT(*) FROM sqlcheck_tree2", session="sqlcheck-iso")
+check("可重复读：两次一致", r and r["rows"][0][0] == before, f"before={before} now={r and r['rows']}")
+ok("隔离会话 COMMIT", "COMMIT", session="sqlcheck-iso")
+r = ok("提交后读最新", "SELECT COUNT(*) FROM sqlcheck_tree2")
+check("提交后能看到新行", r and r["rows"][0][0] == before + 1, str(r and r["rows"]))
+_, err = sql("BEGIN ISOLATION LEVEL READ UNCOMMITTED", session="sqlcheck-iso2")
+check("READ UNCOMMITTED 被拒", err is not None and "UNCOMMITTED" in err.upper(), str(err))
+ok("SET TRANSACTION ISOLATION", "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", session="sqlcheck-iso3")
+
+# RANGE 偏移帧：值域窗口，与 ROWS 的行走窗口不同
+ok("建薪表", "CREATE TABLE sqlcheck_pay (id TEXT PRIMARY KEY, s INT)")
+ok("写薪", "INSERT INTO sqlcheck_pay (id,s) VALUES ('a',100), ('b',200), ('c',300), ('d',1000)")
+r = ok("RANGE 100 PRECEDING",
+       "SELECT s, SUM(s) OVER (ORDER BY s RANGE BETWEEN 100 PRECEDING AND CURRENT ROW) AS w FROM sqlcheck_pay ORDER BY s")
+check("值域帧结果", r and r["rows"] == [[100, 100], [200, 300], [300, 500], [1000, 1000]],
+      str(r and r["rows"]))
+r = ok("ROWS 1 PRECEDING 对照",
+       "SELECT s, SUM(s) OVER (ORDER BY s ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS w FROM sqlcheck_pay ORDER BY s")
+check("行走帧结果", r and r["rows"] == [[100, 100], [200, 300], [300, 500], [1000, 1300]],
+      str(r and r["rows"]))
+
+# 字符串连接
+r = ok("连接符", "SELECT 'a' || 'b' AS c, NULL || 'x' AS d")
+check("连接符结果", r and r["rows"] == [["ab", None]], str(r and r["rows"]))
+
+# COUNT(列) / COUNT(DISTINCT 列) 快路径与真实结果一致
+r = ok("COUNT 列", "SELECT COUNT(*) a, COUNT(up) b, COUNT(DISTINCT up) c FROM sqlcheck_tree")
+# up 上有一行是空串（不是 NULL），所以 COUNT(up)=4、去重后仍是 4 个不同取值
+check("COUNT 列计数正确", r and r["rows"] == [[4, 4, 4]], str(r and r["rows"]))
+
+ok("清理 sqlcheck_tree", "DROP TABLE sqlcheck_tree")
+ok("清理 sqlcheck_tree2", "DROP TABLE sqlcheck_tree2")
+ok("清理 sqlcheck_pay", "DROP TABLE sqlcheck_pay")
+
 # ---- 只读 Key 不能写 ----
 if READ_KEY:
     _, err = sql("INSERT INTO sqlcheck_users (id) VALUES ('ro')", key=READ_KEY)

@@ -26,6 +26,7 @@ type (
 		Table string
 		Cols  []string // 为空表示按表结构全部列
 		Rows  [][]Expr
+		Sel   Stmt // INSERT ... SELECT：非空时 Rows 由查询结果填充
 	}
 	UpdateStmt struct {
 		Table string
@@ -105,9 +106,11 @@ type (
 		Kind string
 		Name string
 	}
-	BeginStmt    struct{}
-	CommitStmt   struct{}
-	RollbackStmt struct{}
+	BeginStmt struct{ Isolation string }
+	// SetIsolationStmt 是 `SET TRANSACTION ISOLATION LEVEL ...`：只影响之后开始的事务。
+	SetIsolationStmt struct{ Level string }
+	CommitStmt       struct{}
+	RollbackStmt     struct{}
 
 	// 下面几条不改变数据：SET/SHOW/DISCARD 这类客户端初始化语句一律返回成功，
 	// 报「不支持」只会让调用方在上手第一步就卡住。
@@ -130,16 +133,18 @@ type ColDef struct {
 	Check    string // 列级 CHECK 的原文（表达式序列化后落盘，写入时重新解析求值）
 	Default  string // 列级 DEFAULT 的原文；INSERT 缺这一列时按它补值，ALTER ADD COLUMN 时回填存量行
 	Ref      string // 列级外键：引用的 "表.列"，空表示没有外键
-	OnDelete string // 列级外键的删除动作：restrict（默认）/ cascade / set_null
+	OnDelete string // 列级外键的删除动作：restrict（默认）/ cascade / set_null / set_default
+	Deferred bool   // 列级外键是否 DEFERRABLE INITIALLY DEFERRED
 }
 
-// FKDef 是表级外键（支持多列）。OnDelete 取值 restrict / cascade / set_null。
+// FKDef 是表级外键（支持多列）。OnDelete 取值 restrict / cascade / set_null / set_default。
 type FKDef struct {
 	Name     string   `json:"name"`
 	Cols     []string `json:"cols"`
 	RefTable string   `json:"refTable"`
 	RefCols  []string `json:"refCols"`
 	OnDelete string   `json:"onDelete,omitempty"`
+	Deferred bool     `json:"deferred,omitempty"`
 }
 
 type Assign struct {
@@ -158,26 +163,27 @@ type OrderKey struct {
 	Desc bool
 }
 
-func (*CreateTableStmt) stmt() {}
-func (*DropTableStmt) stmt()   {}
-func (*CreateIndexStmt) stmt() {}
-func (*InsertStmt) stmt()      {}
-func (*UpdateStmt) stmt()      {}
-func (*DeleteStmt) stmt()      {}
-func (*SelectStmt) stmt()      {}
-func (*BeginStmt) stmt()       {}
-func (*CommitStmt) stmt()      {}
-func (*RollbackStmt) stmt()    {}
-func (*SetStmt) stmt()         {}
-func (*ShowStmt) stmt()        {}
-func (*DescribeStmt) stmt()    {}
-func (*NoopStmt) stmt()        {}
-func (*AnalyzeStmt) stmt()     {}
-func (*ExplainStmt) stmt()     {}
-func (*UnionStmt) stmt()       {}
-func (*WithStmt) stmt()        {}
-func (*AlterStmt) stmt()       {}
-func (*SavepointStmt) stmt()   {}
+func (*CreateTableStmt) stmt()  {}
+func (*DropTableStmt) stmt()    {}
+func (*CreateIndexStmt) stmt()  {}
+func (*InsertStmt) stmt()       {}
+func (*UpdateStmt) stmt()       {}
+func (*DeleteStmt) stmt()       {}
+func (*SelectStmt) stmt()       {}
+func (*BeginStmt) stmt()        {}
+func (*SetIsolationStmt) stmt() {}
+func (*CommitStmt) stmt()       {}
+func (*RollbackStmt) stmt()     {}
+func (*SetStmt) stmt()          {}
+func (*ShowStmt) stmt()         {}
+func (*DescribeStmt) stmt()     {}
+func (*NoopStmt) stmt()         {}
+func (*AnalyzeStmt) stmt()      {}
+func (*ExplainStmt) stmt()      {}
+func (*UnionStmt) stmt()        {}
+func (*WithStmt) stmt()         {}
+func (*AlterStmt) stmt()        {}
+func (*SavepointStmt) stmt()    {}
 
 // 表达式
 type (
@@ -261,9 +267,10 @@ type (
 	}
 	// FrameBound 是帧的一个端点。Kind 取值：
 	// unbounded_preceding / preceding / current / following / unbounded_following。
+	// 偏移量用 float64 存，RANGE 帧允许 1 这种整数，也允许 0.5 这类小数。
 	FrameBound struct {
 		Kind string
-		N    int
+		N    float64
 	}
 )
 

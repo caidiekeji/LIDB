@@ -524,6 +524,22 @@ func (e *Engine) expired(table, id string) (bool, error) {
 	return int64(binary.BigEndian.Uint64(b)) <= e.now().Unix(), nil
 }
 
+// expiredAt 在指定快照序号上判断 TTL：可重复读要看到「那一刻」的截止时间，
+// 而不是此刻的。ttl 键本身也是版本化存储，直接按快照读即可。
+func (e *Engine) expiredAt(table, id string, ts uint64) (bool, error) {
+	b, err := e.db.NewSnapshotAt(ts).Get(ttlKey(table, id))
+	if errors.Is(err, arc.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if len(b) != 8 {
+		return false, nil
+	}
+	return int64(binary.BigEndian.Uint64(b)) <= e.now().Unix(), nil
+}
+
 // SweepExpired 物理删除一批已过期记录（记录 + 字段索引 + 排序索引 + TTL 元数据），
 // 顺带清掉过期的幂等键。返回值是两者之和。
 //

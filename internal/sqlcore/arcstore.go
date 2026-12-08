@@ -25,11 +25,91 @@ type DocStore interface {
 	DeleteRange(table, idPrefix string, limit int) (int, uint64, error)
 }
 
+// SnapStore 是可选能力：能按历史提交序号读（可重复读 / 时间旅行）。
+// 引擎与分片层都实现了它；内存测试 store 没实现时，隔离级别语法仍可用，
+// 但会退回「读最新」并在 BEGIN 时明确告知不支持。
+type SnapStore interface {
+	SnapshotTs() uint64
+	GetRecordAt(table, id string, ts uint64) (json.RawMessage, uint64, error)
+	ListPageAt(table, idPrefix, after string, limit int, ts uint64) (engine.Page, error)
+	QueryFieldPageAt(table, field, value, after string, limit int, ts uint64) (engine.Page, error)
+}
+
+// SnapshotTs 返回当前最新提交序号；store 不支持时 ok=false。
+func (s EngineStore) SnapshotTs() (uint64, bool) {
+	if ss, ok := s.S.(SnapStore); ok {
+		return ss.SnapshotTs(), true
+	}
+	return 0, false
+}
+
+// GetAt 在指定快照序号上读一行。
+func (s EngineStore) GetAt(table, id string, ts uint64) (Row, error) {
+	ss, ok := s.S.(SnapStore)
+	if !ok {
+		return Row{}, errNoSnapshot
+	}
+	doc, _, err := ss.GetRecordAt(table, id, ts)
+	if err != nil {
+		return Row{}, mapErr(err)
+	}
+	return Row{ID: id, Doc: doc, Ts: ts}, nil
+}
+
+// ScanPageAt 在指定快照序号上翻页。
+func (s EngineStore) ScanPageAt(table, after string, limit int, ts uint64) ([]Row, bool, error) {
+	ss, ok := s.S.(SnapStore)
+	if !ok {
+		return nil, false, errNoSnapshot
+	}
+	p, err := ss.ListPageAt(table, "", after, limit, ts)
+	if err != nil {
+		return nil, false, err
+	}
+	return toRows(p.Records), p.More, nil
+}
+
+// ByFieldAt 在指定快照序号上走二级索引等值查询。
+func (s EngineStore) ByFieldAt(table, field string, val Value, after string, limit int, ts uint64) ([]Row, bool, error) {
+	ss, ok := s.S.(SnapStore)
+	if !ok {
+		return nil, false, errNoSnapshot
+	}
+	p, err := ss.QueryFieldPageAt(table, field, indexValue(val), after, limit, ts)
+	if err != nil {
+		return nil, false, err
+	}
+	return toRows(p.Records), p.More, nil
+}
+
+var errNoSnapshot = fmt.Errorf("sql: this store cannot read a historical snapshot")
+
 // Counter 是可选能力：能直接数行数而不读文档。memStore 之类没实现的，
 // 执行器自动回落全表扫（慢但结果一样）。
 type Counter interface {
 	Count(table string) (int64, error)
 }
+
+// FieldCounter 是可选能力：不解析文档就能数「某一列的非空行数 / 不同取值个数」。
+// 引擎实现只扫记录键值、按字节匹配列名，等价于用覆盖索引做计数。
+type FieldCounter interface {
+	CountField(table, field string, distinct bool) (int64, error)
+}
+
+// CountField 走引擎的列计数快路径。
+func (s EngineStore) CountField(table, field string, distinct bool) (int64, error) {
+	if c, ok := s.S.(interface {
+		CountField(table, field string, distinct bool) (int64, error)
+	}); ok {
+		return c.CountField(table, field, distinct)
+	}
+	if e, ok := s.S.(*engine.Engine); ok {
+		return e.CountField(table, field, distinct)
+	}
+	return 0, errNoFieldCount
+}
+
+var errNoFieldCount = fmt.Errorf("sql: store does not support column counting")
 
 // EngineStore 把引擎/分片层的文档接口适配成 SQL 执行器要的 Store。
 type EngineStore struct {

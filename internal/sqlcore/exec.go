@@ -120,6 +120,10 @@ type Result struct {
 type Session struct {
 	db *DB
 	tx *txState
+	// isolation 是会话默认隔离级别；readTs 非 0 表示本次事务读了「定格快照」
+	// （可重复读 / 可串行化），此时所有读都走这个提交序号。
+	isolation string
+	readTs    uint64
 	// ctes 是当前语句里物化好的 CTE（WITH 生效期间非空）。查询时优先于真实表。
 	ctes map[string]*cteTable
 }
@@ -190,12 +194,25 @@ func (s *Session) execStmt(st Stmt, args []Value) (*Result, error) {
 			// 与 PG 一致：已经在事务里再发 BEGIN 只给警告，不报错（客户端会自己包 BEGIN）
 			return &Result{Tag: "BEGIN"}, nil
 		}
-		s.tx = &txState{}
+		if err := s.beginTx(x.Isolation); err != nil {
+			return nil, err
+		}
 		return &Result{Tag: "BEGIN"}, nil
+	case *SetIsolationStmt:
+		level, err := normalizeIsolation(x.Level)
+		if err != nil {
+			return nil, err
+		}
+		if s.tx != nil {
+			return nil, fmt.Errorf("sql: SET TRANSACTION must be issued before the first statement of a transaction")
+		}
+		s.isolation = level
+		return &Result{Tag: "SET"}, nil
 	case *CommitStmt:
 		if s.tx == nil {
 			return &Result{Tag: "COMMIT"}, nil // PG 里 COMMIT 无事务也只回 warning
 		}
+		s.readTs = 0
 		if s.tx.failed {
 			s.tx = nil
 			return nil, fmt.Errorf("sql: transaction is aborted, run ROLLBACK")
@@ -208,6 +225,7 @@ func (s *Session) execStmt(st Stmt, args []Value) (*Result, error) {
 		return &Result{Tag: "COMMIT"}, nil
 	case *RollbackStmt:
 		s.tx = nil
+		s.readTs = 0
 		return &Result{Tag: "ROLLBACK"}, nil
 	case *CreateTableStmt:
 		if err := s.noDDLInTx("CREATE TABLE"); err != nil {
@@ -453,6 +471,20 @@ func (s *Session) insert(x *InsertStmt, args []Value) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	// INSERT ... SELECT：先把查询跑完，结果转成常量行，再走下面同一条插入路径
+	if x.Sel != nil {
+		res, err := s.runQuery(x.Sel, args)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range res.Rows {
+			ex := make([]Expr, len(r))
+			for i, v := range r {
+				ex[i] = &LitExpr{V: v}
+			}
+			x.Rows = append(x.Rows, ex)
+		}
+	}
 	cols := x.Cols
 	if len(cols) == 0 {
 		for _, c := range sc.Columns {
@@ -580,6 +612,14 @@ func (s *Session) update(x *UpdateStmt, args []Value) (*Result, error) {
 	if x.Where == nil {
 		return nil, fmt.Errorf("sql: UPDATE without WHERE is refused; add a condition or use DROP TABLE")
 	}
+	// UPDATE/DELETE 的 WHERE 里也可能带子查询，跟 SELECT 走同一套改写
+	if hasSubquery(x.Where) {
+		w, err := s.rewriteSubqueries(x.Where, args)
+		if err != nil {
+			return nil, err
+		}
+		x.Where = w
+	}
 	for _, a := range x.Sets {
 		if _, ok := sc.colType(a.Col); !ok {
 			return nil, &ErrNoColumn{Name: a.Col, Table: x.Table}
@@ -654,6 +694,13 @@ func (s *Session) delete(x *DeleteStmt, args []Value) (*Result, error) {
 	}
 	if x.Where == nil {
 		return nil, fmt.Errorf("sql: DELETE without WHERE is refused; use DROP TABLE to remove all rows")
+	}
+	if hasSubquery(x.Where) {
+		w, err := s.rewriteSubqueries(x.Where, args)
+		if err != nil {
+			return nil, err
+		}
+		x.Where = w
 	}
 	rows, err := s.match(x.Table, sc, x.Where, args, false)
 	if err != nil {
@@ -810,20 +857,45 @@ func (s *Session) selectRows(x *SelectStmt, args []Value) (*Result, error) {
 // fastCount 识别「SELECT COUNT(*) FROM t」这种最朴素的全表计数，
 // 交给引擎的计数快路径（不解析 JSON、无 TTL 时跳过逐行过期检查）。
 func (s *Session) fastCount(x *SelectStmt) (int64, bool, error) {
+	if s.readTs != 0 {
+		return 0, false, nil // 定格快照下不能用「数最新」的快路径
+	}
+	if s.cte(x.Table) != nil {
+		return 0, false, nil // CTE 不是物理表，数不到引擎里
+	}
 	if x.Table == "" || x.FromSub != nil || len(x.Joins) > 0 || x.Where != nil ||
 		len(x.GroupBy) > 0 || x.Having != nil || x.Distinct || len(x.Items) != 1 || x.Items[0].Star {
 		return 0, false, nil
 	}
 	fe, ok := x.Items[0].Expr.(*FuncExpr)
-	if !ok || fe.Name != "count" || !fe.Star {
+	if !ok || fe.Name != "count" {
 		return 0, false, nil
 	}
-	c, ok := s.db.store.(Counter)
+	if fe.Star {
+		c, ok := s.db.store.(Counter)
+		if !ok {
+			return 0, false, nil
+		}
+		n, err := c.Count(x.Table)
+		return n, true, err
+	}
+	// COUNT(列) / COUNT(DISTINCT 列)：只看这一列的原始字节，不解码整行
+	if fe.Arg == nil || fe.Star {
+		return 0, false, nil
+	}
+	col, ok := fe.Arg.(*ColExpr)
+	if !ok || col.Qual != "" {
+		return 0, false, nil
+	}
+	fc, ok := s.db.store.(FieldCounter)
 	if !ok {
 		return 0, false, nil
 	}
-	n, err := c.Count(x.Table)
-	return n, true, err
+	n, err := fc.CountField(x.Table, col.Name, fe.Distinct)
+	if err != nil {
+		return 0, false, nil // 快路径不适用时安静回落全表扫
+	}
+	return n, true, nil
 }
 
 func aliasExists(items []SelectItem, name string) bool {
@@ -970,6 +1042,39 @@ func (s *Session) match(table string, sc *Schema, where Expr, args []Value, canS
 	return rows, nil
 }
 
+// snapStore 返回带「按快照读」能力的 store；不支持时 ok=false。
+func (s *Session) snapStore() (interface {
+	GetAt(table, id string, ts uint64) (Row, error)
+	ScanPageAt(table, after string, limit int, ts uint64) ([]Row, bool, error)
+	ByFieldAt(table, field string, val Value, after string, limit int, ts uint64) ([]Row, bool, error)
+}, bool) {
+	ss, ok := s.db.store.(interface {
+		GetAt(table, id string, ts uint64) (Row, error)
+		ScanPageAt(table, after string, limit int, ts uint64) ([]Row, bool, error)
+		ByFieldAt(table, field string, val Value, after string, limit int, ts uint64) ([]Row, bool, error)
+	})
+	return ss, ok
+}
+
+// scanPage 按当前读视图翻页：可重复读时读定格快照，否则读最新。
+func (s *Session) scanPage(table, after string, limit int) ([]Row, bool, error) {
+	if s.readTs != 0 {
+		if ss, ok := s.snapStore(); ok {
+			return ss.ScanPageAt(table, after, limit, s.readTs)
+		}
+	}
+	return s.db.store.ScanPage(table, after, limit)
+}
+
+func (s *Session) scanFieldPage(table, field string, val Value, after string, limit int) ([]Row, bool, error) {
+	if s.readTs != 0 {
+		if ss, ok := s.snapStore(); ok {
+			return ss.ByFieldAt(table, field, val, after, limit, s.readTs)
+		}
+	}
+	return s.db.store.ByField(table, field, val, after, limit)
+}
+
 func (s *Session) scanAll(table string, where Expr, args []Value, canStopEarly bool) ([]Row, error) {
 	if t := s.cte(table); t != nil {
 		return s.cteScan(t, where, args)
@@ -978,7 +1083,7 @@ func (s *Session) scanAll(table string, where Expr, args []Value, canStopEarly b
 	var out []Row
 	cursor := ""
 	for {
-		rows, more, err := s.db.store.ScanPage(table, cursor, pageSize)
+		rows, more, err := s.scanPage(table, cursor, pageSize)
 		if err != nil {
 			return nil, err
 		}
@@ -1018,7 +1123,7 @@ func (s *Session) scanByField(table, field string, val Value) ([]Row, error) {
 	var out []Row
 	cursor := ""
 	for {
-		rows, more, err := s.db.store.ByField(table, field, val, cursor, pageSize)
+		rows, more, err := s.scanFieldPage(table, field, val, cursor, pageSize)
 		if err != nil {
 			return nil, err
 		}

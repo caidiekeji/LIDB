@@ -6,6 +6,8 @@ package sqlcore
 
 import (
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 )
 
@@ -147,11 +149,19 @@ func frameBoundText(b FrameBound) string {
 	case "current":
 		return "CURRENT ROW"
 	case "preceding":
-		return fmt.Sprintf("%d PRECEDING", b.N)
+		return fmt.Sprintf("%s PRECEDING", numText(b.N))
 	case "following":
-		return fmt.Sprintf("%d FOLLOWING", b.N)
+		return fmt.Sprintf("%s FOLLOWING", numText(b.N))
 	}
 	return "?"
+}
+
+// numText 把帧偏移量打印成人类可读的短文本（整数不带小数点）。
+func numText(f float64) string {
+	if f == math.Trunc(f) {
+		return strconv.FormatInt(int64(f), 10)
+	}
+	return strconv.FormatFloat(f, 'f', -1, 64)
 }
 
 // scanLine 描述一张表的读取方式：主键点查 / 二级索引等值 / 复合索引 / 全表扫。

@@ -166,7 +166,13 @@ func peers(keys [][]Value, pos int) (int, int) {
 }
 
 // frameRange 算出 pos 处帧覆盖的下标区间（闭区间）；空帧返回 lo>hi。
-func frameRange(fr *FrameSpec, keys [][]Value, pos, n int) (int, int, error) {
+// desc 是该窗口 ORDER BY 首列的排序方向：RANGE 偏移帧是「值域」框，
+// 方向反了帧就会取反，所以必须把方向带进来。
+func frameRange(fr *FrameSpec, keys [][]Value, pos, n int, desc bool) (int, int, error) {
+	if fr.Unit == "range" && (fr.Start.Kind == "preceding" || fr.Start.Kind == "following" ||
+		fr.End.Kind == "preceding" || fr.End.Kind == "following") {
+		return rangeOffsetFrame(fr, keys, pos, n, desc)
+	}
 	bind := func(b FrameBound, isStart bool) (int, error) {
 		switch b.Kind {
 		case "unbounded_preceding":
@@ -183,15 +189,9 @@ func frameRange(fr *FrameSpec, keys [][]Value, pos, n int) (int, int, error) {
 			}
 			return pos, nil
 		case "preceding":
-			if fr.Unit == "range" {
-				return 0, fmt.Errorf("sql: RANGE with an offset is not supported; use ROWS BETWEEN")
-			}
-			return pos - b.N, nil
+			return pos - int(b.N), nil
 		case "following":
-			if fr.Unit == "range" {
-				return 0, fmt.Errorf("sql: RANGE with an offset is not supported; use ROWS BETWEEN")
-			}
-			return pos + b.N, nil
+			return pos + int(b.N), nil
 		}
 		return 0, fmt.Errorf("sql: unsupported frame bound")
 	}
@@ -210,6 +210,104 @@ func frameRange(fr *FrameSpec, keys [][]Value, pos, n int) (int, int, error) {
 		hi = n - 1
 	}
 	return lo, hi, nil
+}
+
+// rangeOffsetFrame 处理 RANGE <n> PRECEDING/FOLLOWING 这种按「值域」取帧的写法。
+// 语义：帧里放的是排序键落在 [起点值, 终点值] 之间的所有行（并列行一起进出）。
+// 只对单一数值排序键成立——多列排序键、文本键没有可定义的加减，直接报错而不是猜。
+func rangeOffsetFrame(fr *FrameSpec, keys [][]Value, pos, n int, desc bool) (int, int, error) {
+	if len(keys[pos]) != 1 {
+		return 0, 0, fmt.Errorf("sql: RANGE with an offset needs a single numeric ORDER BY key, got %d keys", len(keys[pos]))
+	}
+	cur := keys[pos][0]
+	if cur.IsNull() {
+		return 1, 0, nil // NULL 行不进入任何值域帧
+	}
+	// 排序方向决定「偏移的正负」和「谁在谁前面」
+	ordLess := func(a, b Value) bool {
+		c, inc := cmpValues(a, b)
+		if inc {
+			return false
+		}
+		if desc {
+			return c > 0
+		}
+		return c < 0
+	}
+	target := func(b FrameBound) (Value, error) {
+		// preceding = 排序序上更靠前，asc 是减、desc 是加；following 反过来。
+		up := b.Kind == "following"
+		add := up != desc // 需要往上加值的情况
+		return shiftValue(cur, b.N, add)
+	}
+	startOf := func(t Value) int {
+		for i := 0; i < n; i++ {
+			if !ordLess(keys[i][0], t) {
+				return i
+			}
+		}
+		return n
+	}
+	endOf := func(t Value) int {
+		hi := -1
+		for i := 0; i < n; i++ {
+			if !ordLess(t, keys[i][0]) {
+				hi = i
+			}
+		}
+		return hi
+	}
+	lo, hi := 0, n-1
+	switch fr.Start.Kind {
+	case "unbounded_preceding":
+		lo = 0
+	case "current":
+		lo, _ = peers(keys, pos)
+	case "preceding", "following":
+		t, err := target(fr.Start)
+		if err != nil {
+			return 0, 0, err
+		}
+		lo = startOf(t)
+	}
+	switch fr.End.Kind {
+	case "unbounded_following":
+		hi = n - 1
+	case "current":
+		_, hi = peers(keys, pos)
+	case "preceding", "following":
+		t, err := target(fr.End)
+		if err != nil {
+			return 0, 0, err
+		}
+		hi = endOf(t)
+	}
+	return lo, hi, nil
+}
+
+// shiftValue 给数值加/减一个偏移，保持定点精度。
+func shiftValue(v Value, k float64, add bool) (Value, error) {
+	sign := 1.0
+	if !add {
+		sign = -1
+	}
+	switch v.K {
+	case KInt:
+		return FloatVal(float64(v.I) + sign*k), nil
+	case KFloat:
+		return FloatVal(v.F + sign*k), nil
+	case KDec:
+		return DecVal(v.I + int64(sign*k*1e6)), nil
+	}
+	return NullVal(), fmt.Errorf("sql: RANGE with an offset needs a numeric ORDER BY key")
+}
+
+// windowDesc 取窗口 ORDER BY 首列的排序方向。
+func windowDesc(spec *WindowSpec) bool {
+	if spec == nil || len(spec.OrderBy) == 0 {
+		return false
+	}
+	return spec.OrderBy[0].Desc
 }
 
 // windowValues 在一个已排序的分区里填值。
@@ -241,7 +339,7 @@ func windowValues(fn *FuncExpr, spec *WindowSpec, keys [][]Value, idx []int, row
 		default:
 			lo, hi := 0, n-1
 			if spec.Frame != nil {
-				lo, hi, err = frameRange(spec.Frame, keys, pos, n)
+				lo, hi, err = frameRange(spec.Frame, keys, pos, n, windowDesc(spec))
 				if err != nil {
 					return err
 				}

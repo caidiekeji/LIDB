@@ -122,6 +122,12 @@ func eval(e Expr, row map[string]Value, args []Value) (Value, error) {
 				m = !m
 			}
 			return BoolVal(m), nil
+		case "||":
+			// 字符串连接：任一侧为 NULL 结果是 NULL（与 PG / SQL 标准一致）
+			if l.IsNull() || r.IsNull() {
+				return NullVal(), nil
+			}
+			return TextVal(l.Text() + r.Text()), nil
 		case "+", "-", "*", "/", "%":
 			return arith(x.Op, l, r)
 		}

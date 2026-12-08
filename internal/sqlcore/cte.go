@@ -8,8 +8,11 @@ package sqlcore
 //   - 一条 CTE 被引用两次只算一次（与 PG 的默认 MATERIALIZED 行为一致）；
 //   - 不需要在语法树上做名字替换，`FROM cte` 出现在派生表、JOIN、子查询里都成立。
 //
-// 边界：不支持 RECURSIVE（写了直接报错，不静默当成普通 CTE）；CTE 只读，
-// 往 CTE 里 INSERT/UPDATE/DELETE 会报错；CTE 与真实表同名时按 SQL 标准遮蔽真表。
+// 递归（WITH RECURSIVE）：`base UNION [ALL] 递归段` 按「工作表现在 + 迭代求值」执行，
+// 每轮把上一轮的新行当作表内容喂给递归段，直到没有新行为止（有迭代上限与总行数上限）。
+//
+// 边界：CTE 只读，往 CTE 里 INSERT/UPDATE/DELETE 会报错；CTE 与真实表同名时按 SQL 标准遮蔽真表；
+// 主体可以是 SELECT，也可以是 INSERT/UPDATE/DELETE（CTE 在它们的子查询里可见）。
 
 import (
 	"encoding/json"
@@ -24,10 +27,11 @@ type cteTable struct {
 }
 
 // execWith 依次物化每个 CTE，然后执行主体语句。
+const (
+	maxRecursiveRounds = 1000 // 迭代轮次上限，防死循环
+)
+
 func (s *Session) execWith(x *WithStmt, args []Value) (*Result, error) {
-	if x.Recursive {
-		return nil, fmt.Errorf("sql: WITH RECURSIVE is not supported")
-	}
 	saved := s.ctes
 	s.ctes = make(map[string]*cteTable, len(saved)+len(x.CTEs))
 	for k, v := range saved {
@@ -38,6 +42,15 @@ func (s *Session) execWith(x *WithStmt, args []Value) (*Result, error) {
 	for _, c := range x.CTEs {
 		if err := checkTableName(c.Name); err != nil {
 			return nil, fmt.Errorf("sql: bad CTE name %q", c.Name)
+		}
+		if stmtRefsTable(c.Sel, c.Name) {
+			if !x.Recursive {
+				return nil, fmt.Errorf("sql: CTE %q references itself; declare it with WITH RECURSIVE", c.Name)
+			}
+			if err := s.execRecursiveCTE(c, args); err != nil {
+				return nil, err
+			}
+			continue
 		}
 		res, err := s.runQuery(c.Sel, args)
 		if err != nil {
@@ -58,7 +71,180 @@ func (s *Session) execWith(x *WithStmt, args []Value) (*Result, error) {
 		t.sc.Table = c.Name
 		s.ctes[strings.ToLower(c.Name)] = t
 	}
-	return s.runQuery(x.Body, args)
+	switch b := x.Body.(type) {
+	case *SelectStmt, *UnionStmt, *WithStmt:
+		return s.runQuery(b, args)
+	}
+	// DML 主体：CTE 仍在 s.ctes 里可见（子查询、EXISTS 都能用）
+	return s.execStmt(x.Body, args)
+}
+
+// stmtRefsTable 判断一条语句（可能是 UNION / 嵌套 SELECT）是否引用了某张表名。
+func stmtRefsTable(st Stmt, name string) bool {
+	switch x := st.(type) {
+	case *SelectStmt:
+		if strings.EqualFold(x.Table, name) {
+			return true
+		}
+		for _, jn := range x.Joins {
+			if strings.EqualFold(jn.Table, name) {
+				return true
+			}
+		}
+		if x.FromSub != nil && stmtRefsTable(x.FromSub, name) {
+			return true
+		}
+		if exprRefsTable(x.Where, name) || exprRefsTable(x.Having, name) {
+			return true
+		}
+		for _, it := range x.Items {
+			if !it.Star && exprRefsTable(it.Expr, name) {
+				return true
+			}
+		}
+		return false
+	case *UnionStmt:
+		for _, part := range x.Parts {
+			if stmtRefsTable(part, name) {
+				return true
+			}
+		}
+		return false
+	case *WithStmt:
+		return stmtRefsTable(x.Body, name)
+	}
+	return false
+}
+
+// exprRefsTable 判断表达式里的子查询是否引用了某张表名。
+func exprRefsTable(e Expr, name string) bool {
+	switch x := e.(type) {
+	case nil:
+		return false
+	case *SubqueryExpr:
+		return stmtRefsTable(x.Sel, name)
+	case *ExistsExpr:
+		return stmtRefsTable(x.Sel, name)
+	case *ClosureExpr:
+		return false
+	case *InExpr:
+		for _, it := range x.List {
+			if exprRefsTable(it, name) {
+				return true
+			}
+		}
+		return exprRefsTable(x.X, name)
+	case *UnaryExpr:
+		return exprRefsTable(x.X, name)
+	case *BinaryExpr:
+		return exprRefsTable(x.L, name) || exprRefsTable(x.R, name)
+	case *BetweenExpr:
+		return exprRefsTable(x.X, name) || exprRefsTable(x.Lo, name) || exprRefsTable(x.Hi, name)
+	case *IsNullExpr:
+		return exprRefsTable(x.X, name)
+	case *FuncExpr:
+		for _, a := range x.Args {
+			if exprRefsTable(a, name) {
+				return true
+			}
+		}
+		return exprRefsTable(x.Arg, name)
+	case *WindowExpr:
+		return exprRefsTable(x.Fn, name)
+	}
+	return false
+}
+
+// execRecursiveCTE 迭代求值 `base UNION [ALL] 递归段`。
+func (s *Session) execRecursiveCTE(c CTE, args []Value) error {
+	u, ok := c.Sel.(*UnionStmt)
+	if !ok || len(u.Parts) < 2 || u.OrderBy != nil || u.Limit >= 0 || u.Offset > 0 {
+		return fmt.Errorf("sql: recursive CTE %q must be `base UNION [ALL] recursive` (ORDER BY / LIMIT go outside the CTE)", c.Name)
+	}
+	res, err := s.runQuery(u.Parts[0], args)
+	if err != nil {
+		return err
+	}
+	ncols := len(res.Columns)
+	if len(c.Cols) > 0 && len(c.Cols) != ncols {
+		return fmt.Errorf("sql: CTE %q declares %d columns but its query returns %d", c.Name, len(c.Cols), ncols)
+	}
+	names := res.Columns
+	if len(c.Cols) > 0 {
+		names = c.Cols
+	}
+	// 判定整条链是否去重：出现一次非 ALL 就整体去重（与 UNION 的语义一致）
+	dedupe := false
+	for _, all := range u.All {
+		if !all {
+			dedupe = true
+		}
+	}
+	all := make([][]Value, 0, len(res.Rows))
+	seen := map[string]bool{}
+	addRows := func(rows [][]Value) [][]Value {
+		var fresh [][]Value
+		for _, r := range rows {
+			if len(r) != ncols {
+				continue
+			}
+			k := rowsKey(r)
+			if dedupe && seen[k] {
+				continue
+			}
+			seen[k] = true
+			all = append(all, r)
+			fresh = append(fresh, r)
+		}
+		return fresh
+	}
+	working := addRows(res.Rows)
+
+	for round := 0; len(working) > 0; round++ {
+		if round >= maxRecursiveRounds {
+			return fmt.Errorf("sql: recursive CTE %q exceeded %d iterations", c.Name, maxRecursiveRounds)
+		}
+		if len(all) > maxScanRows {
+			return fmt.Errorf("sql: recursive CTE %q produced more than %d rows", c.Name, maxScanRows)
+		}
+		// 把「上一轮的新行」当作这张 CTE 的内容喂给递归段
+		wt, err := materialize(names, working)
+		if err != nil {
+			return err
+		}
+		wt.sc.Table = c.Name
+		s.ctes[strings.ToLower(c.Name)] = wt
+
+		var next [][]Value
+		for _, part := range u.Parts[1:] {
+			pr, err := s.runQuery(part, args)
+			if err != nil {
+				return err
+			}
+			if len(pr.Columns) != ncols {
+				return fmt.Errorf("sql: recursive CTE %q: each part must return %d columns, got %d", c.Name, ncols, len(pr.Columns))
+			}
+			next = append(next, pr.Rows...)
+		}
+		working = addRows(next)
+	}
+	final, err := materialize(names, all)
+	if err != nil {
+		return err
+	}
+	final.sc.Table = c.Name
+	s.ctes[strings.ToLower(c.Name)] = final
+	return nil
+}
+
+// rowsKey 给一行值拼去重键。
+func rowsKey(r []Value) string {
+	var b strings.Builder
+	for _, v := range r {
+		b.Write(v.JSON())
+		b.WriteByte(0x1f)
+	}
+	return b.String()
 }
 
 // materialize 把结果集变成一张可被扫描的内存表。

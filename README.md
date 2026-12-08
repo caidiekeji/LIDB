@@ -86,7 +86,7 @@ go build -o /tmp/lidb ./cmd/lidb && go build -o /tmp/replica ./cmd/replica && go
 go run ./tools/e2e -lidb /tmp/lidb -replica /tmp/replica -lidbctl /tmp/lidbctl -web web
 
 # 自家 SQL 通道验收（只用 Python 标准库，不需要任何数据库驱动）
-LIDB_KEY=<admin key> python3 scripts/sqlcheck/httpcheck.py    # 94 项（含 CTE/UNION/窗口/外键级联/ALTER/会话事务）
+LIDB_KEY=<admin key> python3 scripts/sqlcheck/httpcheck.py    # 131 项（含 CTE/UNION/窗口/外键级联/ALTER/会话事务）
 
 # 压测（写 + 检索混合）
 go run ./tools/loadgen -url http://127.0.0.1:9712 -token $KEY -n 3000 -dim 64 -q 1000 -c 8
@@ -100,7 +100,8 @@ go run ./tools/loadgen -url http://127.0.0.1:9712 -token $KEY -n 3000 -dim 64 -q
 | 单条 `INSERT` | 7,701 QPS @ c=1；11,715 @ c=16 |
 | `kill -9` 后恢复 | 2 秒重启，11.8 万行压测数据 + 97 行业务数据零丢失（WAL 回放） |
 | 全表 `COUNT(*)`（12 万行） | **42–59 ms**（原先 1,680 ms）：根因是每行都做一次 TTL 点查，改成先探测「表有没有 TTL」再决定要不要逐行过期检查，并把计数下沉到引擎按前缀数键、多分片并行求和 |
-| 全表 `COUNT(列)`（12 万行） | 410 ms — 这条要解码文档，所以快不了；仍无并行扫、无覆盖索引，写在表格里不粉饰 |
+| 全表 `COUNT(列)`（12 万行） | **52 ms**（原先 410 ms）：不再逐行 JSON 解码，改成在记录原始字节里精确匹配 `"col":`（覆盖索引式计数），多分片并行求和 |
+| 全表 `COUNT(DISTINCT 列)`（12 万行，1000 个不同取值） | **51 ms**：同上，跨分片合并取值集合后去重 |
 
 ## HTTP 接口（`Authorization: Bearer <key>`）
 
@@ -198,8 +199,10 @@ print(sql("SELECT id, name FROM users WHERE age > $1", [18])["rows"])
 ```
 
 支持的语句：`CREATE TABLE`、`DROP TABLE`、`CREATE [UNIQUE] INDEX`（单列与复合）、**`ALTER TABLE`（加列/删列/改列名/改表名）**、
-`INSERT`（多行、支持 `DEFAULT`）、`UPDATE`、`DELETE`、`SELECT`、`WITH`（CTE）、`UNION` / `UNION ALL`、
-`BEGIN` / `COMMIT` / `ROLLBACK` / **`SAVEPOINT` / `RELEASE` / `ROLLBACK TO SAVEPOINT`**、
+`INSERT`（多行、支持 `DEFAULT`、**`INSERT … SELECT`**）、`UPDATE`、`DELETE`、`SELECT`、
+`WITH`（CTE，**含 `WITH RECURSIVE`，主体可以是 `INSERT` / `UPDATE` / `DELETE`**）、`UNION` / `UNION ALL`、
+`BEGIN [ISOLATION LEVEL …]` / `COMMIT` / `ROLLBACK` / `SET TRANSACTION ISOLATION LEVEL …` /
+**`SAVEPOINT` / `RELEASE` / `ROLLBACK TO SAVEPOINT`**、
 `ANALYZE`、`EXPLAIN`，以及自省命令 `SHOW TABLES` / `DESCRIBE t`（`DESC t`、`SHOW COLUMNS FROM t` 等价）。
 
 关系能力（都能在业务查询里直接用，不是解析完就丢）：
@@ -207,12 +210,15 @@ print(sql("SELECT id, name FROM users WHERE age > $1", [18])["rows"])
 | 能力 | 说明 |
 |---|---|
 | 类型系统 | `int`、`float`、`text`、`bool`、`json`、**`decimal`**（定点，1e6 标度，加减乘除与 SUM/AVG 精确到 6 位）、**`date` / `timestamp`**（真校验：`2026-02-30` 直接报错，值规范化成 ISO 文本） |
-| 约束 | `PRIMARY KEY`、`NOT NULL`、**`DEFAULT`**（INSERT 缺列时补值，`ALTER ADD COLUMN` 回填存量行）、`UNIQUE`、**`CREATE UNIQUE INDEX`（含复合，写入时真判重）**、`CHECK (expr)`（按行求值）、`REFERENCES 父表(列)` 与**表级多列外键 `FOREIGN KEY (a,b) REFERENCES t(x,y)`**，`ON DELETE RESTRICT / CASCADE / SET NULL` 都会真的沿外键图传播（`SET DEFAULT` 明确报错） |
+| 表达式 | 算术与比较、`LIKE` / `IN` / `BETWEEN` / `IS [NOT] NULL`、**`||` 字符串连接**（任一侧为 NULL 结果为 NULL，与 SQL 标准一致）、`$1` 参数占位 |
+| 约束 | `PRIMARY KEY`、`NOT NULL`、**`DEFAULT`**（INSERT 缺列时补值，`ALTER ADD COLUMN` 回填存量行）、`UNIQUE`、**`CREATE UNIQUE INDEX`（含复合，写入时真判重）**、`CHECK (expr)`（按行求值）、`REFERENCES 父表(列)` 与**表级多列外键 `FOREIGN KEY (a,b) REFERENCES t(x,y)`**，`ON DELETE RESTRICT / CASCADE / SET NULL / SET DEFAULT` 都会真的沿外键图传播（默认值指回被删行时当场报错，不会写出悬空引用）、**`DEFERRABLE INITIALLY DEFERRED`**（延迟到 `COMMIT` 统一验，先插子行后插父行能过；自动提交下仍立即检查，与 PG 一致） |
 | 连接 | `INNER` / `LEFT` / **`RIGHT` / `FULL` / `CROSS`** JOIN，可连续多表；`ON` 为等值条件的 `AND` 组合；**外连接按书写顺序执行**（换序会改变语义，EXPLAIN 里会写明） |
 | 子查询 | `IN` / `EXISTS` / 标量子查询，**非关联的一次算完，关联的逐行绑定外层值**（按外层键值缓存，重复键不重算；内外层同名列不会串味） |
-| CTE / 集合 | `WITH a AS (...), b AS (...)`（物化成会话内临时表，被引用两次也只算一次；`WITH RECURSIVE` 明确报错）、`UNION` / `UNION ALL`（列数校验、链上出现一次非 `ALL` 就整体去重、末尾 `ORDER BY` 可用序号） |
-| 窗口函数 | `ROW_NUMBER / RANK / DENSE_RANK / COUNT / SUM / AVG / MIN / MAX / LAG / LEAD`，支持 `PARTITION BY`、**命名窗口 `WINDOW w AS (...)` + `OVER w`**、**`ROWS` / `RANGE` 帧**（`RANGE` 只支持无偏移边界，带偏移明确报错），累计帧走前缀和 |
+| CTE / 集合 | `WITH a AS (...), b AS (...)`（物化成会话内临时表，被引用两次也只算一次）、**`WITH RECURSIVE`**（`base UNION [ALL] 递归段`，工作表现在 + 迭代求值，`UNION` 去重可终止环，轮次上限 1000、行数上限 20 万，超了明确报错而不是卡死）、**`WITH … INSERT/UPDATE/DELETE`**（CTE 在 DML 的子查询里可见）、`UNION` / `UNION ALL`（列数校验、链上出现一次非 `ALL` 就整体去重、末尾 `ORDER BY` 可用序号） |
+| 窗口函数 | `ROW_NUMBER / RANK / DENSE_RANK / COUNT / SUM / AVG / MIN / MAX / LAG / LEAD`，支持 `PARTITION BY`、**命名窗口 `WINDOW w AS (...)` + `OVER w`**、**`ROWS` / `RANGE` 帧**（`RANGE` 支持带偏移的值域帧：`RANGE BETWEEN 5000 PRECEDING AND CURRENT ROW`，降序时偏移方向跟着翻转；多列/文本排序键没有可定义的加减，明确报错），累计帧走前缀和 |
 | 分组 | `GROUP BY` + `HAVING`（可含聚合）、`COUNT(DISTINCT col)`，`ORDER BY` 支持别名、限定名与数字序号 |
+| 隔离级别 | `BEGIN ISOLATION LEVEL READ COMMITTED / REPEATABLE READ / SERIALIZABLE`、`SET TRANSACTION ISOLATION LEVEL …`。`REPEATABLE READ` / `SERIALIZABLE` 在 `BEGIN` 时定格一个提交序号，事务内所有读（点查、全表扫、索引扫、TTL 判定）都看这个视图；写冲突靠提交时的前置版本校验发现。`READ UNCOMMITTED` 明确拒绝——本引擎从不暴露未提交行，假装支持才是骗人 |
+| 计数与扫描 | `COUNT(*)` 按前缀数键（不解码文档）；`COUNT(列)` / `COUNT(DISTINCT 列)` 在记录原始字节里精确取列（覆盖索引式计数）；翻页、索引查询、计数都在**分片间并行**。单分片内仍是单线程顺序扫，这是 LSM 的读路径决定的 |
 | 优化器 | 真有一个**基于代价的连接顺序搜索**：`joinplan.go` 把 WHERE 拆成合取项、按引用表算可达边，`n ≤ 8` 时用子集 DP 枚举连接顺序，代价模型是「行处理次数」（全表扫=行数、主键点查=1/行、索引等值、哈希建表+探测+输出，选择率取两侧 distinct 倒数较大者，无统计时按 1000 行 / 10%）；>8 张表退回书写顺序；**含外连接时锁死书写顺序**；`ANALYZE` 采到的行数与 distinct 数会进入代价 |
 | 执行计划 | `EXPLAIN <stmt>` 打印**真实会走的那条路径**：`JoinOrder (a → b → c) cost=… 已按代价重排/书写顺序已是最优/含外连接保持书写顺序`、每一步用 `IndexJoin` / `HashJoin` / `SeqScan` / `Filter`、窗口与 UNION/WITH 分段，没有统计时显示 `est=?` 而不编数字 |
 
@@ -259,13 +265,12 @@ curl -s -X POST http://127.0.0.1:9712/v2/sql -H "Authorization: Bearer $KEY" -H 
 
 | 仍不支持 | 现状 |
 |---|---|
-| `WITH RECURSIVE` | 明确报错；递归 CTE 需要迭代执行器，没做 |
-| `RANGE` 带偏移帧（`RANGE 1 PRECEDING`） | 明确报错；`ROWS` 全支持，`RANGE` 只支持无偏移边界 |
-| 关联子查询 + `UNION` | 明确报错（一段一段绑定的语义没实现） |
-| CTE 上做 DML（`WITH … INSERT/UPDATE/DELETE`） | 明确报错 |
-| `ON DELETE SET DEFAULT`、`DEFERRABLE` 约束 | 明确报错 |
-| 并行扫、覆盖索引 | 没做。`COUNT(*)` 已用计数快路径（12 万行 42–59 ms），但 `COUNT(列)` 仍要全表解码文档（410 ms） |
-| 隔离级别选择 | 只有快照读 + 写缓冲提交，没有 `SERIALIZABLE` 之类的开关 |
+| 单分片内的并行扫 | 分片之间是真并行（每片一个 goroutine，结果归并），但一个分片内部是一次顺序 LSM 扫。做片内并行要按 SST 文件切分并保证跨文件一致性，收益在 12 万行量级不明显，没做 |
+| 通用覆盖索引扫描 | 只有「计数」这类聚合能只读索引/字节而不解码文档；`SELECT a, b FROM t WHERE c = …` 仍要回表取整行（这是行存，不是列存） |
+| `DEFERRABLE` 的完整语义 | 只覆盖外键的子行检查；不支持 `SET CONSTRAINTS DEFERRED/IMMEDIATE` 运行时切换，也没有「父行删除延后判定」 |
+| 真正的 `SERIALIZABLE` | 现在是「快照读 + 提交时写冲突检测」（等价于 PG 的 REPEATABLE READ）。没做 SSI 谓词锁，**写偏斜（write skew）这类异常仍可能出现**——需要严格串行化时请自己加锁或用单行版本条件 |
+| CTE 内部再写 CTE / DML 改 CTE | CTE 是查询期临时结果，对它 `INSERT/UPDATE/DELETE` 明确报错；`WITH` 里套 `WITH` 可以，但被引用的 CTE 只读 |
+| 递归 CTE 的多分支与 `SEARCH/CYCLE` 子句 | 支持 `base UNION [ALL] 单段递归`；多段递归会按顺序各跑一遍，`SEARCH` / `CYCLE` 明确不支持 |
 
 语义边界（都是明确的取舍，不是没做完）：
 
@@ -277,8 +282,8 @@ curl -s -X POST http://127.0.0.1:9712/v2/sql -H "Authorization: Bearer $KEY" -H 
 | 默认值的回填 | `ALTER ADD COLUMN … DEFAULT x` 会重写存量行；表很大时这是一次全表写，心里要有数 |
 | 凭据 | 只有 API Key 一套（read / write / admin 三种作用域），SQL 与数据面共用 |
 
-验收脚本：`scripts/sqlcheck/httpcheck.py`（只用标准库，94 项，含只读 Key 的权限边界、CTE/UNION/窗口/
-外键级联/ALTER/会话事务）。
+验收脚本：`scripts/sqlcheck/httpcheck.py`（只用标准库，131 项，含只读 Key 的权限边界、CTE/递归 CTE/UNION/
+窗口帧/外键级联/ALTER/会话事务/隔离级别）。
 
 ## 分片
 

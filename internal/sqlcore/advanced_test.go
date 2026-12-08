@@ -36,14 +36,68 @@ func TestCTEReusedTwice(t *testing.T) {
 	checkRows(t, r, "6")
 }
 
-func TestCTERejectsRecursiveAndWrite(t *testing.T) {
+func TestCTERejectsWriteToCTE(t *testing.T) {
 	s := joinFixture(t)
-	if err := execErr(t, s, `WITH RECURSIVE r AS (SELECT 1) SELECT * FROM r`); !strings.Contains(err.Error(), "RECURSIVE") {
-		t.Fatalf("err = %v", err)
-	}
+	// CTE 是查询里的临时结果，不能当表改
 	if err := execErr(t, s, `WITH t AS (SELECT id FROM depts) DELETE FROM t`); !strings.Contains(err.Error(), "CTE") {
 		t.Fatalf("err = %v", err)
 	}
+	// 自引用但没写 RECURSIVE -> 明确提示
+	if err := execErr(t, s, `WITH t AS (SELECT 1 UNION ALL SELECT 1 FROM t) SELECT * FROM t`); !strings.Contains(err.Error(), "RECURSIVE") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestRecursiveCTE(t *testing.T) {
+	s := joinFixture(t)
+	// 计数到 5
+	r := mustExec(t, s, `WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5)
+		SELECT n FROM t ORDER BY n`)
+	checkRows(t, r, "1", "2", "3", "4", "5")
+
+	// UNION（去重）能终止环：沿 parent_id 往上爬，遇到重复即停
+	mustExec(t, s, `CREATE TABLE chain (id TEXT PRIMARY KEY, up TEXT)`)
+	mustExec(t, s, `INSERT INTO chain (id,up) VALUES ('a','b'), ('b','c'), ('c','a')`)
+	r2 := mustExec(t, s, `WITH RECURSIVE walk(id) AS (SELECT 'a' UNION SELECT c.up FROM chain c JOIN walk w ON c.id = w.id)
+		SELECT id FROM walk ORDER BY id`)
+	checkRows(t, r2, "a", "b", "c")
+
+	// 递归 CTE 参与 JOIN
+	r3 := mustExec(t, s, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3)
+		SELECT n.i, d.id FROM n CROSS JOIN depts d WHERE d.id = 'd1' ORDER BY n.i`)
+	checkRows(t, r3, "1|d1", "2|d1", "3|d1")
+
+	// 对递归 CTE 做 COUNT(*) 必须走物化结果，不能被「引擎计数快路径」截胡
+	r4 := mustExec(t, s, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10) SELECT COUNT(*) FROM n`)
+	checkRows(t, r4, "10")
+
+	// 递归次数上限：写死的死循环必须报错而不是卡住
+	err := execErr(t, s, `WITH RECURSIVE inf(n) AS (SELECT 1 UNION ALL SELECT n FROM inf) SELECT COUNT(*) FROM inf`)
+	if !strings.Contains(err.Error(), "recursive") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// 字符串连接 `||`
+func TestStringConcat(t *testing.T) {
+	s := joinFixture(t)
+	r := mustExec(t, s, `SELECT 'a' || 'b' AS c, name || '/' || id AS combo FROM depts WHERE id = 'd1'`)
+	checkRows(t, r, "ab|技术部/d1")
+	// NULL 参与连接结果为 NULL
+	checkRows(t, mustExec(t, s, `SELECT 'x' || NULL AS c`), "NULL")
+}
+
+// WITH 主体可以是 DML，CTE 在它的子查询里可见
+func TestWithDMLBody(t *testing.T) {
+	s := joinFixture(t)
+	mustExec(t, s, `WITH big AS (SELECT dept_id FROM emps GROUP BY dept_id HAVING COUNT(*) >= 2)
+		DELETE FROM emps WHERE dept_id IN (SELECT dept_id FROM big)`)
+	r := mustExec(t, s, `SELECT id FROM emps ORDER BY id`)
+	checkRows(t, r, "e3", "e4")
+
+	mustExec(t, s, `WITH d AS (SELECT 'd9' AS id) INSERT INTO depts (id, name) SELECT id, '新部门' FROM d`)
+	r2 := mustExec(t, s, `SELECT name FROM depts WHERE id = 'd9'`)
+	checkRows(t, r2, "新部门")
 }
 
 // ---------- UNION ----------
@@ -132,8 +186,33 @@ func TestWindowFrames(t *testing.T) {
 		FROM emps WHERE dept_id = 'd1' ORDER BY salary`)
 	checkRows(t, r4, "20000|0", "30000|1")
 
-	// RANGE 带偏移：明确报错
-	if err := execErr(t, s, `SELECT SUM(salary) OVER (ORDER BY salary RANGE BETWEEN 5 PRECEDING AND CURRENT ROW) FROM emps`); !strings.Contains(err.Error(), "RANGE") {
+	// RANGE 带偏移（值域帧）：窗口内是「排序键落在 [当前值-k, 当前值] 的行」
+	r5 := mustExec(t, s, `SELECT salary, SUM(salary) OVER (ORDER BY salary RANGE BETWEEN 5 PRECEDING AND CURRENT ROW) AS s
+		FROM emps WHERE dept_id = 'd1' ORDER BY salary`)
+	checkRows(t, r5, "20000|20000", "30000|30000")
+
+	r6 := mustExec(t, s, `SELECT salary, SUM(salary) OVER (ORDER BY salary RANGE BETWEEN 10000 PRECEDING AND CURRENT ROW) AS s
+		FROM emps WHERE dept_id = 'd1' ORDER BY salary`)
+	checkRows(t, r6, "20000|20000", "30000|50000")
+
+	// 降序：PRECEDING 是「值更大」的那一侧
+	r7 := mustExec(t, s, `SELECT salary, SUM(salary) OVER (ORDER BY salary DESC RANGE BETWEEN 10000 PRECEDING AND CURRENT ROW) AS s
+		FROM emps WHERE dept_id = 'd1' ORDER BY salary DESC`)
+	checkRows(t, r7, "30000|30000", "20000|50000")
+
+	// 双侧偏移 + 并列行整组进出
+	mustExec(t, s, `INSERT INTO emps (id,name,dept_id,salary) VALUES ('e6','周八','d1',25000)`)
+	r8 := mustExec(t, s, `SELECT salary, COUNT(*) OVER (ORDER BY salary RANGE BETWEEN 5000 PRECEDING AND 5000 FOLLOWING) AS c
+		FROM emps WHERE dept_id = 'd1' ORDER BY salary`)
+	checkRows(t, r8, "20000|2", "25000|3", "30000|2")
+	mustExec(t, s, `DELETE FROM emps WHERE id = 'e6'`)
+
+	// 多列排序键 + RANGE 偏移：没有可定义的值域，明确报错
+	if err := execErr(t, s, `SELECT SUM(salary) OVER (ORDER BY salary, id RANGE BETWEEN 5 PRECEDING AND CURRENT ROW) FROM emps`); !strings.Contains(err.Error(), "single numeric") {
+		t.Fatalf("err = %v", err)
+	}
+	// 文本键 + RANGE 偏移：没有加减语义，明确报错
+	if err := execErr(t, s, `SELECT COUNT(*) OVER (ORDER BY name RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM emps`); !strings.Contains(err.Error(), "numeric") {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -368,4 +447,93 @@ func TestOuterJoinWhereNullNotPushedDown(t *testing.T) {
 	// 内连接里的 IS NULL 照旧可用（下推是安全的）
 	r5 := mustExec(t, s, `SELECT p.id FROM depts p JOIN emps e ON e.dept_id = p.id WHERE e.id IS NULL`)
 	checkRows(t, r5)
+}
+
+// ---------- 关联 UNION 子查询 ----------
+
+func TestCorrelatedUnionSubquery(t *testing.T) {
+	s := joinFixture(t)
+	// 两段都按外层这一行绑定；UNION 的 ORDER BY + LIMIT 取最大的一段
+	r := mustExec(t, s, `SELECT d.id, (SELECT COUNT(*) FROM emps e WHERE e.dept_id = d.id
+		UNION ALL SELECT 0 ORDER BY 1 DESC LIMIT 1) AS c FROM depts d ORDER BY d.id`)
+	checkRows(t, r, "d1|2", "d2|1", "d3|0")
+}
+
+// ---------- ON DELETE SET DEFAULT ----------
+
+func TestForeignKeySetDefault(t *testing.T) {
+	s := New(newMemStore()).Session()
+	mustExec(t, s, `CREATE TABLE acc (id TEXT PRIMARY KEY, tenant TEXT NOT NULL)`)
+	mustExec(t, s, `CREATE UNIQUE INDEX acc_t ON acc (tenant, id)`)
+	mustExec(t, s, `INSERT INTO acc (id,tenant) VALUES ('a1','t1'), ('a9','t1')`)
+	mustExec(t, s, `CREATE TABLE post (id TEXT PRIMARY KEY, tenant TEXT NOT NULL DEFAULT 't1',
+		acc TEXT NOT NULL DEFAULT 'a9',
+		CONSTRAINT post_fk FOREIGN KEY (tenant, acc) REFERENCES acc (tenant, id) ON DELETE SET DEFAULT)`)
+	mustExec(t, s, `INSERT INTO post (id,tenant,acc) VALUES ('p1','t1','a1')`)
+	mustExec(t, s, `DELETE FROM acc WHERE id = 'a1'`)
+	r := mustExec(t, s, `SELECT id, acc FROM post`)
+	checkRows(t, r, "p1|a9")
+
+	// 默认值指回被删的那一行 -> 当场报错，不留悬空引用
+	mustExec(t, s, `CREATE TABLE post2 (id TEXT PRIMARY KEY, tenant TEXT NOT NULL DEFAULT 't1',
+		acc TEXT NOT NULL DEFAULT 'a1',
+		FOREIGN KEY (tenant, acc) REFERENCES acc (tenant, id) ON DELETE SET DEFAULT)`)
+	mustExec(t, s, `INSERT INTO post2 (id,tenant,acc) VALUES ('q1','t1','a9')`)
+	err := execErr(t, s, `DELETE FROM acc WHERE id = 'a9'`)
+	if !strings.Contains(err.Error(), "SET DEFAULT") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// ---------- DEFERRABLE INITIALLY DEFERRED ----------
+
+func TestForeignKeyDeferrable(t *testing.T) {
+	s := joinFixture(t)
+	mustExec(t, s, `CREATE TABLE pdef (id TEXT PRIMARY KEY)`)
+	mustExec(t, s, `CREATE TABLE cdef (
+		id TEXT PRIMARY KEY,
+		pid TEXT,
+		FOREIGN KEY (pid) REFERENCES pdef (id) DEFERRABLE INITIALLY DEFERRED
+	)`)
+	// 先插子行、后插父行：延迟到 COMMIT 才检查，顺序反了也能过
+	qs := func(sql string) (*Result, error) { return s.Exec(sql, nil) }
+	if _, err := qs(`BEGIN`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := qs(`INSERT INTO cdef (id, pid) VALUES ('c1', 'p1')`); err != nil {
+		t.Fatalf("deferred insert should not fail immediately: %v", err)
+	}
+	if _, err := qs(`INSERT INTO pdef (id) VALUES ('p1')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := qs(`COMMIT`); err != nil {
+		t.Fatalf("commit should pass: %v", err)
+	}
+	checkRows(t, mustExec(t, s, `SELECT id FROM cdef`), "c1")
+
+	// 留下悬空引用：COMMIT 必须报错，并且整笔回滚
+	if _, err := qs(`BEGIN`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := qs(`INSERT INTO cdef (id, pid) VALUES ('c2', 'missing')`); err != nil {
+		t.Fatalf("deferred insert should not fail immediately: %v", err)
+	}
+	_, err := qs(`COMMIT`)
+	if err == nil || !strings.Contains(err.Error(), "COMMIT") {
+		t.Fatalf("commit should fail on dangling fk, got %v", err)
+	}
+	checkRows(t, mustExec(t, s, `SELECT COUNT(*) FROM cdef`), "1")
+
+	// NOT DEFERRABLE：当场报错
+	mustExec(t, s, `CREATE TABLE cnow (id TEXT PRIMARY KEY, pid TEXT REFERENCES pdef (id))`)
+	err = execErr(t, s, `INSERT INTO cnow (id, pid) VALUES ('x', 'nope')`)
+	if !strings.Contains(err.Error(), "foreign key") {
+		t.Fatalf("err = %v", err)
+	}
+	// 自动提交下写了 DEFERRABLE 也没得延迟，同样当场报错（与 PG 一致）
+	mustExec(t, s, `CREATE TABLE cauto (id TEXT PRIMARY KEY, pid TEXT REFERENCES pdef (id) DEFERRABLE INITIALLY DEFERRED)`)
+	err = execErr(t, s, `INSERT INTO cauto (id, pid) VALUES ('y', 'nope')`)
+	if !strings.Contains(err.Error(), "foreign key") {
+		t.Fatalf("err = %v", err)
+	}
 }

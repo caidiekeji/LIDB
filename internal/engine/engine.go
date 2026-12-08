@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -307,11 +308,232 @@ func (e *Engine) ListPage(table, idPrefix, after string, limit int) (Page, error
 	return e.scanRecordPage(table, head, start, end, limit)
 }
 
+// ListPageAt 在指定提交序号上翻页（可重复读 / 时间旅行）。
+func (e *Engine) ListPageAt(table, idPrefix, after string, limit int, ts uint64) (Page, error) {
+	if !validName(table) {
+		return Page{}, fmt.Errorf("%w: bad table name", ErrInvalid)
+	}
+	limit = clampLimit(limit)
+	head := recPrefix + table + "|"
+	start := idPrefix
+	if after != "" {
+		if c := idAfter(after); c > start {
+			start = c
+		}
+	}
+	end := prefixEnd(head + idPrefix)
+	if end == "" {
+		end = prefixEnd(head)
+	}
+	if idPrefix == "" && after != "" {
+		end = prefixEnd(head)
+	}
+	return e.scanRecordPageAt(table, head, start, end, limit, e.db.NewSnapshotAt(ts))
+}
+
+// GetRecordAt 读指定提交序号上的版本。
+func (e *Engine) GetRecordAt(table, id string, ts uint64) (json.RawMessage, uint64, error) {
+	if !validName(table) || !validID(id) {
+		return nil, 0, fmt.Errorf("%w: bad table or id", ErrInvalid)
+	}
+	snap := e.db.NewSnapshotAt(ts)
+	v, err := snap.Get(recKey(table, id))
+	if err != nil {
+		return nil, 0, err
+	}
+	exp, err := e.expiredAt(table, id, snap.Ts())
+	if err != nil {
+		return nil, 0, err
+	}
+	if exp {
+		return nil, 0, arc.ErrNotFound
+	}
+	return json.RawMessage(v), snap.Ts(), nil
+}
+
+// SnapshotTs 返回当前最新提交序号，作为「可重复读」定格点。
+func (e *Engine) SnapshotTs() uint64 { return e.db.LastTs() }
+
 // tableHasTTL 判断这张表是否有过 TTL 写入。没有就不必为每一行做一次
 // 「查过期时间」的点查——这是全表扫描里最大的一笔冤枉开销（每行多一次读）。
 func (e *Engine) tableHasTTL(table string) bool {
 	kv, err := e.db.NewSnapshot().Scan(ttlPrefix+table+"|", prefixEnd(ttlPrefix+table+"|"), 1)
 	return err == nil && len(kv) > 0
+}
+
+// CountField 数某一列的非空行数（distinct=true 时数不同取值）。
+// 实现上只扫记录键值、按字节找 `"col":`，不做 JSON 反序列化——
+// 这就是「覆盖索引式」的计数：省掉解码，但不省 LSM 顺序扫。
+func (e *Engine) CountField(table, field string, distinct bool) (int64, error) {
+	if !validName(table) || !validName(field) {
+		return 0, fmt.Errorf("%w: bad table or field", ErrInvalid)
+	}
+	snap := e.db.NewSnapshot()
+	head := recPrefix + table + "|"
+	end := prefixEnd(head)
+	hasTTL := e.tableHasTTL(table)
+	needle := []byte(`"` + field + `":`)
+	var n int64
+	var seen map[string]struct{}
+	if distinct {
+		seen = map[string]struct{}{}
+	}
+	cursor := head
+	for {
+		kv, err := snap.Scan(cursor, end, 2000)
+		if err != nil {
+			return 0, err
+		}
+		if len(kv) == 0 {
+			break
+		}
+		for _, p := range kv {
+			if hasTTL {
+				id := strings.TrimPrefix(p.Key, head)
+				exp, err := e.expired(table, id)
+				if err != nil {
+					return 0, err
+				}
+				if exp {
+					continue
+				}
+			}
+			v, ok := fieldValueBytes(p.Value, needle)
+			if !ok {
+				continue
+			}
+			if !distinct {
+				n++
+				continue
+			}
+			if _, dup := seen[string(v)]; !dup {
+				seen[string(v)] = struct{}{}
+			}
+		}
+		cursor = idAfter(kv[len(kv)-1].Key)
+		if len(kv) < 2000 {
+			break
+		}
+	}
+	if distinct {
+		return int64(len(seen)), nil
+	}
+	return n, nil
+}
+
+// FieldValueSet 取某一列的全部非空取值（原始 JSON 片段），供跨分片合并 distinct。
+func (e *Engine) FieldValueSet(table, field string) (map[string]struct{}, error) {
+	if !validName(table) || !validName(field) {
+		return nil, fmt.Errorf("%w: bad table or field", ErrInvalid)
+	}
+	snap := e.db.NewSnapshot()
+	head := recPrefix + table + "|"
+	end := prefixEnd(head)
+	hasTTL := e.tableHasTTL(table)
+	needle := []byte(`"` + field + `":`)
+	out := map[string]struct{}{}
+	cursor := head
+	for {
+		kv, err := snap.Scan(cursor, end, 2000)
+		if err != nil {
+			return nil, err
+		}
+		if len(kv) == 0 {
+			break
+		}
+		for _, p := range kv {
+			if hasTTL {
+				id := strings.TrimPrefix(p.Key, head)
+				exp, err := e.expired(table, id)
+				if err != nil {
+					return nil, err
+				}
+				if exp {
+					continue
+				}
+			}
+			if v, ok := fieldValueBytes(p.Value, needle); ok {
+				out[string(v)] = struct{}{}
+			}
+		}
+		cursor = idAfter(kv[len(kv)-1].Key)
+		if len(kv) < 2000 {
+			break
+		}
+	}
+	return out, nil
+}
+
+// fieldValueBytes 在文档原始字节里取出某列的 JSON 值（不算 NULL）。
+// 必须精确截出一个值：直接把「列名之后的全部字节」当值会让不同行的同一取值
+// 因为后面的字段不同而被当成两个值（distinct 计数就错了）。
+func fieldValueBytes(doc, needle []byte) ([]byte, bool) {
+	i := bytes.Index(doc, needle)
+	if i < 0 {
+		return nil, false
+	}
+	rest := bytes.TrimLeft(doc[i+len(needle):], " ")
+	if len(rest) == 0 || bytes.HasPrefix(rest, []byte("null")) {
+		return nil, false
+	}
+	end := jsonValueEnd(rest)
+	if end <= 0 {
+		return nil, false
+	}
+	return rest[:end], true
+}
+
+// jsonValueEnd 返回从 b 开头的一个完整 JSON 值的字节长度（b 已是合法 JSON 片段）。
+func jsonValueEnd(b []byte) int {
+	if len(b) == 0 {
+		return 0
+	}
+	switch b[0] {
+	case '"':
+		for i := 1; i < len(b); i++ {
+			switch b[i] {
+			case '\\':
+				i++
+			case '"':
+				return i + 1
+			}
+		}
+		return 0
+	case '{', '[':
+		depth := 0
+		inStr := false
+		for i := 0; i < len(b); i++ {
+			c := b[i]
+			if inStr {
+				if c == '\\' {
+					i++
+				} else if c == '"' {
+					inStr = false
+				}
+				continue
+			}
+			switch c {
+			case '"':
+				inStr = true
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return i + 1
+				}
+			}
+		}
+		return 0
+	default:
+		for i := 0; i < len(b); i++ {
+			switch b[i] {
+			case ',', '}', ']', ' ', '\n', '\t', '\r':
+				return i
+			}
+		}
+		return len(b)
+	}
 }
 
 // CountRecords 只数行数，不读文档内容：用于 COUNT(*) 这类不关心具体值的查询。
@@ -360,7 +582,11 @@ func (e *Engine) CountRecords(table, idPrefix string) (int64, error) {
 
 // scanRecordPage 扫记录区间并在读路径过滤过期项。
 func (e *Engine) scanRecordPage(table, head, start, end string, limit int) (Page, error) {
-	snap := e.db.NewSnapshot()
+	return e.scanRecordPageAt(table, head, start, end, limit, e.db.NewSnapshot())
+}
+
+// scanRecordPageAt 与 scanRecordPage 相同，只是读指定的快照（时间旅行 / 可重复读）。
+func (e *Engine) scanRecordPageAt(table, head, start, end string, limit int, snap *arc.Snapshot) (Page, error) {
 	hasTTL := e.tableHasTTL(table)
 	out := make([]Record, 0, limit)
 	from := head + start
@@ -382,7 +608,7 @@ func (e *Engine) scanRecordPage(table, head, start, end string, limit int) (Page
 		for _, p := range kv {
 			id := strings.TrimPrefix(p.Key, head)
 			if hasTTL {
-				exp, err := e.expired(table, id)
+				exp, err := e.expiredAt(table, id, snap.Ts())
 				if err != nil {
 					return Page{}, err
 				}

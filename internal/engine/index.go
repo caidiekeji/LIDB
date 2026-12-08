@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/caidiekeji/LIDB/internal/arc"
 	"sort"
 	"strings"
 )
@@ -166,8 +167,25 @@ func (e *Engine) QueryOrderedKey(table, field string, enc []byte, afterID string
 // scanIndexPage 扫一段索引键（idx| 或 o|），把命中的记录读出来。
 // 索引可能残留（记录已删/已过期），所以「扫到 limit+1 条有效记录」才算这一页装满。
 func (e *Engine) scanIndexPage(table, prefix, start string, limit int) (Page, error) {
+	return e.scanIndexPageAt(table, prefix, start, limit, e.db.NewSnapshot())
+}
+
+// QueryFieldPageAt 在指定提交序号上做字段等值翻页。
+func (e *Engine) QueryFieldPageAt(table, field, value, after string, limit int, ts uint64) (Page, error) {
+	if !validName(table) || !validName(field) {
+		return Page{}, fmt.Errorf("%w: bad table or field", ErrInvalid)
+	}
+	limit = clampLimit(limit)
+	prefix := idxValuePrefix(table, field, value)
+	start := prefix
+	if after != "" {
+		start = idAfter(prefix + after)
+	}
+	return e.scanIndexPageAt(table, prefix, start, limit, e.db.NewSnapshotAt(ts))
+}
+
+func (e *Engine) scanIndexPageAt(table, prefix, start string, limit int, snap *arc.Snapshot) (Page, error) {
 	end := prefixEnd(prefix)
-	snap := e.db.NewSnapshot()
 	cursor := start
 	out := make([]Record, 0, limit)
 	for {
@@ -184,7 +202,7 @@ func (e *Engine) scanIndexPage(table, prefix, start string, limit int) (Page, er
 		}
 		for _, p := range kv {
 			id := p.Key[strings.LastIndex(p.Key, "|")+1:]
-			doc, ts, err := e.GetRecord(table, id)
+			doc, ts, err := e.GetRecordAt(table, id, snap.Ts())
 			if err != nil {
 				continue // 残留索引项：记录已删或已过期
 			}

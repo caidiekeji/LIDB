@@ -185,9 +185,10 @@ func (p *Parser) parseFrameBound() (FrameBound, error) {
 		}
 		return FrameBound{Kind: "current"}, nil
 	}
-	n, err := p.intLit()
+	// ROWS 帧要整数偏移，RANGE 帧允许小数（值域）。
+	n, err := p.numLit()
 	if err != nil {
-		return FrameBound{}, p.errf("expected frame bound")
+		return FrameBound{}, p.errf("expected frame bound offset")
 	}
 	if p.acceptKw("preceding") {
 		return FrameBound{Kind: "preceding", N: n}, nil
@@ -346,13 +347,21 @@ func (p *Parser) parseStmt() (Stmt, error) {
 	case "begin":
 		p.i++
 		p.acceptKw("transaction")
-		return &BeginStmt{}, nil
+		iso, err := p.parseIsolationClause()
+		if err != nil {
+			return nil, err
+		}
+		return &BeginStmt{Isolation: iso}, nil
 	case "start":
 		p.i++
 		if err := p.expectKw("transaction"); err != nil {
 			return nil, err
 		}
-		return &BeginStmt{}, nil
+		iso, err := p.parseIsolationClause()
+		if err != nil {
+			return nil, err
+		}
+		return &BeginStmt{Isolation: iso}, nil
 	case "commit":
 		p.i++
 		p.acceptKw("transaction")
@@ -374,8 +383,12 @@ func (p *Parser) parseStmt() (Stmt, error) {
 		}
 		return &RollbackStmt{}, nil
 	case "set":
-		// SET 的语法太杂（SET x = y / SET x TO y / SET TIME ZONE ...），
-		// 这里不求值也不校验，整条当无操作处理，原文留作日志。
+		// SET TRANSACTION ISOLATION LEVEL ... 单独识别：它改变读视图，不能当无操作。
+		if iso, ok, err := p.trySetTransactionIsolation(); ok || err != nil {
+			return iso, err
+		}
+		// 其余 SET 的语法太杂（SET x = y / SET x TO y / SET TIME ZONE ...），
+		// 不求值也不校验，整条当无操作处理，原文留作日志。
 		return &SetStmt{Text: p.rest()}, nil
 	case "reset":
 		return &SetStmt{Text: p.rest()}, nil
@@ -606,6 +619,7 @@ func (p *Parser) parseCreate() (Stmt, error) {
 					return nil, err
 				}
 				def.OnDelete = fk.OnDelete
+				def.Deferred = fk.Deferred
 				continue
 			case p.acceptKw("collate"):
 				return nil, p.errf("COLLATE is not supported")
@@ -632,7 +646,31 @@ func (p *Parser) parseCreate() (Stmt, error) {
 // parseFKAction 解析 ON DELETE / ON UPDATE 动作。ON UPDATE 一律按 CASCADE 语义处理
 // （与 ON DELETE 共用一套传播逻辑），其余动作按名字映射。
 func (p *Parser) parseFKAction(fk *FKDef) error {
-	for p.isKw("on") {
+	for p.isKw("on") || p.isKw("deferrable") || p.isKw("not") || p.isKw("initially") {
+		// DEFERRABLE / NOT DEFERRABLE / INITIALLY DEFERRED|IMMEDIATE：
+		// 只有 DEFERRABLE INITIALLY DEFERRED 才真正延迟到 COMMIT 检查，
+		// 其余写法按立即检查处理（语义等价，不必假装支持 SET CONSTRAINTS）。
+		if p.acceptKw("deferrable") {
+			fk.Deferred = true
+			continue
+		}
+		if p.acceptKw("not") {
+			if err := p.expectKw("deferrable"); err != nil {
+				return err
+			}
+			fk.Deferred = false
+			continue
+		}
+		if p.acceptKw("initially") {
+			switch {
+			case p.acceptKw("deferred"):
+				fk.Deferred = true
+			case p.acceptKw("immediate"):
+			default:
+				return p.errf("expected DEFERRED or IMMEDIATE after INITIALLY")
+			}
+			continue
+		}
 		p.i++
 		isDelete := p.acceptKw("delete")
 		if !isDelete {
@@ -650,7 +688,7 @@ func (p *Parser) parseFKAction(fk *FKDef) error {
 			if p.acceptKw("null") {
 				action = "set_null"
 			} else if p.acceptKw("default") {
-				return p.errf("ON DELETE SET DEFAULT is not supported")
+				action = "set_default"
 			} else {
 				return p.errf("expected NULL or DEFAULT after SET")
 			}
@@ -807,6 +845,19 @@ func (p *Parser) parseInsert() (Stmt, error) {
 		if err := p.expectPunct(")"); err != nil {
 			return nil, err
 		}
+	}
+	// INSERT INTO t (cols) SELECT ...：源可以是 SELECT / UNION / 带 WITH 的查询
+	switch kw := strings.ToLower(p.peek().Text); kw {
+	case "select", "with":
+		sel, err := p.parseSelect()
+		if err != nil {
+			return nil, err
+		}
+		st.Sel = sel
+		return st, nil
+	case "values":
+	default:
+		return nil, p.errf("expected VALUES or SELECT after INSERT INTO %s", table)
 	}
 	if err := p.expectKw("values"); err != nil {
 		return nil, err
@@ -992,14 +1043,36 @@ func (p *Parser) parseWith() (Stmt, error) {
 		}
 		break
 	}
-	if !p.isKw("select") && !(p.peek().Kind == TokPunct && p.peek().Text == "(") {
-		return nil, p.errf("WITH must be followed by a SELECT body (CTE + INSERT/UPDATE/DELETE is not supported)")
+	// 主体可以是 SELECT，也可以是 INSERT/UPDATE/DELETE（PG 允许，CTE 在它们的
+	// 子查询里可见）；DDL 不在此列，写 CREATE 会走到下面的报错分支。
+	switch kw := strings.ToLower(p.peek().Text); kw {
+	case "select", "with":
+		body, err := p.parseSelect()
+		if err != nil {
+			return nil, err
+		}
+		st.Body = body
+	case "insert":
+		body, err := p.parseInsert()
+		if err != nil {
+			return nil, err
+		}
+		st.Body = body
+	case "update":
+		body, err := p.parseUpdate()
+		if err != nil {
+			return nil, err
+		}
+		st.Body = body
+	case "delete":
+		body, err := p.parseDelete()
+		if err != nil {
+			return nil, err
+		}
+		st.Body = body
+	default:
+		return nil, p.errf("WITH must be followed by SELECT / INSERT / UPDATE / DELETE")
 	}
-	body, err := p.parseSelect()
-	if err != nil {
-		return nil, err
-	}
-	st.Body = body
 	return st, nil
 }
 
@@ -1137,8 +1210,9 @@ func (p *Parser) parseSelectCore() (*SelectStmt, error) {
 					return nil, err
 				}
 				item.Alias = alias
-			} else if t := p.peek(); t.Kind == TokIdent {
-				// 省略 AS 的别名，只在不是关键字时接受
+			} else if t := p.peek(); t.Kind == TokIdent && !isClauseKw(t.Text) {
+				// 省略 AS 的别名，只在不是子句关键字时接受（否则 `SELECT 1 UNION ALL …`
+				// 里的 UNION 会被当成别名，后面的 ALL 就炸了）
 				item.Alias = t.Text
 				p.i++
 			}
@@ -1151,6 +1225,9 @@ func (p *Parser) parseSelectCore() (*SelectStmt, error) {
 	}
 	// SELECT 1 / SELECT version() 这类没有 FROM 的查询，PG 允许，这里也支持
 	if !p.isKw("from") {
+		if err := p.parseSelectTail(st); err != nil {
+			return nil, err
+		}
 		return st, nil
 	}
 	p.next()
@@ -1331,9 +1408,19 @@ joinLoop:
 			break
 		}
 	}
+	if err := p.parseSelectTail(st); err != nil {
+		return nil, err
+	}
+	return st, nil
+}
+
+// parseSelectTail 解析 SELECT 的尾部子句：ORDER BY / LIMIT / OFFSET。
+// 没有 FROM 的查询（SELECT 1 UNION ALL SELECT 0 ORDER BY 1）也要走这里，
+// 否则尾部排序会留给上层去猜，UNION 链就解析不了。
+func (p *Parser) parseSelectTail(st *SelectStmt) error {
 	if p.acceptKw("order") {
 		if err := p.expectKw("by"); err != nil {
-			return nil, err
+			return err
 		}
 		for {
 			// ORDER BY 1 这种按输出列序号排序的写法很常见，保留成文本交给执行器解析
@@ -1344,7 +1431,7 @@ joinLoop:
 			} else {
 				c, err := p.qualified()
 				if err != nil {
-					return nil, err
+					return err
 				}
 				col = c
 			}
@@ -1364,24 +1451,81 @@ joinLoop:
 	if p.acceptKw("limit") {
 		n, err := p.intLit()
 		if err != nil {
-			return nil, err
+			return err
 		}
 		st.Limit = n
 		if p.acceptKw("offset") {
 			o, err := p.intLit()
 			if err != nil {
-				return nil, err
+				return err
 			}
 			st.Offset = o
 		}
 	} else if p.acceptKw("offset") {
 		o, err := p.intLit()
 		if err != nil {
-			return nil, err
+			return err
 		}
 		st.Offset = o
 	}
-	return st, nil
+	return nil
+}
+
+// parseIsolationClause 解析 `ISOLATION LEVEL READ COMMITTED` 这类从句，没写返回空串。
+func (p *Parser) parseIsolationClause() (string, error) {
+	if !p.acceptKw("isolation") {
+		return "", nil
+	}
+	if err := p.expectKw("level"); err != nil {
+		return "", err
+	}
+	switch {
+	case p.acceptKw("serializable"):
+		return "serializable", nil
+	case p.acceptKw("repeatable"):
+		if err := p.expectKw("read"); err != nil {
+			return "", err
+		}
+		return "repeatable read", nil
+	case p.acceptKw("read"):
+		switch {
+		case p.acceptKw("committed"):
+			return "read committed", nil
+		case p.acceptKw("uncommitted"):
+			return "read uncommitted", nil
+		}
+		return "", p.errf("expected COMMITTED or UNCOMMITTED after READ")
+	}
+	return "", p.errf("expected ISOLATION LEVEL READ COMMITTED / REPEATABLE READ / SERIALIZABLE")
+}
+
+// trySetTransactionIsolation 识别 `SET TRANSACTION ISOLATION LEVEL ...`。
+func (p *Parser) trySetTransactionIsolation() (Stmt, bool, error) {
+	save := p.i
+	p.next() // set
+	p.acceptKw("session")
+	if !p.acceptKw("transaction") {
+		p.i = save
+		return nil, false, nil
+	}
+	iso, err := p.parseIsolationClause()
+	if err != nil {
+		return nil, true, err
+	}
+	return &SetIsolationStmt{Level: iso}, true, nil
+}
+
+func (p *Parser) numLit() (float64, error) {
+	t := p.peek()
+	if t.Kind != TokNumber {
+		return 0, p.errf("expected number")
+	}
+	p.i++
+	n, err := strconv.ParseFloat(t.Text, 64)
+	if err != nil {
+		return 0, p.errf("bad number %q", t.Text)
+	}
+	return n, nil
 }
 
 func (p *Parser) intLit() (int, error) {
@@ -1443,7 +1587,7 @@ func (p *Parser) parseNot() (Expr, error) {
 }
 
 func (p *Parser) parseCmp() (Expr, error) {
-	l, err := p.parseAdd()
+	l, err := p.parseConcat()
 	if err != nil {
 		return nil, err
 	}
@@ -1556,6 +1700,27 @@ func (p *Parser) parseBetween(l Expr, not bool) (Expr, error) {
 		return nil, err
 	}
 	return &BetweenExpr{X: l, Lo: lo, Hi: hi, Not: not}, nil
+}
+
+// parseConcat 处理字符串连接 `||`：优先级比 + - 低、比比较运算高（与 PG 一致）。
+func (p *Parser) parseConcat() (Expr, error) {
+	l, err := p.parseAdd()
+	if err != nil {
+		return nil, err
+	}
+	for {
+		t := p.peek()
+		if t.Kind == TokOp && t.Text == "||" {
+			p.i++
+			r, err := p.parseAdd()
+			if err != nil {
+				return nil, err
+			}
+			l = &BinaryExpr{Op: "||", L: l, R: r}
+			continue
+		}
+		return l, nil
+	}
 }
 
 func (p *Parser) parseAdd() (Expr, error) {
@@ -1783,7 +1948,8 @@ func (p *Parser) qualified() (string, error) {
 func isClauseKw(s string) bool {
 	switch strings.ToLower(s) {
 	case "where", "group", "order", "limit", "offset", "join", "inner", "left", "right",
-		"full", "cross", "on", "having", "union", "for", "as":
+		"full", "cross", "on", "having", "union", "intersect", "except", "all", "distinct",
+		"for", "as", "window", "returning", "using", "natural":
 		return true
 	}
 	return false

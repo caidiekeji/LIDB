@@ -404,6 +404,137 @@ func (s *Shards) CountRecords(table, idPrefix string) (int64, error) {
 	return total, nil
 }
 
+// SnapshotTs 取最新的提交序号（各分片取最大；分片之间时间戳同源递增）。
+func (s *Shards) SnapshotTs() uint64 {
+	s.barrier.RLock()
+	defer s.barrier.RUnlock()
+	var max uint64
+	for _, e := range s.engines {
+		if ts := e.SnapshotTs(); ts > max {
+			max = ts
+		}
+	}
+	return max
+}
+
+// GetRecordAt 在指定提交序号上读一行。
+func (s *Shards) GetRecordAt(table, id string, ts uint64) (json.RawMessage, uint64, error) {
+	s.barrier.RLock()
+	e := s.pick(table, id)
+	s.barrier.RUnlock()
+	return e.GetRecordAt(table, id, ts)
+}
+
+// ListPageAt 各分片并行按指定快照翻页后归并。
+func (s *Shards) ListPageAt(table, idPrefix, after string, limit int, ts uint64) (engine.Page, error) {
+	s.barrier.RLock()
+	engines := append([]*engine.Engine(nil), s.engines...)
+	s.barrier.RUnlock()
+	res := make([]engine.Page, len(engines))
+	errs := make([]error, len(engines))
+	var wg sync.WaitGroup
+	for i, e := range engines {
+		wg.Add(1)
+		go func(i int, e *engine.Engine) {
+			defer wg.Done()
+			res[i], errs[i] = e.ListPageAt(table, idPrefix, after, limit, ts)
+		}(i, e)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return engine.Page{}, err
+		}
+	}
+	parts := make([][]engine.Record, len(res))
+	more := false
+	for i, p := range res {
+		parts[i] = p.Records
+		more = more || p.More
+	}
+	return mergePage(parts, more, limit), nil
+}
+
+// QueryFieldPageAt 各分片并行按指定快照做字段等值翻页后归并。
+func (s *Shards) QueryFieldPageAt(table, field, value, after string, limit int, ts uint64) (engine.Page, error) {
+	s.barrier.RLock()
+	engines := append([]*engine.Engine(nil), s.engines...)
+	s.barrier.RUnlock()
+	res := make([]engine.Page, len(engines))
+	errs := make([]error, len(engines))
+	var wg sync.WaitGroup
+	for i, e := range engines {
+		wg.Add(1)
+		go func(i int, e *engine.Engine) {
+			defer wg.Done()
+			res[i], errs[i] = e.QueryFieldPageAt(table, field, value, after, limit, ts)
+		}(i, e)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return engine.Page{}, err
+		}
+	}
+	parts := make([][]engine.Record, len(res))
+	more := false
+	for i, p := range res {
+		parts[i] = p.Records
+		more = more || p.More
+	}
+	return mergePage(parts, more, limit), nil
+}
+
+// CountField 各分片并行数某一列的非空行数（distinct 时数不同取值）。
+func (s *Shards) CountField(table, field string, distinct bool) (int64, error) {
+	s.barrier.RLock()
+	engines := append([]*engine.Engine(nil), s.engines...)
+	s.barrier.RUnlock()
+	var total int64
+	var firstErr error
+	var mu sync.Mutex
+	sets := make([]map[string]struct{}, len(engines))
+	var wg sync.WaitGroup
+	for i, e := range engines {
+		wg.Add(1)
+		go func(i int, e *engine.Engine) {
+			defer wg.Done()
+			if distinct {
+				set, err := e.FieldValueSet(table, field)
+				mu.Lock()
+				defer mu.Unlock()
+				if err != nil && firstErr == nil {
+					firstErr = err
+				}
+				sets[i] = set
+				return
+			}
+			n, err := e.CountField(table, field, false)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
+			total += n
+		}(i, e)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return 0, firstErr
+	}
+	if distinct {
+		// 跨分片同值要算一个：用小集合合并，最后取大小
+		merged := map[string]struct{}{}
+		for _, set := range sets {
+			for v := range set {
+				merged[v] = struct{}{}
+			}
+		}
+		return int64(len(merged)), nil
+	}
+	return total, nil
+}
+
 func (s *Shards) ReindexTable(table string) (int, error) {
 	s.barrier.Lock()
 	defer s.barrier.Unlock()

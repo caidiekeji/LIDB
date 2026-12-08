@@ -50,6 +50,16 @@ type Snapshot struct {
 // NewSnapshot 创建当前最新提交序号的快照。
 func (d *DB) NewSnapshot() *Snapshot { return &Snapshot{db: d, ts: d.LastTs()} }
 
+// NewSnapshotAt 在历史提交序号上建快照（时间旅行读）。
+// ts 超过当前最新序号时按最新处理——调用方拿到的 ts 一定来自本节点，
+// 这种越界只可能出现在切主/重启之后，按最新读比报错更有用。
+func (d *DB) NewSnapshotAt(ts uint64) *Snapshot {
+	if last := d.LastTs(); ts == 0 || ts > last {
+		ts = last
+	}
+	return &Snapshot{db: d, ts: ts}
+}
+
 // Ts 返回快照序号。
 func (s *Snapshot) Ts() uint64 { return s.ts }
 

@@ -1,3 +1,10 @@
+2026-12-09 0.14.0 递归 CTE：`WITH RECURSIVE t(n) AS (base UNION [ALL] 递归段) …` 按「工作表现在 + 迭代求值」跑——每轮把上一轮新行物化成该 CTE 的内容喂给递归段，`UNION` 去重可终止环，轮次上限 1000、总行数上限 20 万，超了明确报错不卡死；自引用但没写 RECURSIVE 会提示而不是当成普通 CTE
+2026-12-09 0.14.0 CTE 主体放开成 DML：`WITH … INSERT/UPDATE/DELETE`（CTE 在 DML 的子查询里可见）；顺带补上 `INSERT … SELECT`（含 UNION / 带 WITH 的源），以及 UPDATE/DELETE 的 WHERE 里带子查询（原先直接「cannot evaluate expression」）
+2026-12-09 0.14.0 RANGE 值域帧：`RANGE BETWEEN n PRECEDING/FOLLOWING ...` 按排序键的值域取帧（并列行整组进出，降序时偏移方向跟着翻转）；多列/文本排序键无可定义加减，明确报错。实测 d01 薪资 18000/21000/23000/26000/42000，`RANGE 4000 PRECEDING` 给出 18000/39000/44000/49000/42000，与逐行手算一致
+2026-12-09 0.14.0 约束补全：`ON DELETE SET DEFAULT`（子表键取自己的外键列、无 DEFAULT 置 NULL、NOT NULL 无默认报错、默认值指回被删行当场报错）；外键 `DEFERRABLE INITIALLY DEFERRED` 延迟到 COMMIT 统一验（事务里记表名，提交前全扫一遍校验，自动提交下仍立即检查）；列约束改成任意顺序解析，`COLLATE` / `AUTO_INCREMENT` 明确拒绝
+2026-12-09 0.14.0 隔离级别：`BEGIN [ISOLATION LEVEL READ COMMITTED|REPEATABLE READ|SERIALIZABLE]`、`SET TRANSACTION ISOLATION LEVEL …`；RR/串行化在 BEGIN 时定格提交序号，读（点查/全表扫/索引扫/TTL 判定）全走该快照——arc 加 `NewSnapshotAt`、engine 加 `GetRecordAt/ListPageAt/QueryFieldPageAt/expiredAt`、shard 加并行 At 版本；`READ UNCOMMITTED` 明确拒绝
+2026-12-09 0.14.0 覆盖计数与并行：`COUNT(列)` / `COUNT(DISTINCT 列)` 不再解码文档，在记录原始字节里精确截取该列的 JSON 值（修掉「同一取值因后续字段不同被当成两个」的坑），分片间并行求和；12 万行 `COUNT(v)` 410ms → 52ms、`COUNT(DISTINCT k)` 51ms
+2026-12-09 0.14.0 解析器/求值补齐：`||` 字符串连接（优先级低于 + -、高于比较，NULL 传染）；`WITH RECURSIVE` 里对 CTE 做 `COUNT(*)` 不再被「引擎计数快路径」截胡（CTE 不是物理表，返回 0 是错的）
 2026-12-09 0.13.0 连接顺序真优化：新增 `internal/sqlcore/joinplan.go`——把 WHERE 拆成合取项、按引用表算可达边，`n ≤ 8` 用子集 DP 枚举连接顺序，代价模型是「行处理次数」（全表扫=行数、主键点查=1/行、索引等值、哈希建表+探测+输出，选择率取两侧 distinct 倒数较大者，无统计按 1000 行/10%）；>8 表退回书写顺序；含外连接时锁书写顺序。EXPLAIN 增 JoinOrder + cost + 三种说明（已重排/已最优/外连接保持）
 2026-12-09 0.13.0 CTE 与集合操作：`WITH a AS (...), b AS (...) …` 物化成会话内临时表（被引用两次只算一次、可链式引用、可再 JOIN；`WITH RECURSIVE` 与 CTE 上做 DML 明确报错）；`UNION` / `UNION ALL` 统一入口 `runQuery`，列数校验、链上出现一次非 ALL 就整体去重、末尾 ORDER BY 支持列名与序号
 2026-12-09 0.13.0 关联子查询：新增 `correlate.go`，内层引用外层列时包成闭包，逐行把外层列绑成常量后走正常执行器，按外层键值缓存；`ClosureExpr.Outer` 让谓词下推看得到外层依赖。修掉「内外层同名列被一起替换成常量」的真 bug（`x.dept_id = e.dept_id` 曾整体变成 `'d1'='d1'`，结果是全表计数）——现在只替换外层那一侧

@@ -101,6 +101,9 @@
         <button class="chip" data-sql="SELECT o.id, o.total_amount, LAG(o.total_amount) OVER (PARTITION BY o.status ORDER BY o.total_amount) AS prev, SUM(o.total_amount) OVER (ORDER BY o.total_amount ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run FROM orders o LIMIT 8">LAG + ROWS 帧</button>
         <button class="chip" data-sql="SELECT d.name AS dept, e.name AS emp FROM departments d FULL JOIN employees e ON e.dept_id = d.id ORDER BY d.name, e.name LIMIT 10">FULL JOIN 双向补空</button>
         <button class="chip" data-sql="EXPLAIN SELECT e.name, d.name, p.name AS parent FROM employees e JOIN departments d ON d.id = e.dept_id JOIN departments p ON p.id = d.parent_id">EXPLAIN 连接顺序与代价</button>
+        <button class="chip" data-sql="WITH RECURSIVE walk(id, lvl) AS (SELECT id, 1 FROM departments WHERE parent_id = '' OR parent_id IS NULL UNION ALL SELECT d.id, w.lvl + 1 FROM departments d JOIN walk w ON d.parent_id = w.id) SELECT id, lvl FROM walk ORDER BY lvl, id">递归 CTE（WITH RECURSIVE）</button>
+        <button class="chip" data-sql="SELECT salary, SUM(salary) OVER (ORDER BY salary RANGE BETWEEN 5000 PRECEDING AND CURRENT ROW) AS band FROM employees WHERE dept_id = 'd01' ORDER BY salary">RANGE 值域帧</button>
+        <button class="chip" data-sql="SELECT COUNT(*) AS rows_all, COUNT(email) AS emails, COUNT(DISTINCT dept_id) AS depts FROM employees">COUNT(列) 覆盖计数</button>
         <button class="chip" data-sql="DESCRIBE payments">DESCRIBE payments（约束/外键）</button>
         <button class="chip" data-sql="SELECT version()">version()</button>
       </div>

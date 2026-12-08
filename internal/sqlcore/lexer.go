@@ -137,7 +137,7 @@ func Lex(src string) ([]Token, error) {
 				two = src[i : i+2]
 			}
 			switch two {
-			case "<=", ">=", "<>", "!=":
+			case "<=", ">=", "<>", "!=", "||":
 				out = append(out, Token{Kind: TokOp, Text: two, Pos: i})
 				i += 2
 				continue

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 )
 
 // ErrConflict 表示写入的前置版本条件不满足（乐观锁失败）。
@@ -34,10 +35,78 @@ type savepoint struct {
 
 // txState 是会话级事务状态。写入先缓冲，COMMIT 时按表分组一次性提交。
 type txState struct {
-	failed  bool
-	writes  []txWrite
-	ddlDone []string // 事务里执行过的 DDL：立即生效，回滚不撤销
-	saves   []savepoint
+	isolation string
+	failed    bool
+	writes    []txWrite
+	ddlDone   []string // 事务里执行过的 DDL：立即生效，回滚不撤销
+	saves     []savepoint
+	// deferFKs：写了 DEFERRABLE INITIALLY DEFERRED 外键的表，COMMIT 前统一验一遍
+	deferFKs map[string]bool
+}
+
+// beginTx 开事务。隔离级别决定读视图：
+//   - read committed（默认）：每条语句读最新已提交数据；
+//   - repeatable read / serializable：BEGIN 时定格一个提交序号，事务内所有读都看这个视图。
+//     写冲突靠提交时的前置版本校验发现（ErrConflict）。
+//   - read uncommitted：本引擎不提供脏读，明确拒绝，而不是假装支持。
+func (s *Session) beginTx(level string) error {
+	if level == "" {
+		level = s.isolation
+	}
+	level, err := normalizeIsolation(level)
+	if err != nil {
+		return err
+	}
+	s.tx = &txState{isolation: level}
+	s.readTs = 0
+	if level == "repeatable read" || level == "serializable" {
+		ss, ok := s.db.store.(interface{ SnapshotTs() (uint64, bool) })
+		if !ok {
+			s.tx = nil
+			return fmt.Errorf("sql: isolation level %s needs snapshot reads, which this store does not support", strings.ToUpper(level))
+		}
+		ts, ok := ss.SnapshotTs()
+		if !ok {
+			s.tx = nil
+			return fmt.Errorf("sql: isolation level %s needs snapshot reads, which this store does not support", strings.ToUpper(level))
+		}
+		s.readTs = ts
+	}
+	return nil
+}
+
+// normalizeIsolation 归一化隔离级别写法。
+func normalizeIsolation(level string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "", "read committed", "readcommitted", "default":
+		return "read committed", nil
+	case "repeatable read", "repeatableread", "snapshot":
+		return "repeatable read", nil
+	case "serializable":
+		return "serializable", nil
+	case "read uncommitted":
+		return "", fmt.Errorf("sql: READ UNCOMMITTED is refused: LIDB never exposes uncommitted rows; use READ COMMITTED")
+	}
+	return "", fmt.Errorf("sql: unknown isolation level %q", level)
+}
+
+// Isolation 返回当前事务（无事务时是会话默认）的隔离级别。
+func (s *Session) Isolation() string {
+	if s.tx != nil && s.tx.isolation != "" {
+		return s.tx.isolation
+	}
+	if s.isolation == "" {
+		return "read committed"
+	}
+	return s.isolation
+}
+
+// deferFK 记下「这张表有延迟外键待查」。
+func (t *txState) deferFK(table string) {
+	if t.deferFKs == nil {
+		t.deferFKs = map[string]bool{}
+	}
+	t.deferFKs[table] = true
 }
 
 // write 是唯一的写入口：自动提交时直接落库，事务里先进缓冲。
@@ -111,6 +180,11 @@ func (s *Session) doSavepoint(x *SavepointStmt) (*Result, error) {
 // commit 把事务缓冲按表分组提交。每张表内部原子；跨表不是全局原子，
 // 这一条差异写在文档里，不假装是两阶段提交。
 func (s *Session) commit() error {
+	// 延迟外键在写盘前一次性验证：此时事务内的行都能被自己看到，
+	// 「先插子行、后插父行」这种顺序也能通过。
+	if err := s.checkDeferredFKs(); err != nil {
+		return err
+	}
 	if len(s.tx.writes) == 0 {
 		return nil
 	}
@@ -134,6 +208,37 @@ func (s *Session) commit() error {
 	return nil
 }
 
+// checkDeferredFKs 在 COMMIT 前验证所有「延迟外键」表。
+// 代价：每张表全扫一遍（构造成本落在提交路径上），这是延迟约束必须付的账，
+// 因此只有显式声明 DEFERRABLE INITIALLY DEFERRED 的表才会进这里。
+func (s *Session) checkDeferredFKs() error {
+	if s.tx == nil || len(s.tx.deferFKs) == 0 {
+		return nil
+	}
+	tables := make([]string, 0, len(s.tx.deferFKs))
+	for t := range s.tx.deferFKs {
+		tables = append(tables, t)
+	}
+	sort.Strings(tables)
+	for _, table := range tables {
+		sc, err := s.loadSchema(table)
+		if err != nil {
+			return err
+		}
+		rows, err := s.scanAll(table, nil, nil, false)
+		if err != nil {
+			return err
+		}
+		for _, r := range rows {
+			vals := sc.typedVals(r.Doc)
+			if err := s.checkFK(sc, vals, true); err != nil {
+				return fmt.Errorf("%v (deferred constraint is checked at COMMIT)", err)
+			}
+		}
+	}
+	return nil
+}
+
 // get 读一行，事务里优先看自己的未提交写入。
 func (s *Session) get(table, id string) (Row, error) {
 	if s.tx != nil {
@@ -146,6 +251,11 @@ func (s *Session) get(table, id string) (Row, error) {
 				return Row{}, ErrNotFound
 			}
 			return Row{ID: id, Doc: w.op.Doc}, nil
+		}
+	}
+	if s.readTs != 0 {
+		if ss, ok := s.snapStore(); ok {
+			return ss.GetAt(table, id, s.readTs)
 		}
 	}
 	return s.db.store.Get(table, id)

@@ -44,6 +44,7 @@ func (sc *Schema) allFKs() []FKDef {
 			RefTable: t,
 			RefCols:  []string{pcol},
 			OnDelete: c.OnDelete,
+			Deferred: c.Deferred,
 		})
 	}
 	out = append(out, sc.FKs...)
@@ -157,9 +158,22 @@ func (s *Session) parentExists(parent string, cols []string, vals []Value) (bool
 
 // checkForeignKeys 校验一行里的所有外键（NULL 不校验，与 SQL 标准一致）。
 func (s *Session) checkForeignKeys(sc *Schema, vals map[string]Value) error {
+	return s.checkFK(sc, vals, false)
+}
+
+// checkFK 检查一行的外键。deferred 约束在事务里跳过立即检查，改由 COMMIT 统一验；
+// force=true 是 COMMIT 时的兜底检查，不再看 Deferred 标记。
+func (s *Session) checkFK(sc *Schema, vals map[string]Value, force bool) error {
 	for _, fk := range sc.allFKs() {
 		if len(fk.Cols) == 1 && strings.EqualFold(fk.Cols[0], sc.Primary) {
 			continue
+		}
+		if fk.Deferred && !force {
+			if s.tx != nil {
+				s.tx.deferFK(sc.Table)
+				continue
+			}
+			// 不在事务里，延迟没有意义：立即检查（PG 在自动提交下同样如此）
 		}
 		key, ok := parentKeyValues(vals, fk.Cols, "", sc)
 		if !ok {
@@ -175,6 +189,25 @@ func (s *Session) checkForeignKeys(sc *Schema, vals map[string]Value) error {
 		}
 	}
 	return nil
+}
+
+// sameValues 比较两个键值序列（NULL 视为相等）。
+func sameValues(a, b []Value) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].IsNull() && b[i].IsNull() {
+			continue
+		}
+		if a[i].JSON() == nil || b[i].JSON() == nil {
+			return false
+		}
+		if string(a[i].JSON()) != string(b[i].JSON()) {
+			return false
+		}
+	}
+	return true
 }
 
 func joinValueText(vals []Value) string {
@@ -314,6 +347,10 @@ func (s *Session) deleteWithActions(sc *Schema, r Row, depth int) (int, error) {
 				if err := s.nullOutChild(cf, ch); err != nil {
 					return deleted, err
 				}
+			case "set_default":
+				if err := s.defaultOutChild(cf, ch, sc.Table, key); err != nil {
+					return deleted, err
+				}
 			default:
 				return deleted, fmt.Errorf("sql: cannot delete from %q: table %q still references key (%s)=(%s) (foreign key %s RESTRICT)",
 					sc.Table, cf.table, strings.Join(cf.fk.RefCols, ","), joinValueText(key), cf.fk.Name)
@@ -386,6 +423,69 @@ func (s *Session) nullOutChild(cf childFK, row Row) error {
 	return err
 }
 
+// defaultOutChild 把子行的外键列置变成默认值（ON DELETE SET DEFAULT）。
+// 没声明 DEFAULT 的列按 SQL 标准置 NULL；置完之后外键必须仍能对上父行，
+// 否则直接报错——不能写出一条挂空的外键引用。
+func (s *Session) defaultOutChild(cf childFK, row Row, parentTable string, deletedKey []Value) error {
+	vals := cf.sc.typedVals(row.Doc)
+	for _, c := range cf.fk.Cols {
+		def := ""
+		for _, cd := range cf.sc.Columns {
+			if strings.EqualFold(cd.Name, c) {
+				def = cd.Default
+				break
+			}
+		}
+		if def == "" {
+			vals[c] = NullVal()
+			continue
+		}
+		de, err := ParseExpr(def)
+		if err != nil {
+			return fmt.Errorf("sql: bad DEFAULT on %q.%q: %v", cf.table, c, err)
+		}
+		v, err := eval(de, vals, nil)
+		if err != nil {
+			return fmt.Errorf("sql: evaluating DEFAULT on %q.%q: %v", cf.table, c, err)
+		}
+		cv, err := Coerce(v, mustType(cf.sc, c))
+		if err != nil {
+			return fmt.Errorf("sql: DEFAULT on %q.%q: %v", cf.table, c, err)
+		}
+		vals[c] = cv
+	}
+	// NOT NULL 列不许被置成 NULL
+	for _, c := range cf.sc.Columns {
+		if c.NotNull && containsFold(cf.fk.Cols, c.Name) && vals[c.Name].IsNull() {
+			return fmt.Errorf("sql: cannot SET DEFAULT on %q.%q: the column is NOT NULL and has no DEFAULT", cf.table, c.Name)
+		}
+	}
+	// 置完之后仍要落在父表上：父行正要被删，所以默认值指向它必须当场拦住。
+	// 注意键取自子表的列（fk.Cols），不是父表的列名（RefCols）。
+	key := make([]Value, len(cf.fk.Cols))
+	for i, cc := range cf.fk.Cols {
+		key[i] = vals[cc]
+	}
+	if strings.EqualFold(cf.fk.RefTable, parentTable) && sameValues(key, deletedKey) {
+		return fmt.Errorf("sql: SET DEFAULT on %q points back at the row being deleted (%s)=(%s); give the column a default that references another parent",
+			cf.table, strings.Join(cf.fk.Cols, ","), joinValueText(key))
+	}
+	ok, err := s.parentExists(cf.fk.RefTable, cf.fk.RefCols, key)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("sql: SET DEFAULT on %q left key (%s)=(%s) with no matching row in %q",
+			cf.table, strings.Join(cf.fk.Cols, ","), joinValueText(key), cf.fk.RefTable)
+	}
+	id, doc, err := s.buildRow(cf.sc, vals)
+	if err != nil {
+		return err
+	}
+	_, err = s.write(cf.table, id, doc, -1)
+	return err
+}
+
 type colRefPair struct {
 	table string
 	col   string
@@ -446,7 +546,7 @@ func (s *Session) validateForeignTargets(sc *Schema) error {
 				fk.Name, strings.Join(fk.RefCols, ", "), fk.RefTable)
 		}
 		switch fk.OnDelete {
-		case "", "restrict", "cascade", "set_null":
+		case "", "restrict", "cascade", "set_null", "set_default":
 		default:
 			return fmt.Errorf("sql: foreign key %q has unsupported ON DELETE action %q", fk.Name, fk.OnDelete)
 		}

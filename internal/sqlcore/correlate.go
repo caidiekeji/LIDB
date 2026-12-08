@@ -12,7 +12,7 @@ package sqlcore
 // 想要更快就改写成显式 JOIN（EXPLAIN 会把关联子查询标成 correlated 提醒这一点）。
 //
 // 边界：关联子查询里再套一层「引用中间层」的子查询会报错（不静默算错）；
-// UNION 子查询不允许是关联的（一段一段绑定的语义没实现）。
+// 关联的 UNION 子查询会把每一段用同一份外层值绑定后再合并。
 
 import (
 	"fmt"
@@ -195,12 +195,18 @@ func (s *Session) bindSubquery(st Stmt, outer map[string]Value) (Stmt, error) {
 		}
 		return substOuterSelect(x, vals), nil
 	case *UnionStmt:
-		for _, p := range x.Parts {
-			if sel, ok := p.(*SelectStmt); ok && len(s.correlatedRefs(sel)) > 0 {
-				return nil, fmt.Errorf("sql: correlated subqueries with UNION are not supported")
+		// 每一段都用同一份外层常量绑定：关联的是「外层这一行」，不是某一小段。
+		cp := *x
+		parts := make([]Stmt, len(x.Parts))
+		for i, part := range x.Parts {
+			bound, err := s.bindSubquery(part, outer)
+			if err != nil {
+				return nil, err
 			}
+			parts[i] = bound
 		}
-		return x, nil
+		cp.Parts = parts
+		return &cp, nil
 	}
 	return st, nil
 }
@@ -333,11 +339,25 @@ func outerKey(row map[string]Value, refs []*ColExpr) string {
 	return b.String()
 }
 
-// stmtCorrelatedRefs 判断一条内层语句（可能是 UNION）是否关联。
+// stmtCorrelatedRefs 判断一条内层语句（可能是 UNION）是否关联，返回去重后的外层列。
 func (s *Session) stmtCorrelatedRefs(st Stmt) []*ColExpr {
-	sel, ok := st.(*SelectStmt)
-	if !ok {
-		return nil
+	switch x := st.(type) {
+	case *SelectStmt:
+		return s.correlatedRefs(x)
+	case *UnionStmt:
+		var out []*ColExpr
+		seen := map[string]bool{}
+		for _, part := range x.Parts {
+			for _, c := range s.stmtCorrelatedRefs(part) {
+				key := strings.ToLower(c.Qual) + "." + strings.ToLower(c.Name)
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				out = append(out, c)
+			}
+		}
+		return out
 	}
-	return s.correlatedRefs(sel)
+	return nil
 }
