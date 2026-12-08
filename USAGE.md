@@ -219,7 +219,8 @@ lidbctl key add -name cs-ro -scope read -tables orders \
 ```
 
 规则写法的完整语义见下面「0.18.0 起」那张表：`= != < <= > >= in / not in`、缺列一律不匹配、
-掩码列离开裸列投影即 403。
+掩码列离开裸列投影即 403。要跨列比较、用函数、查子查询，用 0.19.0 的表达式形式
+`-row-expr "orders=amount <= budget"`（见「0.19.0 起」）。
 
 ### 已经做到的（都有测试与实测）
 
@@ -267,8 +268,8 @@ lidbctl key add -name cs-ro -scope read -tables orders \
 | 能力 | 怎么开 | 边界与取舍 |
 |---|---|---|
 | **行级策略支持范围比较** | `key add -row "orders.amount>=1000"`、`orders.status in (paid,refunded)`、`orders.tenant<>acme` | 支持 `= != < <= > >= in "not in"`。规则值是数字时按数值比（行里是 `"abc"` 判为不匹配，不会被字典序放过去）；行里**没有这一列**一律不匹配，`!=` / `not in` 也一样——否则「缺列」就成了绕过范围条件的最短路径 |
-| **列级脱敏（返回掩码）** | `key add -mask-col "orders.card_no=last4"`（`full` / `last4` / `email`） | 掩码列只允许出现在 `SELECT` 的裸列投影里：进 `WHERE` / `JOIN ON` / `GROUP BY` / `ORDER BY` / `HAVING` / 窗口 / 聚合参数 / 二元表达式 / `UPDATE SET` / `INSERT` 列一律 403。理由很直接——`WHERE card_no='6222-1111'` 和 `ORDER BY card_no` 会把掩码列变成一台「猜真值」的机器，而返回的仍是「看起来很正常」的结果 |
-| **危险操作守卫** | 默认**开**；`-guard-allow "orders,order_items"` 放行指定表（支持 `sqlcheck_*` 这种后缀通配） | 认四种形态：`DROP TABLE` / 无 `WHERE` 的 `DELETE` / 无 `WHERE` 的 `UPDATE` / `ALTER TABLE … DROP COLUMN`（CTE 里的写语句也会被下沉判定）。命中就 403 `guard_blocked`，带 `X-LIDB-Danger: <表名>` 且值**等于**表名才放行一次。拒绝记 `guard.deny`、放行记 `guard.confirm`，都进审计。`DELETE /v2/tables/{t}/records?all=1` 走同一守卫 |
+| **列级脱敏（返回掩码）** | `key add -mask-col "orders.card_no=last4"`（`full` / `last4` / `email`；0.19.0 起还有 `keep:`/`tail:`/`pattern:`/`hash`） | 掩码列只允许出现在 `SELECT` 的裸列投影里：进 `WHERE` / `JOIN ON` / `GROUP BY` / `ORDER BY` / `HAVING` / 窗口 / 聚合参数 / 二元表达式 / `UPDATE SET` / `INSERT` 列一律 403。理由很直接——`WHERE card_no='6222-1111'` 和 `ORDER BY card_no` 会把掩码列变成一台「猜真值」的机器，而返回的仍是「看起来很正常」的结果 |
+| **危险操作守卫** | 默认**开**（0.19.0 起加语义层，见下一张表）；`-guard-allow "orders,order_items"` 放行指定表（支持 `sqlcheck_*` 这种后缀通配） | 认四种形态：`DROP TABLE` / 无 `WHERE` 的 `DELETE` / 无 `WHERE` 的 `UPDATE` / `ALTER TABLE … DROP COLUMN`（CTE 里的写语句也会被下沉判定）。命中就 403 `guard_blocked`，带 `X-LIDB-Danger: <表名>` 且值**等于**表名才放行一次。拒绝记 `guard.deny`、放行记 `guard.confirm`，都进审计。`DELETE /v2/tables/{t}/records?all=1` 走同一守卫 |
 | **在线密钥轮换** | 启动时同时给新钥与旧钥：`-enc-key-file new.key -enc-key-old old.key` | 读路径按文件头 `keyID` 选钥，写永远用新钥。后台在 `compactMu` 下逐文件重写，最后一次 `persist` 原子换掉 MANIFEST，再删旧文件、滚新 WAL；向量段只重排「头 + 密文」封装，不重建 HNSW。**做完去掉 `-enc-key-old` 再启动一次**，旧钥才算真丢掉（带上它只是「还能读」，不会往回写） |
 | **审计链外部锚定** | `-audit-anchor /var/lib/lidb/audit.anchor -audit-anchor-interval 60s` | 每轮把 `(条数, 链尾 mac)` 追加到库外文件，每行还带自己的 `prev`/`mac` 链。`GET /v2/audit/anchor` 会把锚定文件验一遍，再把审计链重算到锚定条数比对 tail。**这是唯一能抓「整链重算」的东西**：拿写权限的人把整条链重算后 `GET /v2/audit/verify` 依然 `ok:true`，锚定会报 tail 不一致 |
 
