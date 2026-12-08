@@ -31,7 +31,7 @@ func TestDescribeTable(t *testing.T) {
 
 	for _, sql := range []string{"DESCRIBE orders", "DESC orders", "SHOW COLUMNS FROM orders"} {
 		r := mustExec(t, s, sql)
-		if strings.Join(r.Columns, ",") != "column,type,key,index" {
+		if strings.Join(r.Columns, ",") != "column,type,key,index,constraints" {
 			t.Fatalf("%s: columns = %v", sql, r.Columns)
 		}
 		if len(r.Rows) != 3 {

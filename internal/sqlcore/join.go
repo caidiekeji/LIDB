@@ -10,6 +10,7 @@ package sqlcore
 //   - 没有子查询、派生表、RIGHT/FULL/CROSS JOIN，遇到就明确报错，不返回错结果。
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -20,8 +21,9 @@ type joinTable struct {
 	name  string
 	alias string
 	sc    *Schema
-	cols  []string // 列名，保持声明顺序
-	key   string   // 合并视图里的限定前缀（别名优先，否则表名），小写
+	cols  []string           // 列名，保持声明顺序
+	key   string             // 合并视图里的限定前缀（别名优先，否则表名），小写
+	rows  []map[string]Value // 非 nil 表示派生表：行已经算好，不再落库读
 }
 
 // joinCtx 是连接查询的解析上下文：表清单 + 列名归属表。
@@ -36,31 +38,20 @@ type jRow struct {
 	m   map[string]Value
 }
 
-func (s *Session) loadJoinCtx(x *SelectStmt) (*joinCtx, error) {
+func (s *Session) loadJoinCtx(x *SelectStmt, args []Value) (*joinCtx, error) {
 	ctx := &joinCtx{owners: map[string][]int{}}
 
-	add := func(name, alias string) error {
-		sc, err := s.loadSchema(name)
-		if err != nil {
-			return err
-		}
-		t := &joinTable{name: name, alias: alias, sc: sc}
-		if alias != "" {
-			t.key = strings.ToLower(alias)
-		} else {
-			t.key = strings.ToLower(name)
-		}
-		for _, c := range sc.Columns {
+	register := func(t *joinTable, name string) error {
+		t.key = strings.ToLower(name)
+		for _, c := range t.sc.Columns {
 			t.cols = append(t.cols, c.Name)
 		}
-		// 隐式主键 id 永远可查，即使建表时没显式声明
 		if len(t.cols) == 0 || !containsFold(t.cols, "id") {
-			if _, ok := sc.colType("id"); ok {
+			if _, ok := t.sc.colType("id"); ok {
 				t.cols = append(t.cols, "id")
 			}
 		}
 		idx := len(ctx.tables)
-		// 别名/表名不能撞车，否则限定名有歧义
 		for _, other := range ctx.tables {
 			if other.key == t.key || strings.EqualFold(other.name, name) && other.alias == "" {
 				return fmt.Errorf("sql: table name or alias %q is used more than once in FROM", t.key)
@@ -70,7 +61,6 @@ func (s *Session) loadJoinCtx(x *SelectStmt) (*joinCtx, error) {
 		for _, c := range t.cols {
 			lc := strings.ToLower(c)
 			if idxs, ok := ctx.owners[lc]; ok {
-				// 同一张表重复列名时不重复记
 				if len(idxs) > 0 && idxs[len(idxs)-1] == idx {
 					continue
 				}
@@ -82,7 +72,66 @@ func (s *Session) loadJoinCtx(x *SelectStmt) (*joinCtx, error) {
 		return nil
 	}
 
-	if err := add(x.Table, x.Alias); err != nil {
+	add := func(name, alias string) error {
+		sc, err := s.loadSchema(name)
+		if err != nil {
+			return err
+		}
+		label := name
+		if alias != "" {
+			label = alias
+		}
+		return register(&joinTable{name: name, alias: alias, sc: sc}, label)
+	}
+
+	// 派生表：先把子查询跑出来，再把结果当成一张「内存表」参与后续 JOIN，
+	// 列类型按结果值推断（文本/整数/浮点），没有主键。
+	addDerived := func(sub *SelectStmt, alias string) error {
+		res, err := s.selectRows(sub, args)
+		if err != nil {
+			return err
+		}
+		sc := &Schema{Table: alias}
+		rows := make([]map[string]Value, 0, len(res.Rows))
+		types := make([]string, len(res.Columns))
+		for i := range res.Columns {
+			types[i] = "text"
+		}
+		for _, r := range res.Rows {
+			m := make(map[string]Value, len(res.Columns))
+			for i, c := range res.Columns {
+				v := NullVal()
+				if i < len(r) {
+					v = r[i]
+				}
+				m[strings.ToLower(c)] = v
+				switch v.K {
+				case KInt:
+					types[i] = "int"
+				case KFloat:
+					if types[i] != "int" {
+						types[i] = "float"
+					}
+				case KBool:
+					if types[i] == "text" {
+						types[i] = "bool"
+					}
+				}
+			}
+			rows = append(rows, m)
+		}
+		for i, c := range res.Columns {
+			sc.Columns = append(sc.Columns, ColDef{Name: c, Type: types[i]})
+		}
+		t := &joinTable{name: alias, alias: alias, sc: sc, rows: rows}
+		return register(t, alias)
+	}
+
+	if x.FromSub != nil {
+		if err := addDerived(x.FromSub, x.Alias); err != nil {
+			return nil, err
+		}
+	} else if err := add(x.Table, x.Alias); err != nil {
 		return nil, err
 	}
 	for _, jn := range x.Joins {
@@ -160,13 +209,16 @@ func (r *jRow) value(tab int, col string) Value {
 // scanTable 读一张表的全部行（受 maxScanRows 限制），值统一挂到小写列名上。
 func (s *Session) scanTable(idx int, ctx *joinCtx) ([]map[string]Value, error) {
 	t := ctx.tables[idx]
+	if t.rows != nil {
+		return t.rows, nil
+	}
 	rows, err := s.scanAll(t.name, nil, nil, true)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]map[string]Value, 0, len(rows))
 	for _, r := range rows {
-		vals := docValues(r.Doc)
+		vals := t.sc.typedVals(r.Doc)
 		lower := make(map[string]Value, len(vals)+1)
 		for k, v := range vals {
 			lower[strings.ToLower(k)] = v
@@ -318,23 +370,42 @@ func (s *Session) joinRows(ctx *joinCtx, x *SelectStmt, args []Value) ([]*jRow, 
 			basePred = append(basePred, c)
 		}
 	}
-	baseRows, err := s.match(x.Table, ctx.tables[0].sc, andAll(basePred), args, true)
-	if err != nil {
-		return nil, err
-	}
-	rows := make([]*jRow, 0, len(baseRows))
-	for _, r := range baseRows {
-		vals := docValues(r.Doc)
-		lower := make(map[string]Value, len(vals)+1)
-		for k, v := range vals {
-			lower[strings.ToLower(k)] = v
+	rows := make([]*jRow, 0, 64)
+	if ctx.tables[0].rows != nil {
+		// 派生表基表：行已在内存里，谓词直接对行求值
+		pred := andAll(basePred)
+		for _, vals := range ctx.tables[0].rows {
+			if pred != nil {
+				t, known, err := evalBool(pred, vals, args)
+				if err != nil {
+					return nil, err
+				}
+				if !known || !t {
+					continue
+				}
+			}
+			per := make([]map[string]Value, len(ctx.tables))
+			per[0] = vals
+			rows = append(rows, ctx.newRow(per))
 		}
-		if _, ok := lower["id"]; !ok {
-			lower["id"] = TextVal(r.ID)
+	} else {
+		baseRows, err := s.match(x.Table, ctx.tables[0].sc, andAll(basePred), args, true)
+		if err != nil {
+			return nil, err
 		}
-		per := make([]map[string]Value, len(ctx.tables))
-		per[0] = lower
-		rows = append(rows, ctx.newRow(per))
+		for _, r := range baseRows {
+			vals := ctx.tables[0].sc.typedVals(r.Doc)
+			lower := make(map[string]Value, len(vals)+1)
+			for k, v := range vals {
+				lower[strings.ToLower(k)] = v
+			}
+			if _, ok := lower["id"]; !ok {
+				lower["id"] = TextVal(r.ID)
+			}
+			per := make([]map[string]Value, len(ctx.tables))
+			per[0] = lower
+			rows = append(rows, ctx.newRow(per))
+		}
 	}
 
 	for i, jn := range x.Joins {
@@ -348,55 +419,128 @@ func (s *Session) joinRows(ctx *joinCtx, x *SelectStmt, args []Value) ([]*jRow, 
 			return nil, err
 		}
 
-		// 右侧建哈希表：键 = 连接列的值
-		buckets := make(map[string][]map[string]Value, len(rightRows))
-		for _, rr := range rightRows {
-			var b strings.Builder
-			null := false
-			for _, col := range rightCols {
-				v, ok := rr[strings.ToLower(col)]
-				if !ok || v.IsNull() {
-					null = true
-					break
-				}
-				b.Write(v.JSON())
-				b.WriteByte(0x1f)
-			}
-			if null {
-				continue // NULL 不参与等值匹配，符合 SQL 语义
-			}
-			k := b.String()
-			buckets[k] = append(buckets[k], rr)
-		}
+		method := ctx.chooseJoinMethod(right, rightCols)
 
 		next := make([]*jRow, 0, len(rows))
-		for _, lr := range rows {
-			var b strings.Builder
-			null := false
-			for _, k := range leftKeys {
-				v, ok := lr.m[k]
-				if !ok || v.IsNull() {
-					null = true
-					break
+		if method == "pk" || method == "index" {
+			// 索引探测连接：左表每一行拿连接键直接去右表取，右表不建哈希也不全表扫。
+			// 同一个键在左表重复出现时复用探测结果，避免对索引重复打点。
+			cache := make(map[string][]map[string]Value, len(rows))
+			probe := func(kv Value) ([]map[string]Value, error) {
+				if kv.IsNull() {
+					return nil, nil
 				}
-				b.Write(v.JSON())
-				b.WriteByte(0x1f)
+				ck := string(kv.JSON())
+				if hit, ok := cache[ck]; ok {
+					return hit, nil
+				}
+				var got []Row
+				var err error
+				if method == "pk" {
+					r, gerr := s.get(ctx.tables[right].name, kv.Text())
+					if errors.Is(gerr, ErrNotFound) {
+						cache[ck] = nil
+						return nil, nil
+					}
+					if gerr != nil {
+						return nil, gerr
+					}
+					got = []Row{r}
+				} else {
+					got, err = s.scanByField(ctx.tables[right].name, rightCols[0], kv)
+					if err != nil {
+						return nil, err
+					}
+				}
+				out := make([]map[string]Value, 0, len(got))
+				for _, r := range got {
+					vals := ctx.tables[right].sc.typedVals(r.Doc)
+					lower := make(map[string]Value, len(vals)+1)
+					for k, v := range vals {
+						lower[strings.ToLower(k)] = v
+					}
+					if _, ok := lower["id"]; !ok {
+						lower["id"] = TextVal(r.ID)
+					}
+					// 二级索引是前缀语义，等值语义要自己再比一次
+					if eq, known, eerr := evalBool(&BinaryExpr{Op: "=", L: &ColExpr{Name: rightCols[0]}, R: &LitExpr{V: kv}}, lower, nil); eerr != nil || !known || !eq {
+						continue
+					}
+					out = append(out, lower)
+				}
+				cache[ck] = out
+				return out, nil
 			}
-			matched := false
-			if !null {
-				for _, rr := range buckets[b.String()] {
+			for _, lr := range rows {
+				hits, err := probe(lr.m[leftKeys[0]])
+				if err != nil {
+					return nil, err
+				}
+				if len(hits) == 0 && jn.Left {
+					per := make([]map[string]Value, len(ctx.tables))
+					copy(per, lr.per)
+					per[right] = nullRow(ctx.tables[right].cols)
+					next = append(next, ctx.newRow(per))
+					continue
+				}
+				for _, rr := range hits {
 					per := make([]map[string]Value, len(ctx.tables))
 					copy(per, lr.per)
 					per[right] = rr
 					next = append(next, ctx.newRow(per))
-					matched = true
 				}
 			}
-			if !matched && jn.Left {
-				per := make([]map[string]Value, len(ctx.tables))
-				copy(per, lr.per)
-				per[right] = nullRow(ctx.tables[right].cols)
-				next = append(next, ctx.newRow(per))
+		} else {
+			// 右侧建哈希表：键 = 连接列的值
+			buckets := make(map[string][]map[string]Value, len(rightRows))
+			for _, rr := range rightRows {
+				var b strings.Builder
+				null := false
+				for _, col := range rightCols {
+					v, ok := rr[strings.ToLower(col)]
+					if !ok || v.IsNull() {
+						null = true
+						break
+					}
+					b.Write(v.JSON())
+					b.WriteByte(0x1f)
+				}
+				if null {
+					continue // NULL 不参与等值匹配，符合 SQL 语义
+				}
+				k := b.String()
+				buckets[k] = append(buckets[k], rr)
+			}
+
+			next = make([]*jRow, 0, len(rows))
+			for _, lr := range rows {
+				var b strings.Builder
+				null := false
+				for _, k := range leftKeys {
+					v, ok := lr.m[k]
+					if !ok || v.IsNull() {
+						null = true
+						break
+					}
+					b.Write(v.JSON())
+					b.WriteByte(0x1f)
+				}
+				matched := false
+				if !null {
+					for _, rr := range buckets[b.String()] {
+						per := make([]map[string]Value, len(ctx.tables))
+						copy(per, lr.per)
+						per[right] = rr
+						next = append(next, ctx.newRow(per))
+						matched = true
+					}
+				}
+				if !matched && jn.Left {
+					per := make([]map[string]Value, len(ctx.tables))
+					copy(per, lr.per)
+					per[right] = nullRow(ctx.tables[right].cols)
+					next = append(next, ctx.newRow(per))
+				}
 			}
 		}
 		// 这一阶段能求值的谓词立刻过滤，减少后续行数
@@ -453,6 +597,9 @@ func (c *joinCtx) buildOutCols(x *SelectStmt) ([]outCol, error) {
 			continue
 		}
 		for _, col := range walkCols(it.Expr) {
+			if strings.HasPrefix(col.Name, "__win") {
+				continue // 窗口函数的隐藏列，不是表中的列
+			}
 			if _, _, err := c.resolve(col); err != nil {
 				return nil, err
 			}
@@ -494,7 +641,7 @@ type orderSpec struct {
 }
 
 func (s *Session) selectJoin(x *SelectStmt, args []Value) (*Result, error) {
-	ctx, err := s.loadJoinCtx(x)
+	ctx, err := s.loadJoinCtx(x, args)
 	if err != nil {
 		return nil, err
 	}
@@ -513,7 +660,35 @@ func (s *Session) selectJoin(x *SelectStmt, args []Value) (*Result, error) {
 	}
 
 	needAll := len(x.GroupBy) > 0 || hasAggInList(x.Items) || x.Distinct
-	if needAll {
+	if wins := windowInList(x.Items); len(wins) > 0 {
+		if needAll {
+			return nil, fmt.Errorf("sql: window functions cannot be combined with GROUP BY or aggregate functions")
+		}
+		maps := make([]map[string]Value, len(rows))
+		for i, r := range rows {
+			maps[i] = r.m
+		}
+		wv, err := computeWindows(maps, wins, args)
+		if err != nil {
+			return nil, err
+		}
+		for i, r := range rows {
+			for j := range wins {
+				r.m[winKey(j)] = wv[i][j]
+			}
+		}
+		x = &SelectStmt{
+			Distinct: x.Distinct, Items: replaceWindows(x.Items, wins),
+			Table: x.Table, Alias: x.Alias, FromSub: x.FromSub, Joins: x.Joins,
+			Where: x.Where, GroupBy: x.GroupBy, OrderBy: x.OrderBy,
+			Limit: x.Limit, Offset: x.Offset,
+		}
+		cols, err = ctx.buildOutCols(x)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if needAll && len(windowInList(x.Items)) == 0 {
 		return ctx.aggregate(x, rows, cols, args)
 	}
 
@@ -678,6 +853,19 @@ func (c *joinCtx) aggregate(x *SelectStmt, rows []*jRow, cols []outCol, args []V
 	}
 
 	for _, g := range order {
+		if x.Having != nil {
+			var sample *jRow
+			if len(g.rows) > 0 {
+				sample = g.rows[0]
+			}
+			ok, err := evalHavingJoin(x.Having, g.rows, sample, args)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
+		}
 		var first *jRow
 		if len(g.rows) > 0 {
 			first = g.rows[0]
@@ -780,8 +968,9 @@ func evalAggJoin(e Expr, rows []*jRow, args []Value) (Value, error) {
 			return IntVal(n), nil
 		case "sum", "avg":
 			var sum float64
+			var decSum int64
 			var n int64
-			isInt := true
+			isInt, isDec := true, true
 			for _, r := range rows {
 				v, err := eval(x.Arg, r.m, args)
 				if err != nil {
@@ -797,11 +986,26 @@ func evalAggJoin(e Expr, rows []*jRow, args []Value) (Value, error) {
 				if v.K != KInt {
 					isInt = false
 				}
+				if v.K != KFloat {
+					if d, ok := decOf(v); ok {
+						decSum += d
+					} else {
+						isDec = false
+					}
+				} else {
+					isDec = false
+				}
 				sum += f
 				n++
 			}
 			if n == 0 {
 				return NullVal(), nil
+			}
+			if isDec && !isInt {
+				if x.Name == "avg" {
+					return DecVal(roundDiv(decSum, n)), nil
+				}
+				return DecVal(decSum), nil
 			}
 			if x.Name == "avg" {
 				return FloatVal(sum / float64(n)), nil
@@ -866,4 +1070,98 @@ func evalAggJoin(e Expr, rows []*jRow, args []Value) (Value, error) {
 		return NullVal(), fmt.Errorf("sql: unsupported aggregate expression")
 	}
 	return NullVal(), fmt.Errorf("sql: expression is not grouped")
+}
+
+// evalHavingValue 在连接后的分组里求值（HAVING）：聚合按组算，普通列取组内首行。
+func evalHavingValue(e Expr, rows []*jRow, sample *jRow, args []Value) (Value, error) {
+	row := map[string]Value{}
+	if sample != nil {
+		row = sample.m
+	}
+	switch x := e.(type) {
+	case *FuncExpr:
+		if !x.Scalar {
+			return evalAggJoin(x, rows, args)
+		}
+		return evalScalar(x.Name, x.Arg, row, args)
+	case *UnaryExpr:
+		if x.Op == "not" {
+			v, err := evalHavingValue(x.X, rows, sample, args)
+			if err != nil {
+				return NullVal(), err
+			}
+			t, known := v.Truth()
+			if !known {
+				return NullVal(), nil
+			}
+			return BoolVal(!t), nil
+		}
+		return eval(x, row, args)
+	case *BinaryExpr:
+		if x.Op == "and" || x.Op == "or" {
+			l, err := evalHavingValue(x.L, rows, sample, args)
+			if err != nil {
+				return NullVal(), err
+			}
+			r, err := evalHavingValue(x.R, rows, sample, args)
+			if err != nil {
+				return NullVal(), err
+			}
+			return eval(&BinaryExpr{Op: x.Op, L: &LitExpr{V: l}, R: &LitExpr{V: r}}, nil, nil)
+		}
+		l, err := evalHavingValue(x.L, rows, sample, args)
+		if err != nil {
+			return NullVal(), err
+		}
+		r, err := evalHavingValue(x.R, rows, sample, args)
+		if err != nil {
+			return NullVal(), err
+		}
+		return eval(&BinaryExpr{Op: x.Op, L: &LitExpr{V: l}, R: &LitExpr{V: r}}, nil, nil)
+	case *InExpr:
+		l, err := evalHavingValue(x.X, rows, sample, args)
+		if err != nil {
+			return NullVal(), err
+		}
+		list := make([]Expr, 0, len(x.List))
+		for _, it := range x.List {
+			v, err := evalHavingValue(it, rows, sample, args)
+			if err != nil {
+				return NullVal(), err
+			}
+			list = append(list, &LitExpr{V: v})
+		}
+		return eval(&InExpr{X: &LitExpr{V: l}, List: list, Not: x.Not}, nil, nil)
+	case *BetweenExpr:
+		v, err := evalHavingValue(x.X, rows, sample, args)
+		if err != nil {
+			return NullVal(), err
+		}
+		lo, err := evalHavingValue(x.Lo, rows, sample, args)
+		if err != nil {
+			return NullVal(), err
+		}
+		hi, err := evalHavingValue(x.Hi, rows, sample, args)
+		if err != nil {
+			return NullVal(), err
+		}
+		return eval(&BetweenExpr{X: &LitExpr{V: v}, Lo: &LitExpr{V: lo}, Hi: &LitExpr{V: hi}, Not: x.Not}, nil, nil)
+	case *IsNullExpr:
+		v, err := evalHavingValue(x.X, rows, sample, args)
+		if err != nil {
+			return NullVal(), err
+		}
+		return eval(&IsNullExpr{X: &LitExpr{V: v}, Not: x.Not}, nil, nil)
+	}
+	return eval(e, row, args)
+}
+
+// evalHavingJoin 按三值逻辑给出 HAVING 的布尔结论（UNKNOWN 视为不通过）。
+func evalHavingJoin(e Expr, rows []*jRow, sample *jRow, args []Value) (bool, error) {
+	v, err := evalHavingValue(e, rows, sample, args)
+	if err != nil {
+		return false, err
+	}
+	t, known := v.Truth()
+	return known && t, nil
 }

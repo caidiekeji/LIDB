@@ -428,10 +428,10 @@ func TestCreateIndexIdempotentAndComposite(t *testing.T) {
 	if !strings.Contains(r.Tag, "CREATE INDEX") {
 		t.Fatalf("tag = %q", r.Tag)
 	}
-	// 引擎只有单列排序索引，多列索引明确拒绝而不是假装支持
-	err := execErr(t, s, `CREATE INDEX idx2 ON users (age, name)`)
-	if !strings.Contains(err.Error(), "composite") {
-		t.Fatalf("err = %v", err)
+	// 多列（复合）索引：落地为派生字段 + 引擎单字段索引
+	r = mustExec(t, s, `CREATE INDEX idx2 ON users (age, name)`)
+	if !strings.Contains(r.Tag, "CREATE INDEX") {
+		t.Fatalf("tag = %q", r.Tag)
 	}
 	execErr(t, s, `CREATE INDEX idx3 ON users (nope)`)
 }
@@ -440,7 +440,6 @@ func TestUnsupportedSyntax(t *testing.T) {
 	s := setup(t)
 	for _, q := range []string{
 		`SELECT * FROM users u JOIN other o ON u.id = o.id`,
-		`SELECT age FROM users GROUP BY age HAVING COUNT(*) > 1`,
 		`SELECT pg_sleep(1) FROM users`,
 		`UPDATE users SET age = 1`,
 		`SELECT * FROM users WHERE age = `,

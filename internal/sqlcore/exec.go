@@ -62,10 +62,18 @@ const legacyCatalogTable = "__arcdb_schema"
 
 // Schema 是 CREATE TABLE 落盘的元数据。
 type Schema struct {
-	Table   string     `json:"table"`
-	Columns []ColDef   `json:"columns"`
-	Primary string     `json:"primary"`
-	Indexes [][]string `json:"indexes,omitempty"`
+	Table    string             `json:"table"`
+	Columns  []ColDef           `json:"columns"`
+	Primary  string             `json:"primary"`
+	Indexes  [][]string         `json:"indexes,omitempty"`
+	RowCount int64              `json:"rowCount,omitempty"`
+	Stats    map[string]ColStat `json:"stats,omitempty"`
+}
+
+// ColStat 是 ANALYZE 采到的列级统计，供 EXPLAIN 估算行数、判断索引选择性。
+type ColStat struct {
+	Distinct int `json:"distinct"`
+	Nulls    int `json:"nulls"`
 }
 
 // colType 返回列类型；未声明的列按 json 处理（宽松读，严格写）。
@@ -227,6 +235,10 @@ func (s *Session) execStmt(st Stmt, args []Value) (*Result, error) {
 		return &Result{Columns: []string{strings.ToLower(x.Name)}, Rows: [][]Value{{showValue(x.Name)}}, Tag: "SHOW"}, nil
 	case *DescribeStmt:
 		return s.describeTable(x.Table)
+	case *AnalyzeStmt:
+		return s.analyze(x)
+	case *ExplainStmt:
+		return s.explain(x, args)
 	case *NoopStmt:
 		return &Result{Tag: x.Tag}, nil
 	}
@@ -311,6 +323,22 @@ func (s *Session) createTable(x *CreateTableStmt) (*Result, error) {
 		return nil, err
 	}
 	sc := &Schema{Table: x.Name, Columns: x.Cols, Primary: x.Primary}
+	// 列级 UNIQUE 靠二级索引落实：不建索引就没法在不全表扫的情况下判重。
+	for _, c := range x.Cols {
+		if !c.Unique || strings.EqualFold(c.Name, sc.Primary) {
+			continue
+		}
+		if err := s.db.store.SetSortKeys(x.Name, []string{c.Name}); err != nil {
+			return nil, err
+		}
+		if _, err := s.db.store.Reindex(x.Name); err != nil {
+			return nil, err
+		}
+		sc.Indexes = append(sc.Indexes, []string{c.Name})
+	}
+	if err := s.validateForeignTargets(sc); err != nil {
+		return nil, err
+	}
 	if err := s.saveSchema(sc); err != nil {
 		return nil, err
 	}
@@ -348,9 +376,9 @@ func (s *Session) createIndex(x *CreateIndexStmt) (*Result, error) {
 			return nil, &ErrNoColumn{Name: c, Table: x.Table}
 		}
 	}
-	// 排序索引只按一个字段建；多列索引在这个引擎里没有对应结构，直接说明不支持。
+	// 多列（复合）索引：文档里加派生字段，靠引擎的单字段索引点查
 	if len(x.Cols) > 1 {
-		return nil, fmt.Errorf("sql: composite indexes are not supported (got %d columns)", len(x.Cols))
+		return s.createCompositeIndex(x, sc)
 	}
 	if err := s.db.store.SetSortKeys(x.Table, x.Cols); err != nil {
 		return nil, err
@@ -423,6 +451,12 @@ func (s *Session) insert(x *InsertStmt, args []Value) (*Result, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := s.validateConstraints(sc, vals, ""); err != nil {
+			return nil, err
+		}
+		if err := s.checkForeignKeys(sc, vals); err != nil {
+			return nil, err
+		}
 		// 先在会话视图里查一次：事务内重复插入同一条也必须当场报错，
 		// 不能等到 COMMIT 靠引擎的前置条件才发现。
 		if _, err := s.get(x.Table, id); err == nil {
@@ -459,6 +493,9 @@ func (s *Session) buildRow(sc *Schema, vals map[string]Value) (string, json.RawM
 	if pk.IsNull() {
 		return "", nil, fmt.Errorf("sql: primary key %q must not be null", sc.Primary)
 	}
+	if err := addCompositeFields(sc, vals, obj); err != nil {
+		return "", nil, err
+	}
 	id := pk.Text()
 	obj["id"] = TextVal(id).JSON() // id 恒等冗余一列，便于按主键取回
 	doc, err := json.Marshal(obj)
@@ -487,7 +524,7 @@ func (s *Session) update(x *UpdateStmt, args []Value) (*Result, error) {
 	}
 	var affected int64
 	for _, r := range rows {
-		vals := docValues(r.Doc)
+		vals := sc.typedVals(r.Doc)
 		for _, a := range x.Sets {
 			v, err := eval(a.Expr, vals, args)
 			if err != nil {
@@ -498,6 +535,15 @@ func (s *Session) update(x *UpdateStmt, args []Value) (*Result, error) {
 				return nil, fmt.Errorf("sql: column %q: %v", a.Col, err)
 			}
 			vals[a.Col] = cv
+		}
+		if err := s.validateConstraints(sc, vals, r.ID); err != nil {
+			return nil, err
+		}
+		if err := s.checkForeignKeys(sc, vals); err != nil {
+			return nil, err
+		}
+		if err := s.checkReferencedChange(sc, r, vals); err != nil {
+			return nil, err
 		}
 		id, doc, err := s.buildRow(sc, vals)
 		if err != nil {
@@ -538,8 +584,15 @@ func (s *Session) delete(x *DeleteStmt, args []Value) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	refCols, err := s.referencedColumns(x.Table)
+	if err != nil {
+		return nil, err
+	}
 	var affected int64
 	for _, r := range rows {
+		if err := s.checkDeleteParents(sc, r, refCols); err != nil {
+			return nil, err
+		}
 		expect, err := s.freshTs(x.Table, r.ID)
 		if err != nil {
 			return nil, err
@@ -558,12 +611,34 @@ func (s *Session) delete(x *DeleteStmt, args []Value) (*Result, error) {
 // ---------- SELECT ----------
 
 func (s *Session) selectRows(x *SelectStmt, args []Value) (*Result, error) {
+	// 子查询先物化成值，再走正常路径；EXPLAIN 之类不会走到这里，不受影响。
+	if x.Table != "" && (hasSubquery(x.Where) || anyItemHasSubquery(x.Items)) {
+		prepared, err := s.prepareSelect(x, args)
+		if err != nil {
+			return nil, err
+		}
+		x = prepared
+	}
 	if x.Table == "" {
-		// 无 FROM：一行空行，只允许常量与标量函数
+		// 无 FROM：一行空行，只允许常量、标量函数与（非关联）标量子查询
+		if anyItemHasSubquery(x.Items) {
+			items := make([]SelectItem, len(x.Items))
+			for i, it := range x.Items {
+				n := it
+				var err error
+				if !it.Star {
+					if n.Expr, err = s.rewriteSubqueries(it.Expr, args); err != nil {
+						return nil, err
+					}
+				}
+				items[i] = n
+			}
+			return selectConstants(items, args)
+		}
 		return selectConstants(x.Items, args)
 	}
-	// 有 JOIN 走连接执行器（哈希连接 + 分阶段谓词下推）
-	if len(x.Joins) > 0 {
+	// 有 JOIN 或派生表走连接执行器（索引探测/哈希连接 + 分阶段谓词下推）
+	if len(x.Joins) > 0 || x.FromSub != nil {
 		return s.selectJoin(x, args)
 	}
 	if err := checkSingleTableQuals(x); err != nil {
@@ -605,20 +680,28 @@ func (s *Session) selectRows(x *SelectStmt, args []Value) (*Result, error) {
 		return nil, err
 	}
 
+	// 窗口函数：在 WHERE 之后、ORDER BY / LIMIT 之前作用在整个结果集上
+	if wins := windowInList(x.Items); len(wins) > 0 {
+		if needAll {
+			return nil, fmt.Errorf("sql: window functions cannot be combined with GROUP BY or aggregate functions")
+		}
+		return s.selectRowsWindowed(sc, x, rows, wins, args)
+	}
+
 	// 聚合 / GROUP BY
 	if needAll {
 		return aggregateResult(sc, x, rows)
 	}
 
 	// ORDER BY：单键且无 WHERE 过滤时直接走排序索引，避免全表排序
-	sortRows(rows, x.OrderBy)
+	sortRowsTyped(rows, x.OrderBy, sc)
 
 	// OFFSET / LIMIT
 	rows = sliceRows(rows, x.Offset, x.Limit)
 
 	res := &Result{Columns: selectColumns(sc, x.Items)}
 	for _, r := range rows {
-		vals := docValues(r.Doc)
+		vals := sc.typedVals(r.Doc)
 		out := make([]Value, 0, len(x.Items))
 		for _, it := range x.Items {
 			if it.Star {
@@ -746,6 +829,9 @@ func (s *Session) freshTs(table, id string) (int64, error) {
 // 这时遇到 LIMIT 就能停，减少扫描；否则必须扫完。
 func (s *Session) match(table string, sc *Schema, where Expr, args []Value, canStopEarly bool) ([]Row, error) {
 	if where != nil {
+		if rows, ok, err := s.compositeLookup(table, sc, where, args); ok {
+			return rows, err
+		}
 		if id, ok := pkEquality(where, sc, args); ok {
 			r, err := s.get(table, id)
 			if err == ErrNotFound {
@@ -754,7 +840,7 @@ func (s *Session) match(table string, sc *Schema, where Expr, args []Value, canS
 			if err != nil {
 				return nil, err
 			}
-			vals := docValues(r.Doc)
+			vals := sc.typedVals(r.Doc)
 			t, known, err := evalBool(where, vals, args)
 			if err != nil {
 				return nil, err
@@ -766,7 +852,7 @@ func (s *Session) match(table string, sc *Schema, where Expr, args []Value, canS
 		}
 		if field, val, ok := fieldEquality(where, args); ok && indexable(val) {
 			if rows, err := s.scanByField(table, field, val); err == nil {
-				return filterRows(rows, where, args)
+				return filterRows(rows, where, args, sc)
 			}
 			// 索引不可用时退回全表扫，不把「索引缺失」当错误
 		}
@@ -779,6 +865,7 @@ func (s *Session) match(table string, sc *Schema, where Expr, args []Value, canS
 }
 
 func (s *Session) scanAll(table string, where Expr, args []Value, canStopEarly bool) ([]Row, error) {
+	sc, _ := s.loadSchema(table)
 	var out []Row
 	cursor := ""
 	for {
@@ -789,7 +876,7 @@ func (s *Session) scanAll(table string, where Expr, args []Value, canStopEarly b
 		rows = s.overlay(table, rows)
 		for _, r := range rows {
 			if where != nil {
-				t, known, err := evalBool(where, docValues(r.Doc), args)
+				t, known, err := evalBool(where, sc.typedVals(r.Doc), args)
 				if err != nil {
 					return nil, err
 				}
@@ -837,13 +924,13 @@ func (s *Session) scanByField(table, field string, val Value) ([]Row, error) {
 	}
 }
 
-func filterRows(rows []Row, where Expr, args []Value) ([]Row, error) {
+func filterRows(rows []Row, where Expr, args []Value, sc *Schema) ([]Row, error) {
 	if where == nil {
 		return rows, nil
 	}
 	out := rows[:0]
 	for _, r := range rows {
-		t, known, err := evalBool(where, docValues(r.Doc), args)
+		t, known, err := evalBool(where, sc.typedVals(r.Doc), args)
 		if err != nil {
 			return nil, err
 		}
@@ -928,11 +1015,15 @@ func exprCols(e Expr) []string {
 }
 
 func sortRows(rows []Row, keys []OrderKey) {
+	sortRowsTyped(rows, keys, nil)
+}
+
+func sortRowsTyped(rows []Row, keys []OrderKey, sc *Schema) {
 	if len(keys) == 0 {
 		return
 	}
 	sort.SliceStable(rows, func(i, j int) bool {
-		vi, vj := docValues(rows[i].Doc), docValues(rows[j].Doc)
+		vi, vj := sc.typedVals(rows[i].Doc), sc.typedVals(rows[j].Doc)
 		for _, k := range keys {
 			a, b := vi[k.Col], vj[k.Col]
 			// NULL 恒排最后，与 PG 的默认顺序不同；这条差异写进文档，不静默改变语义。
@@ -967,6 +1058,35 @@ func sliceRows(rows []Row, offset, limit int) []Row {
 }
 
 // docValues 把文档解析成列名到值的映射。id 列始终可用。
+// typedVals 按列类型还原文档值：decimal 以定点串落盘，读回时必须还原成 KDec，
+// 否则加减会退回 float64，出现 0.1+0.2 之类的末位误差。
+func (sc *Schema) typedVals(doc json.RawMessage) map[string]Value {
+	vals := docValues(doc)
+	if sc != nil {
+		sc.coerceVals(vals)
+	}
+	return vals
+}
+
+// coerceVals 就地按列类型还原值（目前只有 decimal 需要）。
+func (sc *Schema) coerceVals(vals map[string]Value) {
+	if sc == nil {
+		return
+	}
+	for _, c := range sc.Columns {
+		if c.Type != "decimal" {
+			continue
+		}
+		v, ok := vals[c.Name]
+		if !ok || v.K != KText {
+			continue
+		}
+		if d, err := ParseDec(v.S); err == nil {
+			vals[c.Name] = d
+		}
+	}
+}
+
 func docValues(doc json.RawMessage) map[string]Value {
 	out := make(map[string]Value, 12)
 	var obj map[string]json.RawMessage

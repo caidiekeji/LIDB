@@ -61,7 +61,7 @@ func (s *Session) describeTable(table string) (*Result, error) {
 			indexed[c] = strings.Join(idx, ",")
 		}
 	}
-	cols := []string{"column", "type", "key", "index"}
+	cols := []string{"column", "type", "key", "index", "constraints"}
 	rows := make([][]Value, 0, len(sc.Columns))
 	for _, c := range sc.Columns {
 		key := ""
@@ -72,7 +72,7 @@ func (s *Session) describeTable(table string) (*Result, error) {
 		if v, ok := indexed[c.Name]; ok {
 			idx = v
 		}
-		rows = append(rows, []Value{TextVal(c.Name), TextVal(c.Type), TextVal(key), TextVal(idx)})
+		rows = append(rows, []Value{TextVal(c.Name), TextVal(c.Type), TextVal(key), TextVal(idx), TextVal(sc.constraintOf(c.Name))})
 	}
 	return &Result{Columns: cols, Rows: rows, Tag: fmt.Sprintf("DESCRIBE %d", len(rows))}, nil
 }

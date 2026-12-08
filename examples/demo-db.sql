@@ -1,10 +1,14 @@
--- LIDB 示例库：一个典型 Web 项目（会员 + 员工 + 商品 + 订单 + 日志）
--- 适配 LIDB 0.11.x 的 SQL 子集：无 JOIN、无子查询、单语句一条请求。
--- 时间统一用 TEXT 存 'YYYY-MM-DD HH:MM:SS'（字符串序即时间序，可直接比较/排序）。
--- DECIMAL(10,2) 在引擎里落成 float64，不是定点数，钱要精确到分以上请留意。
--- NOT NULL / UNIQUE 只做声明，本库不强制；没有 FOREIGN KEY 约束，关联靠应用层保证。
+-- LIDB 示例库：一个典型 Web 项目（会员 + 员工 + 商品 + 订单 + 支付 + 日志）
+-- 适配 LIDB 0.12 的 SQL 子集：JOIN / 子查询 / 派生表 / 窗口函数 / HAVING /
+-- 复合索引 / ANALYZE + EXPLAIN 都可用；一条请求一条语句，脚本由前端或客户端拆开执行。
+-- DATE / TIMESTAMP 是真类型：非法日期（2 月 30 日）写入即报错，值规范成 ISO 文本，
+-- 字符串序即日期序，可直接 BETWEEN 比较。
+-- DECIMAL 是定点数：内部按 1e6 标度整数存放，加减乘除与 SUM/AVG 精确到 6 位，
+-- 不会出现 0.1 + 0.2 = 0.30000000000000004。
+-- NOT NULL / UNIQUE / CHECK / FOREIGN KEY(RESTRICT) 全部强制，不是声明摆设。
 
 -- 1. 清空（可重复执行）
+DROP TABLE IF EXISTS payments;
 DROP TABLE IF EXISTS order_items;
 DROP TABLE IF EXISTS orders;
 DROP TABLE IF EXISTS products;
@@ -231,3 +235,30 @@ INSERT INTO login_logs (id, user_id, ip, user_agent, result, created_at) VALUES
   ('l010', 'u010', '111.202.98.5', 'Chrome 131 / Windows', 'success', '2026-12-09 07:44:52'),
   ('l011', 'u003', '58.213.14.9', 'Firefox 128 / Ubuntu', 'success', '2026-12-06 18:33:20'),
   ('l012', 'u001', '115.190.20.11', 'Chrome 131 / macOS', 'success', '2026-12-06 09:41:37');
+
+
+-- 10. 支付流水：约束 + 定点金额 + 真日期 + 复合索引
+CREATE TABLE payments (
+  id TEXT PRIMARY KEY,
+  order_id TEXT NOT NULL REFERENCES orders(id),
+  channel TEXT NOT NULL,
+  amount DECIMAL(12,2) NOT NULL CHECK (amount > 0),
+  biz_date DATE NOT NULL,
+  trace_no TEXT UNIQUE
+);
+
+-- 列表页永远是「按订单 + 渠道」等值查，所以建复合索引
+CREATE INDEX pay_order_channel ON payments (order_id, channel);
+
+INSERT INTO payments (id, order_id, channel, amount, biz_date, trace_no) VALUES
+  ('pay001', 'o001', 'alipay',  598.00, '2026-12-01', 'T2026120100001'),
+  ('pay002', 'o002', 'wechat',  899.00, '2026-12-01', 'T2026120100002'),
+  ('pay003', 'o003', 'alipay',  158.00, '2026-12-02', 'T2026120200001'),
+  ('pay004', 'o004', 'wechat', 2334.00, '2026-12-02', 'T2026120200002'),
+  ('pay005', 'o005', 'alipay',  480.00, '2026-12-03', 'T2026120300001'),
+  ('pay006', 'o006', 'wechat',  299.00, '2026-12-03', 'T2026120300002'),
+  ('pay007', 'o007', 'alipay',  199.00, '2026-12-04', 'T2026120400001'),
+  ('pay008', 'o008', 'wechat',  760.00, '2026-12-04', 'T2026120400002');
+
+-- 11. 采集统计：ANALYZE 之后 EXPLAIN 才会显示真实行数估算
+ANALYZE;

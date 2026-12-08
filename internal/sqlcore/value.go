@@ -6,6 +6,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ValKind 是单元格的值类型。只保留这几种：SQL 子集不需要更细的类型系统。
@@ -18,7 +19,11 @@ const (
 	KText
 	KBool
 	KJSON // 文档里嵌套的对象/数组，SQL 里当不透明值
+	KDec  // 定点小数：I 存放大 1e6 倍后的整数，加减乘除精确到 6 位
 )
+
+// decScale 是定点小数的标度：1e6，即 6 位小数。
+const decScale int64 = 1000000
 
 // Value 是执行期的标量。用结构体而不是 interface{}，避免到处类型断言。
 type Value struct {
@@ -29,12 +34,99 @@ type Value struct {
 	B bool
 }
 
-func NullVal() Value           { return Value{K: KNull} }
-func IntVal(i int64) Value     { return Value{K: KInt, I: i} }
-func FloatVal(f float64) Value { return Value{K: KFloat, F: f} }
-func TextVal(s string) Value   { return Value{K: KText, S: s} }
-func BoolVal(b bool) Value     { return Value{K: KBool, B: b} }
-func JSONVal(s string) Value   { return Value{K: KJSON, S: s} }
+func NullVal() Value            { return Value{K: KNull} }
+func IntVal(i int64) Value      { return Value{K: KInt, I: i} }
+func FloatVal(f float64) Value  { return Value{K: KFloat, F: f} }
+func TextVal(s string) Value    { return Value{K: KText, S: s} }
+func BoolVal(b bool) Value      { return Value{K: KBool, B: b} }
+func JSONVal(s string) Value    { return Value{K: KJSON, S: s} }
+func DecVal(scaled int64) Value { return Value{K: KDec, I: scaled} }
+
+// ParseDec 严格解析十进制文本成定点值，超出 6 位的部分四舍五入。
+func ParseDec(s string) (Value, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return Value{}, fmt.Errorf("empty decimal")
+	}
+	neg := false
+	switch s[0] {
+	case '-':
+		neg = true
+		s = s[1:]
+	case '+':
+		s = s[1:]
+	}
+	intPart, fracPart := s, ""
+	if i := strings.IndexByte(s, '.'); i >= 0 {
+		intPart, fracPart = s[:i], s[i+1:]
+	}
+	if intPart == "" && fracPart == "" {
+		return Value{}, fmt.Errorf("%q is not a decimal", s)
+	}
+	var ip int64
+	if intPart != "" {
+		n, err := strconv.ParseInt(intPart, 10, 64)
+		if err != nil {
+			return Value{}, fmt.Errorf("%q is not a decimal", s)
+		}
+		ip = n
+	}
+	// 小数部分补/截到 6 位
+	roundUp := false
+	if len(fracPart) > 6 {
+		if fracPart[6] >= '5' {
+			roundUp = true
+		}
+		fracPart = fracPart[:6]
+	}
+	for len(fracPart) < 6 {
+		fracPart += "0"
+	}
+	var fp int64
+	if fracPart != "" {
+		n, err := strconv.ParseInt(fracPart, 10, 64)
+		if err != nil {
+			return Value{}, fmt.Errorf("%q is not a decimal", s)
+		}
+		fp = n
+	}
+	if roundUp {
+		fp++
+		if fp >= decScale {
+			fp -= decScale
+			ip++
+		}
+	}
+	if ip > (1<<62)/decScale {
+		return Value{}, fmt.Errorf("decimal %q out of range", s)
+	}
+	scaled := ip*decScale + fp
+	if neg {
+		scaled = -scaled
+	}
+	return DecVal(scaled), nil
+}
+
+// formatDec 输出定点小数：保留 6 位内部精度，展示时至少两位小数。
+func formatDec(i int64, full bool) string {
+	neg := i < 0
+	if neg {
+		i = -i
+	}
+	s := fmt.Sprintf("%d.%06d", i/decScale, i%decScale)
+	if !full {
+		s = strings.TrimRight(s, "0")
+		if dot := strings.IndexByte(s, '.'); dot < 0 {
+			s += ".00"
+		} else if len(s)-dot-1 < 2 {
+			s += strings.Repeat("0", 2-(len(s)-dot-1))
+		}
+	}
+	if neg {
+		s = "-" + s
+	}
+	return s
+}
 
 // IsNull 判断值是否 SQL NULL。
 func (v Value) IsNull() bool { return v.K == KNull }
@@ -61,6 +153,8 @@ func (v Value) AsFloat() (float64, bool) {
 	switch v.K {
 	case KInt:
 		return float64(v.I), true
+	case KDec:
+		return float64(v.I) / float64(decScale), true
 	case KFloat:
 		return v.F, true
 	case KBool:
@@ -90,6 +184,8 @@ func (v Value) Text() string {
 			return "t"
 		}
 		return "f"
+	case KDec:
+		return formatDec(v.I, false)
 	case KText, KJSON:
 		return v.S
 	}
@@ -113,6 +209,10 @@ func (v Value) JSON() json.RawMessage {
 			return json.RawMessage("true")
 		}
 		return json.RawMessage("false")
+	case KDec:
+		// 定点数以字符串落盘，JSON 数字的 float64 往返会丢精度
+		b, _ := json.Marshal(formatDec(v.I, true))
+		return b
 	case KJSON:
 		return json.RawMessage(v.S)
 	}
@@ -125,6 +225,20 @@ func (v Value) JSON() json.RawMessage {
 func cmpValues(a, b Value) (int, bool) {
 	if a.K == KNull || b.K == KNull {
 		return 0, true
+	}
+	// 定点：与整数、其它定点之间按标度后整数精确比较，避免 float64 末位误差
+	if a.K == KDec || b.K == KDec {
+		ai, aok := decOf(a)
+		bi, bok := decOf(b)
+		if aok && bok {
+			switch {
+			case ai < bi:
+				return -1, false
+			case ai > bi:
+				return 1, false
+			}
+			return 0, false
+		}
 	}
 	// 数值之间按数值比；字符串与数字混比时按字符串比，与 PG 的隐式转换不同，
 	// 这里选择「不猜」，宁可让类型不匹配的比较结果为 UNKNOWN。
@@ -154,6 +268,26 @@ func cmpValues(a, b Value) (int, bool) {
 		return -1, false
 	case as > bs:
 		return 1, false
+	}
+	return 0, false
+}
+
+// decOf 把整数/定点/十进制文本转成标度后的整数；浮点与其它类型返回 ok=false。
+func decOf(v Value) (int64, bool) {
+	switch v.K {
+	case KDec:
+		return v.I, true
+	case KInt:
+		if v.I > (1<<62)/decScale || v.I < -(1<<62)/decScale {
+			return 0, false
+		}
+		return v.I * decScale, true
+	case KText:
+		d, err := ParseDec(v.S)
+		if err != nil {
+			return 0, false
+		}
+		return d.I, true
 	}
 	return 0, false
 }
@@ -205,7 +339,42 @@ func Coerce(v Value, typ string) (Value, error) {
 			}
 		}
 		return v, fmt.Errorf("sql: %q is not a boolean", v.Text())
+	case "decimal":
+		switch v.K {
+		case KDec:
+			return v, nil
+		case KInt:
+			if v.I > (1<<62)/decScale || v.I < -(1<<62)/decScale {
+				return v, fmt.Errorf("sql: %d out of range for decimal", v.I)
+			}
+			return DecVal(v.I * decScale), nil
+		case KFloat:
+			return ParseDec(strconv.FormatFloat(v.F, 'f', 6, 64))
+		case KText:
+			return ParseDec(v.S)
+		case KBool:
+			if v.B {
+				return DecVal(decScale), nil
+			}
+			return DecVal(0), nil
+		}
+		return v, fmt.Errorf("sql: %q is not a decimal", v.Text())
+	case "date":
+		s, err := normalizeDate(v, false)
+		if err != nil {
+			return v, err
+		}
+		return TextVal(s), nil
+	case "timestamp":
+		s, err := normalizeDate(v, true)
+		if err != nil {
+			return v, err
+		}
+		return TextVal(s), nil
 	case "text":
+		if v.K == KDec {
+			return TextVal(v.Text()), nil
+		}
 		if v.K == KJSON {
 			return v, fmt.Errorf("sql: cannot store object/array in a text column")
 		}
@@ -214,6 +383,34 @@ func Coerce(v Value, typ string) (Value, error) {
 		return v, nil
 	}
 	return v, fmt.Errorf("sql: unknown column type %q", typ)
+}
+
+// normalizeDate 校验并规范化日期：date 输出 YYYY-MM-DD，timestamp 输出 YYYY-MM-DD HH:MM:SS。
+// 非法日期（2 月 30 日之类）直接报错，不做静默纠正。
+func normalizeDate(v Value, withTime bool) (string, error) {
+	s := strings.TrimSpace(v.Text())
+	if s == "" {
+		return "", fmt.Errorf("sql: empty date")
+	}
+	layouts := []string{"2006-01-02", "2006/01/02", "2006-1-2", "2006/1/2"}
+	if withTime {
+		layouts = append(layouts,
+			"2006-01-02 15:04:05", "2006-01-02T15:04:05", "2006-01-02 15:04",
+			"2006-01-02T15:04:05Z07:00", "2006-01-02 15:04:05.999999")
+	}
+	for _, l := range layouts {
+		if t, err := time.Parse(l, s); err == nil {
+			if withTime {
+				return t.Format("2006-01-02 15:04:05"), nil
+			}
+			return t.Format("2006-01-02"), nil
+		}
+	}
+	kind := "date"
+	if withTime {
+		kind = "timestamp"
+	}
+	return "", fmt.Errorf("sql: %q is not a valid %s", s, kind)
 }
 
 // fromJSON 把文档里的一个字段还原成 Value。

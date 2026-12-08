@@ -88,6 +88,14 @@
         <button class="chip" data-sql="SELECT status, COUNT(*) AS n, SUM(total_amount) AS amount FROM orders GROUP BY status ORDER BY amount DESC">订单状态汇总</button>
         <button class="chip" data-sql="SELECT name, title, salary FROM employees WHERE status = '在职' ORDER BY salary DESC LIMIT 5">在职薪资 TOP5</button>
         <button class="chip" data-sql="SELECT user_id, ip, created_at FROM login_logs WHERE result = 'fail' ORDER BY created_at DESC">失败登录</button>
+        <button class="chip" data-sql="SELECT e.name, d.name AS dept, e.salary FROM employees e JOIN departments d ON e.dept_id = d.id ORDER BY e.salary DESC LIMIT 8">四表内连接</button>
+        <button class="chip" data-sql="SELECT u.nickname, o.total_amount, RANK() OVER (PARTITION BY o.status ORDER BY o.total_amount DESC) AS rk FROM orders o JOIN users u ON o.user_id = u.id ORDER BY rk, u.nickname LIMIT 10">窗口排名</button>
+        <button class="chip" data-sql="SELECT nickname FROM users WHERE id IN (SELECT user_id FROM orders WHERE total_amount &gt; 1000) ORDER BY nickname">子查询 IN</button>
+        <button class="chip" data-sql="SELECT t.status, t.cnt FROM (SELECT status, COUNT(*) AS cnt FROM orders GROUP BY status) t ORDER BY t.cnt DESC">派生表</button>
+        <button class="chip" data-sql="SELECT status, COUNT(*) AS n FROM orders GROUP BY status HAVING COUNT(*) &gt; 1 ORDER BY n DESC">HAVING</button>
+        <button class="chip" data-sql="ANALYZE">ANALYZE（采集统计）</button>
+        <button class="chip" data-sql="EXPLAIN SELECT e.name, d.name FROM employees e JOIN departments d ON e.dept_id = d.id WHERE d.city = '杭州'">EXPLAIN 执行计划</button>
+        <button class="chip" data-sql="DESCRIBE payments">DESCRIBE payments（约束/外键）</button>
         <button class="chip" data-sql="SELECT version()">version()</button>
       </div>
       <div class="row">

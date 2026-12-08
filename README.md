@@ -92,6 +92,15 @@ LIDB_KEY=<admin key> python3 scripts/sqlcheck/httpcheck.py    # 35 项
 go run ./tools/loadgen -url http://127.0.0.1:9712 -token $KEY -n 3000 -dim 64 -q 1000 -c 8
 ```
 
+实测数字（2 vCPU / 4G 沙箱，单进程单分片，同一台机器上跑客户端，非调优后的峰值）：
+
+| 场景 | 结果 |
+|---|---|
+| 主键点查（`WHERE id = ?`） | 9,042 QPS @ c=1；18,778 @ c=8；19,761 @ c=32，p99 7.43 ms |
+| 单条 `INSERT` | 7,701 QPS @ c=1；11,715 @ c=16 |
+| `kill -9` 后恢复 | 2 秒重启，11.8 万行压测数据 + 97 行业务数据零丢失（WAL 回放） |
+| 全表 `COUNT(*)`（11.8 万行） | 1,680 ms — 无并行扫、无覆盖索引，这是已知短板，写在这里不粉饰 |
+
 ## HTTP 接口（`Authorization: Bearer <key>`）
 
 | 方法 | 路径 | 作用域 | 说明 |
@@ -187,16 +196,45 @@ sql("INSERT INTO users (id,name,age) VALUES ($1,$2,$3)", ["u1", "alice", 30])
 print(sql("SELECT id, name FROM users WHERE age > $1", [18])["rows"])
 ```
 
-支持的语句：`CREATE TABLE`（`PRIMARY KEY`、`int/float/bool/text/json`）、`DROP TABLE`、
-`CREATE [UNIQUE] INDEX`（单列）、`INSERT`（多行）、`UPDATE`、`DELETE`、`SELECT`
-（`WHERE` / `ORDER BY` / `LIMIT` / `OFFSET` / `DISTINCT` / `GROUP BY` / `COUNT·SUM·AVG·MIN·MAX` /
-`LIKE` / `IN` / `BETWEEN` / `IS [NOT] NULL`）、`BEGIN` / `COMMIT` / `ROLLBACK`，
-以及自省命令 `SHOW TABLES` / `DESCRIBE t`（`DESC t`、`SHOW COLUMNS FROM t` 等价）。
+支持的语句：`CREATE TABLE`、`DROP TABLE`、`CREATE [UNIQUE] INDEX`（单列与复合）、
+`INSERT`（多行）、`UPDATE`、`DELETE`、`SELECT`、`BEGIN` / `COMMIT` / `ROLLBACK`、
+`ANALYZE`、`EXPLAIN`，以及自省命令 `SHOW TABLES` / `DESCRIBE t`（`DESC t`、`SHOW COLUMNS FROM t` 等价）。
 
-支持多表连接：`INNER JOIN` / `LEFT [OUTER] JOIN`，可连续写多张表（左深树），`ON` 为「列 = 列」等值条件（可用 `AND` 组合），谓词按引用表分阶段下推，连接结果上可继续 `WHERE` / `GROUP BY` / 聚合 / `ORDER BY` / `LIMIT`。
+关系能力（都能在业务查询里直接用，不是解析完就丢）：
 
-明确不做并直接报错：`RIGHT/FULL/CROSS JOIN`、非等值 `ON`、`HAVING`、子查询、派生表、窗口函数、`COUNT(DISTINCT …)`、多列索引。
+| 能力 | 说明 |
+|---|---|
+| 类型系统 | `int`、`float`、`text`、`bool`、`json`、**`decimal`**（定点，1e6 标度，加减乘除与 SUM/AVG 精确到 6 位）、**`date` / `timestamp`**（真校验：`2026-02-30` 直接报错，值规范化成 ISO 文本） |
+| 约束 | `PRIMARY KEY`、`NOT NULL`、`UNIQUE`（建二级索引判重，事务内也拦）、`CHECK (expr)`（按行求值）、`REFERENCES 父表(列)`（外键，默认且唯一行为是 RESTRICT） |
+| 连接 | `INNER JOIN` / `LEFT [OUTER] JOIN`，可连续多表（左深树），`ON` 为「列 = 列」等值条件的 `AND` 组合；谓词按引用表**分阶段下推** |
+| 子查询 | `WHERE x IN (SELECT ...)`、`EXISTS (SELECT ...)`、标量子查询 `WHERE a > (SELECT ...)`；均为**非关联**子查询，执行前物化一次 |
+| 派生表 | `FROM (SELECT ...) t` 可再与真实表 JOIN、继续 `WHERE` / `GROUP BY` / `ORDER BY` |
+| 窗口函数 | `ROW_NUMBER / RANK / DENSE_RANK / COUNT / SUM / AVG / MIN / MAX ... OVER (PARTITION BY ... ORDER BY ...)`，有 `ORDER BY` 时聚合走「起点到当前行」的累计帧 |
+| 分组 | `GROUP BY` + `HAVING`（可含聚合），`ORDER BY` 支持别名与限定名 |
+| 优化 | `ANALYZE [表]` 采集行数与各列 distinct 数；执行器据此选连接算法（主键/二级索引逐行探测 vs 右表建哈希）、走复合索引等值点查；`EXPLAIN <stmt>` 打印**真实会走的那条路径**，没有统计时显示 `est=?` 而不编数字 |
+
+明确不做并直接报错：`RIGHT/FULL/CROSS JOIN`、非等值 `ON`、**关联子查询**（会提示改写成 JOIN）、
+CTE（`WITH`）、`COUNT(DISTINCT …)`、`LAG/LEAD`、命名窗口、多列外键、`ON DELETE CASCADE / SET NULL`。
 `UPDATE` / `DELETE` 没有 `WHERE` 会被拒绝，避免全表误伤。
+
+举一段真实输出（示例库，`examples/demo-db.sql` 已执行过 `ANALYZE`）：
+
+```sql
+EXPLAIN SELECT c.name, SUM(o.total_amount)
+FROM orders o JOIN customers c ON o.user_id = c.id
+WHERE c.level = 'gold' GROUP BY c.name;
+```
+```
+HashAggregate (group by c.name)
+  IndexJoin (INNER) ON o.user_id = c.id — 按 c 主键探测 (est=1/行)
+    SeqScan orders AS o (est=12)
+    IndexScan c ON id (逐行点查)
+    Filter c.level = 'gold'
+```
+
+四类决策都在里面：聚合方式、连接算法（右表按主键逐行探测，不建哈希表）、扫描方式、谓词下推到哪一层。
+`WHERE order_id = ? AND channel = ?` 命中复合索引时，计划里写的是
+`IndexScan payments USING __ix_order_id_channel (复合索引等值)`。
 
 **这一版主动砍掉了 PG/MySQL 线协议**（0.11.0 起）：不实现别人的报文，也就不承诺别人的语义与元数据，
 不再有「连上了但 `\d` 没结果」「两套凭据」这类夹生状态。要跨语言就发 HTTP，要命令行就用 `lidbctl sql`。

@@ -38,10 +38,12 @@ type (
 		Distinct bool
 		Items    []SelectItem
 		Table    string
-		Alias    string // 基表别名
-		Joins    []Join // 左深连接链，按书写顺序
+		FromSub  *SelectStmt // 派生表：FROM (SELECT ...) x，此时 Table/Alias 存别名
+		Alias    string      // 基表别名
+		Joins    []Join      // 左深连接链，按书写顺序
 		Where    Expr
 		GroupBy  []string
+		Having   Expr // 分组后的过滤，表达式里可含聚合
 		OrderBy  []OrderKey
 		Limit    int // -1 表示未指定
 		Offset   int
@@ -65,11 +67,19 @@ type (
 	// DescribeStmt 对应 DESCRIBE t / DESC t / SHOW COLUMNS FROM t：看表结构。
 	DescribeStmt struct{ Table string }
 	NoopStmt     struct{ Tag string }
+	// AnalyzeStmt 采集统计信息（行数、各列 distinct 数），供 EXPLAIN 估算和连接策略使用。
+	AnalyzeStmt struct{ Table string } // 空表示所有表
+	// ExplainStmt 只输出执行计划，不执行内层语句。
+	ExplainStmt struct{ Inner Stmt }
 )
 
 type ColDef struct {
-	Name string
-	Type string // 归一化后的类型名：int / float / text / bool / json
+	Name    string
+	Type    string // 归一化后的类型名：int / float / text / bool / json
+	NotNull bool
+	Unique  bool
+	Check   string // 列级 CHECK 的原文（表达式序列化后落盘，写入时重新解析求值）
+	Ref     string // 外键：引用的 "表.列"，空表示没有外键
 }
 
 type Assign struct {
@@ -102,6 +112,8 @@ func (*SetStmt) stmt()         {}
 func (*ShowStmt) stmt()        {}
 func (*DescribeStmt) stmt()    {}
 func (*NoopStmt) stmt()        {}
+func (*AnalyzeStmt) stmt()     {}
+func (*ExplainStmt) stmt()     {}
 
 // 表达式
 type (
@@ -140,17 +152,36 @@ type (
 		Star   bool
 		Scalar bool // 标量函数（version/now/current_schema 等）
 	}
+	// SubqueryExpr 是表达式位置上的 (SELECT ...)，标量语义：取一行一列。
+	SubqueryExpr struct{ Sel *SelectStmt }
+	// ExistsExpr 是 EXISTS (SELECT ...)。
+	ExistsExpr struct {
+		Sel *SelectStmt
+		Not bool
+	}
+	// WindowExpr 是 fn(...) OVER (PARTITION BY ... ORDER BY ...)。
+	WindowExpr struct {
+		Fn   *FuncExpr
+		Spec *WindowSpec
+	}
+	WindowSpec struct {
+		PartitionBy []string
+		OrderBy     []OrderKey
+	}
 )
 
-func (*LitExpr) expr()     {}
-func (*ParamExpr) expr()   {}
-func (*ColExpr) expr()     {}
-func (*UnaryExpr) expr()   {}
-func (*BinaryExpr) expr()  {}
-func (*InExpr) expr()      {}
-func (*BetweenExpr) expr() {}
-func (*IsNullExpr) expr()  {}
-func (*FuncExpr) expr()    {}
+func (*LitExpr) expr()      {}
+func (*ParamExpr) expr()    {}
+func (*ColExpr) expr()      {}
+func (*UnaryExpr) expr()    {}
+func (*BinaryExpr) expr()   {}
+func (*InExpr) expr()       {}
+func (*BetweenExpr) expr()  {}
+func (*IsNullExpr) expr()   {}
+func (*FuncExpr) expr()     {}
+func (*SubqueryExpr) expr() {}
+func (*ExistsExpr) expr()   {}
+func (*WindowExpr) expr()   {}
 
 // AggName 判断函数名是否是聚合函数，解析阶段用它校验位置是否合法。
 func AggName(name string) bool {
@@ -164,10 +195,23 @@ func AggName(name string) bool {
 // ScalarFuncs 是内置标量函数白名单。客户端（psql、ORM、监控探针）连接后会调这几个，
 // 只实现真能如实回答的，其余一律报「不支持」，不返回编造的值。
 var ScalarFuncs = map[string]bool{
-	"version":          true,
-	"now":              true,
-	"current_schema":   true,
-	"current_database": true,
+	"version":           true,
+	"now":               true,
+	"current_schema":    true,
+	"current_database":  true,
+	"date":              true,
+	"current_date":      true,
+	"current_timestamp": true,
+}
+
+// WindowName 判断函数能否当窗口函数用。窗口聚合只支持这几个，
+// 排序类窗口（ROW_NUMBER / RANK / DENSE_RANK）按 PARTITION BY + ORDER BY 编号。
+func WindowName(name string) bool {
+	switch name {
+	case "row_number", "rank", "dense_rank", "count", "sum", "avg", "min", "max":
+		return true
+	}
+	return false
 }
 
 // HasAgg 递归判断表达式里是否含聚合函数（标量函数不算）。

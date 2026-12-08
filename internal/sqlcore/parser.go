@@ -28,6 +28,100 @@ func Parse(src string) (Stmt, error) {
 	return st, nil
 }
 
+// peekAt 往前看 n 个词法单元，用于判定括号后面是不是 SELECT。
+func (p *Parser) peekAt(n int) Token {
+	if p.i+n < len(p.toks) {
+		return p.toks[p.i+n]
+	}
+	return Token{Kind: TokEOF}
+}
+
+// parseSubSelect 解析已经看到 "(" 的子查询：吞掉左括号，解析 SELECT，吞掉右括号。
+func (p *Parser) parseSubSelect() (*SelectStmt, error) {
+	if err := p.expectPunct("("); err != nil {
+		return nil, err
+	}
+	st, err := p.parseSelect()
+	if err != nil {
+		return nil, err
+	}
+	sel, ok := st.(*SelectStmt)
+	if !ok {
+		return nil, p.errf("only SELECT is allowed in a subquery")
+	}
+	if err := p.expectPunct(")"); err != nil {
+		return nil, err
+	}
+	return sel, nil
+}
+
+// parseWindowSpec 解析 OVER 后面的窗口定义：PARTITION BY 列 [ORDER BY 列]。
+func (p *Parser) parseWindowSpec() (*WindowSpec, error) {
+	if err := p.expectPunct("("); err != nil {
+		return nil, err
+	}
+	spec := &WindowSpec{}
+	if p.acceptKw("partition") {
+		if err := p.expectKw("by"); err != nil {
+			return nil, err
+		}
+		for {
+			c, err := p.qualified()
+			if err != nil {
+				return nil, err
+			}
+			spec.PartitionBy = append(spec.PartitionBy, c)
+			if p.acceptPunct(",") {
+				continue
+			}
+			break
+		}
+	}
+	if p.acceptKw("order") {
+		if err := p.expectKw("by"); err != nil {
+			return nil, err
+		}
+		for {
+			c, err := p.qualified()
+			if err != nil {
+				return nil, err
+			}
+			ok := OrderKey{Col: c}
+			if p.acceptKw("desc") {
+				ok.Desc = true
+			} else {
+				p.acceptKw("asc")
+			}
+			spec.OrderBy = append(spec.OrderBy, ok)
+			if p.acceptPunct(",") {
+				continue
+			}
+			break
+		}
+	}
+	if err := p.expectPunct(")"); err != nil {
+		return nil, err
+	}
+	return spec, nil
+}
+
+// ParseExpr 解析一个独立表达式。CHECK 约束以文本形式落盘，写入时靠它还原。
+func ParseExpr(src string) (Expr, error) {
+	toks, err := Lex(src)
+	if err != nil {
+		return nil, err
+	}
+	p := &Parser{toks: toks}
+	e, err := p.parseExpr()
+	if err != nil {
+		return nil, err
+	}
+	if p.peek().Kind != TokEOF {
+		return nil, p.errf("unexpected %q in expression", p.peek().Text)
+	}
+	return e, nil
+}
+
 // Parser 是递归下降解析器。
 type Parser struct {
 	toks   []Token
@@ -187,7 +281,27 @@ func (p *Parser) parseStmt() (Stmt, error) {
 			return nil, err
 		}
 		return &DescribeStmt{Table: tbl}, nil
-	case "discard", "deallocate", "listen", "unlisten", "load", "analyze", "vacuum":
+	case "analyze":
+		p.i++
+		st := &AnalyzeStmt{}
+		if p.peek().Kind == TokIdent || p.peek().Kind == TokKeyword {
+			if !isClauseKw(p.peek().Text) {
+				tbl, err := p.ident()
+				if err != nil {
+					return nil, err
+				}
+				st.Table = tbl
+			}
+		}
+		return st, nil
+	case "explain":
+		p.i++
+		inner, err := p.parseStmt()
+		if err != nil {
+			return nil, err
+		}
+		return &ExplainStmt{Inner: inner}, nil
+	case "discard", "deallocate", "listen", "unlisten", "load", "vacuum":
 		return &NoopStmt{Tag: strings.ToUpper(t.Text)}, nil
 	}
 	return nil, p.errf("unsupported statement %q", t.Text)
@@ -234,19 +348,71 @@ func (p *Parser) parseCreate() (Stmt, error) {
 				return nil, p.errf("multiple primary keys are not supported")
 			}
 			st.Primary = col
+			def.NotNull = true
 		}
 		if p.acceptKw("unique") {
-			// 列级 UNIQUE：记成一次建索引，执行阶段处理
+			// 列级 UNIQUE：建二级索引并在写入时强制
+			def.Unique = true
 		}
 		if p.acceptKw("not") {
 			if err := p.expectKw("null"); err != nil {
 				return nil, err
 			}
-			// 本库一律允许 NULL，NOT NULL 只做声明记录，不在这里拦
+			def.NotNull = true
+		}
+		if p.acceptKw("check") {
+			if err := p.expectPunct("("); err != nil {
+				return nil, err
+			}
+			ck, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			if err := p.expectPunct(")"); err != nil {
+				return nil, err
+			}
+			def.Check = exprString(ck)
 		}
 		if p.acceptKw("default") {
 			if _, err := p.parseExpr(); err != nil {
 				return nil, err
+			}
+		}
+		if p.acceptKw("references") {
+			parent, err := p.ident()
+			if err != nil {
+				return nil, err
+			}
+			col := ""
+			if p.acceptPunct("(") {
+				if col, err = p.ident(); err != nil {
+					return nil, err
+				}
+				if err := p.expectPunct(")"); err != nil {
+					return nil, err
+				}
+			}
+			def.Ref = parent
+			if col != "" {
+				def.Ref = parent + "." + col
+			}
+			// ON DELETE / ON UPDATE 子句：只支持默认的 RESTRICT 语义
+			for p.isKw("on") {
+				p.i++
+				if !p.acceptKw("delete") && !p.acceptKw("update") {
+					return nil, p.errf("expected DELETE or UPDATE after ON")
+				}
+				switch {
+				case p.acceptKw("restrict"):
+				case p.acceptKw("no"):
+					if err := p.expectKw("action"); err != nil {
+						return nil, err
+					}
+				case p.acceptKw("cascade"), p.acceptKw("set"):
+					return nil, p.errf("only ON DELETE RESTRICT is supported for foreign keys")
+				default:
+					return nil, p.errf("unsupported foreign key action")
+				}
 			}
 		}
 		st.Cols = append(st.Cols, def)
@@ -285,14 +451,20 @@ func (p *Parser) parseType() (string, error) {
 	switch name {
 	case "int", "integer", "int2", "int4", "bigint", "int8", "smallint", "serial", "bigserial":
 		return "int", nil
-	case "float", "double", "real", "numeric", "decimal", "float4", "float8":
+	case "float", "double", "real", "float4", "float8":
 		return "float", nil
+	case "numeric", "decimal", "money":
+		// 定点小数：内部按 1e6 标度整数存放，加减乘除精确到 6 位
+		return "decimal", nil
+	case "date":
+		return "date", nil
+	case "timestamp", "timestamptz", "datetime":
+		return "timestamp", nil
 	case "bool", "boolean":
 		return "bool", nil
 	case "json", "jsonb":
 		return "json", nil
-	case "text", "varchar", "char", "character", "string", "uuid", "date", "timestamp", "timestamptz", "time", "bytea":
-		// 时间/二进制暂时按文本存，读写都是字符串；写进文档说明，不假装有日期类型
+	case "text", "varchar", "char", "character", "string", "uuid", "time", "bytea":
 		return "text", nil
 	}
 	return "", p.errf("unsupported column type %q", name)
@@ -521,20 +693,42 @@ func (p *Parser) parseSelect() (Stmt, error) {
 		return st, nil
 	}
 	p.next()
-	table, err := p.ident()
-	if err != nil {
-		return nil, err
-	}
-	st.Table = table
-	if p.acceptKw("as") {
-		alias, err := p.ident()
+	if p.peek().Kind == TokPunct && p.peek().Text == "(" && p.peekAt(1).Kind == TokKeyword && strings.EqualFold(p.peekAt(1).Text, "select") {
+		sub, err := p.parseSubSelect()
 		if err != nil {
 			return nil, err
 		}
+		alias := ""
+		if p.acceptKw("as") {
+			if alias, err = p.ident(); err != nil {
+				return nil, err
+			}
+		} else if t := p.peek(); t.Kind == TokIdent && !isClauseKw(t.Text) {
+			alias = t.Text
+			p.i++
+		}
+		if alias == "" {
+			return nil, p.errf("subquery in FROM must have an alias, e.g. FROM (SELECT ...) t")
+		}
+		st.FromSub = sub
+		st.Table = alias
 		st.Alias = alias
-	} else if t := p.peek(); t.Kind == TokIdent && !isClauseKw(t.Text) {
-		st.Alias = t.Text
-		p.i++
+	} else {
+		table, err := p.ident()
+		if err != nil {
+			return nil, err
+		}
+		st.Table = table
+		if p.acceptKw("as") {
+			alias, err := p.ident()
+			if err != nil {
+				return nil, err
+			}
+			st.Alias = alias
+		} else if t := p.peek(); t.Kind == TokIdent && !isClauseKw(t.Text) {
+			st.Alias = t.Text
+			p.i++
+		}
 	}
 	// 连接链：INNER / LEFT [OUTER] JOIN，可连续书写（左深树）
 joinLoop:
@@ -607,9 +801,13 @@ joinLoop:
 			}
 			break
 		}
-		if p.acceptKw("having") {
-			return nil, p.errf("HAVING is not supported")
+	}
+	if p.acceptKw("having") {
+		e, err := p.parseExpr()
+		if err != nil {
+			return nil, err
 		}
+		st.Having = e
 	}
 	if p.acceptKw("order") {
 		if err := p.expectKw("by"); err != nil {
@@ -783,6 +981,13 @@ func (p *Parser) parseCmp() (Expr, error) {
 }
 
 func (p *Parser) parseInList() ([]Expr, error) {
+	if p.peekAt(1).Kind == TokKeyword && strings.EqualFold(p.peekAt(1).Text, "select") {
+		sel, err := p.parseSubSelect()
+		if err != nil {
+			return nil, err
+		}
+		return []Expr{&SubqueryExpr{Sel: sel}}, nil
+	}
 	if err := p.expectPunct("("); err != nil {
 		return nil, err
 	}
@@ -910,6 +1115,13 @@ func (p *Parser) parsePrimary() (Expr, error) {
 		}
 		return &ParamExpr{N: n}, nil
 	case TokPunct:
+		if t.Text == "(" && p.peekAt(1).Kind == TokKeyword && strings.EqualFold(p.peekAt(1).Text, "select") {
+			sel, err := p.parseSubSelect()
+			if err != nil {
+				return nil, err
+			}
+			return &SubqueryExpr{Sel: sel}, nil
+		}
 		if t.Text == "(" {
 			p.i++
 			e, err := p.parseExpr()
@@ -932,6 +1144,15 @@ func (p *Parser) parsePrimary() (Expr, error) {
 		case "null":
 			p.i++
 			return &LitExpr{V: NullVal()}, nil
+		case "exists":
+			if p.peekAt(1).Kind == TokPunct && p.peekAt(1).Text == "(" {
+				p.i++
+				sel, err := p.parseSubSelect()
+				if err != nil {
+					return nil, err
+				}
+				return &ExistsExpr{Sel: sel}, nil
+			}
 		}
 		fallthrough
 	case TokIdent:
@@ -940,30 +1161,45 @@ func (p *Parser) parsePrimary() (Expr, error) {
 		if p.peek().Kind == TokPunct && p.peek().Text == "(" {
 			p.i++
 			fn := strings.ToLower(name)
-			if !AggName(fn) && !ScalarFuncs[fn] {
+			if !AggName(fn) && !ScalarFuncs[fn] && !WindowName(fn) {
 				return nil, p.errf("unsupported function %q", name)
 			}
 			fe := &FuncExpr{Name: fn, Scalar: ScalarFuncs[fn]}
-			if p.peek().Kind == TokPunct && p.peek().Text == ")" && fe.Scalar {
-				// 零参标量函数：version() / now() / current_schema()
+			switch {
+			case p.peek().Kind == TokPunct && p.peek().Text == ")" && (fe.Scalar || WindowName(fn)):
+				// 零参函数：version() / now() / row_number()
 				p.i++
-				return fe, nil
-			}
-			if p.peek().Kind == TokOp && p.peek().Text == "*" {
+			case p.peek().Kind == TokOp && p.peek().Text == "*":
 				p.i++
 				fe.Star = true
-			} else {
+				if err := p.expectPunct(")"); err != nil {
+					return nil, err
+				}
+			default:
 				arg, err := p.parseExpr()
 				if err != nil {
 					return nil, err
 				}
 				fe.Arg = arg
+				if p.acceptKw("distinct") {
+					return nil, p.errf("COUNT(DISTINCT ...) is not supported")
+				}
+				if err := p.expectPunct(")"); err != nil {
+					return nil, err
+				}
 			}
-			if p.acceptKw("distinct") {
-				return nil, p.errf("COUNT(DISTINCT ...) is not supported")
+			if !AggName(fn) && !ScalarFuncs[fn] && !p.isKw("over") {
+				return nil, p.errf("%s() is a window function, it needs OVER (...)", name)
 			}
-			if err := p.expectPunct(")"); err != nil {
-				return nil, err
+			if p.acceptKw("over") {
+				if !WindowName(fn) {
+					return nil, p.errf("function %q is not supported as a window function", name)
+				}
+				spec, err := p.parseWindowSpec()
+				if err != nil {
+					return nil, err
+				}
+				return &WindowExpr{Fn: fe, Spec: spec}, nil
 			}
 			return fe, nil
 		}

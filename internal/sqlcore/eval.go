@@ -189,7 +189,7 @@ func eval(e Expr, row map[string]Value, args []Value) (Value, error) {
 		return BoolVal(is), nil
 	case *FuncExpr:
 		if x.Scalar {
-			return evalScalar(x.Name)
+			return evalScalar(x.Name, x.Arg, row, args)
 		}
 		return NullVal(), fmt.Errorf("sql: aggregate %s() is not allowed here", x.Name)
 	}
@@ -200,12 +200,33 @@ func eval(e Expr, row map[string]Value, args []Value) (Value, error) {
 var Version = "LIDB dev"
 
 // evalScalar 计算内置标量函数。只覆盖 ScalarFuncs 白名单，值都是真的。
-func evalScalar(name string) (Value, error) {
+func evalScalar(name string, arg Expr, row map[string]Value, args []Value) (Value, error) {
 	switch name {
 	case "version":
 		return TextVal(Version), nil
 	case "now":
 		return TextVal(time.Now().UTC().Format("2006-01-02 15:04:05.999999+00")), nil
+	case "current_date":
+		return TextVal(time.Now().Format("2006-01-02")), nil
+	case "current_timestamp":
+		return TextVal(time.Now().Format("2006-01-02 15:04:05")), nil
+	case "date":
+		// date(x)：把文本/时间戳规范成 YYYY-MM-DD
+		if arg == nil {
+			return TextVal(time.Now().Format("2006-01-02")), nil
+		}
+		v, err := eval(arg, row, args)
+		if err != nil {
+			return NullVal(), err
+		}
+		if v.IsNull() {
+			return NullVal(), nil
+		}
+		sv, err := normalizeDate(v, false)
+		if err != nil {
+			return NullVal(), err
+		}
+		return TextVal(sv), nil
 	case "current_schema":
 		return TextVal("public"), nil
 	case "current_database":
@@ -232,6 +253,31 @@ func arith(op string, l, r Value) (Value, error) {
 	rf, ok2 := r.AsFloat()
 	if !ok1 || !ok2 {
 		return NullVal(), fmt.Errorf("sql: cannot apply %q to non-numbers", op)
+	}
+	// 定点运算保持精确：整数/定点/十进制文本都换算到 1e6 标度后计算
+	if l.K == KDec || r.K == KDec {
+		if ai, aok := decOf(l); aok {
+			if bi, bok := decOf(r); bok && absInt(ai) < 1<<40 && absInt(bi) < 1<<40 {
+				switch op {
+				case "+":
+					return DecVal(ai + bi), nil
+				case "-":
+					return DecVal(ai - bi), nil
+				case "*":
+					return DecVal(roundDiv(ai*bi, decScale)), nil
+				case "/":
+					if bi == 0 {
+						return NullVal(), fmt.Errorf("sql: division by zero")
+					}
+					return DecVal(roundDiv(ai*decScale, bi)), nil
+				case "%":
+					if bi == 0 {
+						return NullVal(), fmt.Errorf("sql: division by zero")
+					}
+					return DecVal(ai % bi), nil
+				}
+			}
+		}
 	}
 	if l.K == KInt && r.K == KInt && op != "/" {
 		switch op {
@@ -270,6 +316,30 @@ func arith(op string, l, r Value) (Value, error) {
 		}
 		return FloatVal(float64(int64(lf) % int64(rf))), nil
 	}
+}
+
+func absInt(x int64) int64 {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+
+// roundDiv 是「四舍五入、远离零」的整数除法，用于定点乘除的标度还原。
+func roundDiv(a, b int64) int64 {
+	if b == 0 {
+		return 0
+	}
+	neg := (a < 0) != (b < 0)
+	ua, ub := absInt(a), absInt(b)
+	q := ua / ub
+	if (ua%ub)*2 >= ub {
+		q++
+	}
+	if neg {
+		return -q
+	}
+	return q
 }
 
 // likeMatch 实现 LIKE：% 任意长，_ 单字符。大小写敏感，与 MySQL 默认相反、与 PG 一致。
@@ -318,7 +388,7 @@ func aggregateResult(sc *Schema, x *SelectStmt, rows []Row) (*Result, error) {
 		groups = []*group{{rows: rows}}
 	} else {
 		for _, r := range rows {
-			vals := docValues(r.Doc)
+			vals := sc.typedVals(r.Doc)
 			var kb strings.Builder
 			for _, c := range x.GroupBy {
 				kb.Write(vals[c].JSON())
@@ -342,7 +412,16 @@ func aggregateResult(sc *Schema, x *SelectStmt, rows []Row) (*Result, error) {
 	for _, g := range groups {
 		var first map[string]Value
 		if len(g.rows) > 0 {
-			first = docValues(g.rows[0].Doc)
+			first = sc.typedVals(g.rows[0].Doc)
+		}
+		if x.Having != nil {
+			ok, known, err := evalGroupBool(x.Having, g.rows, sc, first, nil)
+			if err != nil {
+				return nil, err
+			}
+			if !known || !ok {
+				continue
+			}
 		}
 		out := make([]Value, 0, len(x.Items))
 		for _, it := range x.Items {
@@ -353,7 +432,7 @@ func aggregateResult(sc *Schema, x *SelectStmt, rows []Row) (*Result, error) {
 				continue
 			}
 			if HasAgg(it.Expr) {
-				v, err := evalAgg(it.Expr, g.rows)
+				v, err := evalAgg(it.Expr, g.rows, sc)
 				if err != nil {
 					return nil, err
 				}
@@ -465,8 +544,107 @@ func containsFold(list []string, s string) bool {
 	return false
 }
 
+// evalGroupExpr 在分组内求值表达式：聚合函数按组分算，普通列取分组首行。
+// HAVING 用它，所以支持二元运算/比较/IN/BETWEEN/IS NULL 的组合。
+func evalGroupExpr(e Expr, rows []Row, sc *Schema, first map[string]Value, args []Value) (Value, error) {
+	switch x := e.(type) {
+	case *FuncExpr:
+		if !x.Scalar {
+			return evalAgg(x, rows, sc)
+		}
+		return evalScalar(x.Name, x.Arg, first, args)
+	case *UnaryExpr:
+		if x.Op == "not" {
+			t, known, err := evalGroupBool(x, rows, sc, first, args)
+			if err != nil {
+				return NullVal(), err
+			}
+			if !known {
+				return NullVal(), nil
+			}
+			return BoolVal(!t), nil
+		}
+		v, err := evalGroupExpr(x.X, rows, sc, first, args)
+		if err != nil || v.IsNull() {
+			return v, err
+		}
+		f, ok := v.AsFloat()
+		if !ok {
+			return NullVal(), fmt.Errorf("sql: cannot negate %q", v.Text())
+		}
+		if v.K == KInt {
+			return IntVal(-v.I), nil
+		}
+		return FloatVal(-f), nil
+	case *BinaryExpr:
+		switch x.Op {
+		case "and", "or":
+			return eval(x, first, args) // 交给下面按组合成的行求值
+		}
+		l, err := evalGroupExpr(x.L, rows, sc, first, args)
+		if err != nil {
+			return NullVal(), err
+		}
+		r, err := evalGroupExpr(x.R, rows, sc, first, args)
+		if err != nil {
+			return NullVal(), err
+		}
+		if isAggTree(x) {
+			return eval(&BinaryExpr{Op: x.Op, L: &LitExpr{V: l}, R: &LitExpr{V: r}}, nil, nil)
+		}
+		return eval(&BinaryExpr{Op: x.Op, L: &LitExpr{V: l}, R: &LitExpr{V: r}}, nil, nil)
+	case *InExpr:
+		l, err := evalGroupExpr(x.X, rows, sc, first, args)
+		if err != nil {
+			return NullVal(), err
+		}
+		list := make([]Expr, 0, len(x.List))
+		for _, it := range x.List {
+			v, err := evalGroupExpr(it, rows, sc, first, args)
+			if err != nil {
+				return NullVal(), err
+			}
+			list = append(list, &LitExpr{V: v})
+		}
+		return eval(&InExpr{X: &LitExpr{V: l}, List: list, Not: x.Not}, nil, nil)
+	case *BetweenExpr:
+		v, err := evalGroupExpr(x.X, rows, sc, first, args)
+		if err != nil {
+			return NullVal(), err
+		}
+		lo, err := evalGroupExpr(x.Lo, rows, sc, first, args)
+		if err != nil {
+			return NullVal(), err
+		}
+		hi, err := evalGroupExpr(x.Hi, rows, sc, first, args)
+		if err != nil {
+			return NullVal(), err
+		}
+		return eval(&BetweenExpr{X: &LitExpr{V: v}, Lo: &LitExpr{V: lo}, Hi: &LitExpr{V: hi}, Not: x.Not}, nil, nil)
+	case *IsNullExpr:
+		v, err := evalGroupExpr(x.X, rows, sc, first, args)
+		if err != nil {
+			return NullVal(), err
+		}
+		return eval(&IsNullExpr{X: &LitExpr{V: v}, Not: x.Not}, nil, nil)
+	}
+	return eval(e, first, args)
+}
+
+// isAggTree 判断表达式里是否含聚合（含 AND/OR 组合的情况）。
+func isAggTree(e Expr) bool { return HasAgg(e) }
+
+func evalGroupBool(e Expr, rows []Row, sc *Schema, first map[string]Value, args []Value) (bool, bool, error) {
+	v, err := evalGroupExpr(e, rows, sc, first, args)
+	if err != nil {
+		return false, false, err
+	}
+	t, known := v.Truth()
+	return t, known, nil
+}
+
 // evalAgg 在分组内计算聚合。COUNT/SUM/AVG 对 NULL 的处理遵循 SQL 标准（忽略 NULL）。
-func evalAgg(e Expr, rows []Row) (Value, error) {
+func evalAgg(e Expr, rows []Row, sc *Schema) (Value, error) {
 	switch x := e.(type) {
 	case *FuncExpr:
 		switch x.Name {
@@ -476,7 +654,7 @@ func evalAgg(e Expr, rows []Row) (Value, error) {
 			}
 			var n int64
 			for _, r := range rows {
-				v, err := eval(x.Arg, docValues(r.Doc), nil)
+				v, err := eval(x.Arg, sc.typedVals(r.Doc), nil)
 				if err != nil {
 					return NullVal(), err
 				}
@@ -487,10 +665,11 @@ func evalAgg(e Expr, rows []Row) (Value, error) {
 			return IntVal(n), nil
 		case "sum", "avg":
 			var sum float64
+			var decSum int64
 			var n int64
-			allInt := true
+			allInt, allDec := true, true
 			for _, r := range rows {
-				v, err := eval(x.Arg, docValues(r.Doc), nil)
+				v, err := eval(x.Arg, sc.typedVals(r.Doc), nil)
 				if err != nil {
 					return NullVal(), err
 				}
@@ -504,6 +683,16 @@ func evalAgg(e Expr, rows []Row) (Value, error) {
 				if v.K != KInt {
 					allInt = false
 				}
+				// 定点列求和走定点累加，避免 float64 末位误差累积
+				if v.K != KFloat {
+					if d, ok := decOf(v); ok {
+						decSum += d
+					} else {
+						allDec = false
+					}
+				} else {
+					allDec = false
+				}
 				sum += f
 				n++
 			}
@@ -511,17 +700,23 @@ func evalAgg(e Expr, rows []Row) (Value, error) {
 				return NullVal(), nil
 			}
 			if x.Name == "sum" {
+				if allDec && !allInt {
+					return DecVal(decSum), nil
+				}
 				if allInt {
 					return IntVal(int64(sum)), nil
 				}
 				return FloatVal(sum), nil
+			}
+			if allDec && !allInt {
+				return DecVal(roundDiv(decSum, n)), nil
 			}
 			return FloatVal(sum / float64(n)), nil
 		default: // min / max
 			var best Value
 			found := false
 			for _, r := range rows {
-				v, err := eval(x.Arg, docValues(r.Doc), nil)
+				v, err := eval(x.Arg, sc.typedVals(r.Doc), nil)
 				if err != nil {
 					return NullVal(), err
 				}

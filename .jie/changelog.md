@@ -1,3 +1,7 @@
+2026-12-09 0.12.0 关系能力补齐：JOIN（INNER/LEFT、多表、谓词分阶段下推）、非关联子查询（IN/EXISTS/标量）、派生表、窗口函数（ROW_NUMBER/RANK/DENSE_RANK + 聚合窗口含累计帧）、HAVING、多列（复合）索引（派生字段 + 单字段索引，超长键写入即报错）
+2026-12-09 0.12.0 约束真正强制：NOT NULL / UNIQUE（唯一列自动建索引、事务内也判重）/ CHECK（按行求值）/ REFERENCES 外键（RESTRICT，删父行与改被引用键都反查子表）；DESCRIBE 增 constraints 列（PRI/UNI/NN/CHECK/FK->t.c）
+2026-12-09 0.12.0 类型系统：DECIMAL 变定点（1e6 标度，加减乘除与 SUM/AVG 精确，文档以定点串落盘、读回按列类型还原，避免 float64 末位误差）；DATE/TIMESTAMP 真校验并规范成 ISO（2026-02-30 直接报错）
+2026-12-09 0.12.0 计划与统计：ANALYZE 采集行数+各列 distinct，EXPLAIN 打印真实执行路径（扫描方式/连接算法/谓词下推到哪层，无统计显示 est=?），连接按目标列选主键/二级索引逐行探测或右表建哈希
 2026-12-07 首启：六菜单管理台 + 自研 md 编辑器；token 入 app.css；组件登记 locked
 2026-12-07 +tables:SQL 执行入口；向量/记录表单校验与错误提示；排除 sqlite_sequence 计数
 2026-12-07 移除 MdEditor 组件与 md.js；/docs 改静态说明；+scope 选择；概览接入 metrics
