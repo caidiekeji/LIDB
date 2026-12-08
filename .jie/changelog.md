@@ -45,3 +45,4 @@
 2026-08-12 0.11.1 go.mod 的 go 指令从 1.26.0 降到 1.23（代码只用到 1.23 的 http 路由模式），`go install` 不再要求最新工具链；版本号在 go install 场景从模块信息取，不再显示 dev
 2026-08-12 0.11.1 Windows 实机验证（GitHub Release 包直下）：版本串、建表/插入/排序、SHOW TABLES、DESCRIBE、只读 Key 写被拒 403、/v2/sql 返回 LIDB 0.11.1 全部通过
 2026-08-12 推送到 github.com/caidiekeji/LIDB：module 路径即仓库路径（go install @v0.11.1 实测可用，含 goproxy.cn + sumdb 默认流程），Release 挂六平台包
+2026-12-09 web(demo): SQL 示例补 6 个入口（CTE / UNION / 关联子查询 / LAG+ROWS 帧 / FULL JOIN 双向补空 / EXPLAIN 连接顺序与代价），沿用既有 chip 与设计令牌，未新增组件
