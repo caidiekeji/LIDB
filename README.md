@@ -19,11 +19,11 @@
 # 1) 下载发行包（Windows / Linux / macOS × amd64 / arm64，解压即用，不需要 Go）
 #    https://github.com/caidiekeji/LIDB/releases
 
-# 2) 用 Go 直接装（需要 Go 1.26+）
+# 2) 用 Go 直接装（需要 Go 1.23+）
 go install github.com/caidiekeji/LIDB/cmd/lidb@latest
 go install github.com/caidiekeji/LIDB/cmd/lidbctl@latest
 
-# 3) 从仓库构建（零第三方依赖，不需要 cgo 和任何数据库客户端库）
+# 3) 从仓库构建（零第三方依赖，不需要 cgo 和任何数据库客户端库；Go 1.23+）
 git clone https://github.com/caidiekeji/LIDB.git && cd LIDB && go build ./... && ./lidb -version
 ```
 

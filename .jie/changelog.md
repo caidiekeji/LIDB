@@ -9,7 +9,7 @@
 2026-12-08 接口页补 verify-index、collections compact/stats；跨片批写措辞改为「持写屏障」；新增「集群」分节（status/vote/heartbeat/merge + 409 not_leader + 启动参数）
 2026-12-08 接口页集群启动示例去掉尖括号占位（innerHTML 会吞掉 <secret>），改为 SECRET
 2026-12-08 修崩溃重启向量段泄漏：ids.json 不可用时连段一起丢弃（原先只丢映射），engine 按记录重建；补 3 条测试（含连续重启段数不增长）
-2026-12-08 Windows 反向验证：修复前强杀重启段数 2→4→6→8，修复后稳定 2；USAGE.md 补强杀后索引重建说明、实测矩阵（linux/windows 已验证、arm64/darwin 仅编译）；源码构建改 Go 1.26+ 与零依赖口径
+2026-12-08 Windows 反向验证：修复前强杀重启段数 2→4→6→8，修复后稳定 2；USAGE.md 补强杀后索引重建说明、实测矩阵（linux/windows 已验证、arm64/darwin 仅编译）；源码构建改 Go 1.23+ 与零依赖口径
 2026-12-08 补 SQL 层（internal/sqlcore，手写词法/语法/执行器）+ PG v3 与 MySQL 协议网关（internal/sqlwire）；LIDB 新增 -pg/-mysql/-sql-user/-sql-password；表=文档表、列=JSON 顶层字段、schema 存 __lidb_schema
 2026-12-08 PG 协议四个坑：认证通过须补 AuthenticationOk、CommandComplete tag 要 NUL 结尾、dataRow 判 KBool、DDL 事务内改隐式提交 + BEGIN 幂等；UPDATE/DELETE 版本号改用 freshTs（扫描记录无 Ts，0 被当成「必须不存在」）
 2026-12-08 MySQL 协议：握手包写完必须立即 Flush（否则客户端直接超时）、handshake 用 defer flush 兜住 OK 包；SET autocommit 真解析并在服务端隐式开事务（否则 rollback 静默失效）；预处理语句回二进制行 + 缓存参数类型
@@ -29,3 +29,4 @@
 2026-08-12 0.11.0 旧库迁移落到命令：lidb -migrate 把 __arcdb_schema 的记录搬进 __lidb_schema（幂等、不签发 Key、不起监听）；tools/legacyfixture 造真旧库用于验证，实测迁移后表可见、数据可读、二次运行 0/1
 2026-08-12 0.11.0 定位并修掉发布脚本的 rm 失败：项目目录在 FUSE 上，删运行中的二进制会留 .fuse* 占位（EBUSY），rmdir 报 Directory not empty；改为只清同版本产物 + 显式删占位 + 删不掉就失败说明原因，不静默跳过
 2026-08-12 0.11.0 module 改为 github.com/caidiekeji/LIDB（支持 go install），scripts/sqlcheck 换成 httpcheck.py（标准库 35 项），README/USAGE/ENGINE/COMPARISON 全部改成自家通道口径，示例端口统一 9712
+2026-08-12 0.11.1 go.mod 的 go 指令从 1.26.0 降到 1.23（代码只用到 1.23 的 http 路由模式），`go install` 不再要求最新工具链；版本号在 go install 场景从模块信息取，不再显示 dev

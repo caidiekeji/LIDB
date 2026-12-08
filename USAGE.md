@@ -440,5 +440,5 @@ go build -o lidbctl.exe .\cmd\lidbctl
 go build -o replica.exe .\cmd\replica
 ```
 
-要求 Go **1.26+**（`go.mod` 里写的是 `go 1.26.0`）。`LIDB` / `lidbctl` / `replica` 三个二进制
+要求 Go **1.23+**（`go.mod` 里写的是 `go 1.23`）。`LIDB` / `lidbctl` / `replica` 三个二进制
 **零第三方依赖**：`go.mod` 里没有任何 `require`，`go list -deps ./cmd/lidb` 里没有外部模块。
