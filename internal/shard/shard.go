@@ -264,6 +264,19 @@ func (s *Shards) AuditCount() (int, error) { return s.engines[0].AuditCount() }
 // VerifyAudit 只校验 0 号引擎：审计（含 Key/账户/登录）是全局数据，只写在分片 0。
 func (s *Shards) VerifyAudit() (engine.AuditVerifyReport, error) { return s.engines[0].VerifyAudit() }
 
+// AnchorAudit / VerifyAnchor 只作用于 0 号引擎：审计是全局数据，只写在分片 0。
+func (s *Shards) AnchorAudit() (engine.AnchorRecord, error) { return s.engines[0].AnchorAudit() }
+
+func (s *Shards) VerifyAnchor() (engine.AuditAnchorReport, error) {
+	return s.engines[0].VerifyAnchor()
+}
+
+// SetAuditAnchor 把锚定文件配到 0 号引擎。
+func (s *Shards) SetAuditAnchor(path string) { s.engines[0].SetAuditAnchor(path) }
+
+// StartAuditAnchor 在 0 号引擎上起后台锚定。
+func (s *Shards) StartAuditAnchor(interval time.Duration) { s.engines[0].StartAuditAnchor(interval) }
+
 // SetAuditSink 给每个引擎挂上镜像回调（多分片时只有分片 0 会产生审计）。
 func (s *Shards) SetAuditSink(fn func(engine.AuditEntry)) {
 	for _, e := range s.engines {
@@ -1213,4 +1226,21 @@ func mergeOrdered(res []engine.Page, field string, limit int, desc bool) engine.
 		out[i] = it.rec
 	}
 	return engine.Page{Records: out, More: more}
+}
+
+// RotateKey 在线轮换所有分片的密钥（各分片独立、幂等）。
+func (s *Shards) RotateKey() (arc.RotateReport, error) {
+	var total arc.RotateReport
+	for _, e := range s.engines {
+		rep, err := e.RotateKey()
+		if err != nil {
+			return total, err
+		}
+		total.Files += rep.Files
+		total.Bytes += rep.Bytes
+		total.VecSegments += rep.VecSegments
+		total.WALRolled = total.WALRolled || rep.WALRolled
+		total.NoOldKey = total.NoOldKey && rep.NoOldKey
+	}
+	return total, nil
 }

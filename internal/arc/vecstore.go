@@ -57,6 +57,8 @@ type VecStoreOptions struct {
 	// EncryptionKey 与 arc.Options.EncryptionKey 同一把密钥：段文件整体加密。
 	// 加密后段数据解密到匿名内存，不再是「页可回收的文件映射」。
 	EncryptionKey []byte
+	// EncryptionOldKeys 是只读旧钥：轮换期间旧段还是旧钥写的，必须能读。
+	EncryptionOldKeys [][]byte
 }
 
 const defaultSegSize = 20000
@@ -79,6 +81,11 @@ func OpenVecStore(opt VecStoreOptions) (*VecStore, error) {
 		c, err := newCipherBox(opt.EncryptionKey)
 		if err != nil {
 			return nil, err
+		}
+		if len(opt.EncryptionOldKeys) > 0 {
+			if err := c.withOldKeys(opt.EncryptionOldKeys); err != nil {
+				return nil, err
+			}
 		}
 		crypt = c
 	}

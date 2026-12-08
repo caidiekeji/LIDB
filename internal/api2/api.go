@@ -53,6 +53,9 @@ type Store interface {
 	ListAudit(limit int, since uint64) ([]engine.AuditEntry, error)
 	AuditCount() (int, error)
 	VerifyAudit() (engine.AuditVerifyReport, error)
+	// 审计链锚定（库外 append-only 文件）；未配置时返回 ErrInvalid。
+	AnchorAudit() (engine.AnchorRecord, error)
+	VerifyAnchor() (engine.AuditAnchorReport, error)
 	LoginLocked(key string) time.Duration
 	LoginFail(key string) time.Duration
 	LoginOK(key string)
@@ -110,6 +113,9 @@ type App struct {
 	// rl 非空时开启令牌桶限流（per-key + 全局）；rls 是被拒请求计数。
 	rl  *limiter
 	rls atomic.Uint64
+
+	// guard 非空时拦截「一把抹掉整张表」的语句（无 WHERE 的 UPDATE/DELETE、DROP TABLE…）。
+	guard *GuardConfig
 }
 
 // routeLatency 记录单条路由的请求数、总耗时与最坏耗时，
@@ -123,7 +129,6 @@ type routeLatency struct {
 func New(e Store) *App {
 	return &App{eng: e, lat: make(map[string]*routeLatency)}
 }
-
 
 // WithCluster 挂上选主协调器。nil 表示单机模式：不栅栏、不暴露集群端点。
 func (a *App) WithCluster(c *cluster.Coordinator) *App {
@@ -153,6 +158,8 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("DELETE /v2/keys/{fingerprint}", a.auth(engine.ScopeAdmin, a.fence(a.revokeKey)))
 	mux.HandleFunc("GET /v2/audit", a.auth(engine.ScopeAdmin, a.listAudit))
 	mux.HandleFunc("GET /v2/audit/verify", a.auth(engine.ScopeAdmin, a.verifyAudit))
+	mux.HandleFunc("GET /v2/audit/anchor", a.auth(engine.ScopeAdmin, a.verifyAnchor))
+	mux.HandleFunc("POST /v2/audit/anchor", a.auth(engine.ScopeAdmin, a.fence(a.anchorNow)))
 	mux.HandleFunc("GET /v2/locks", a.auth(engine.ScopeAdmin, a.listLocks))
 
 	mux.HandleFunc("PUT /v2/tables/{table}/records/{id}", a.auth(engine.ScopeWrite, a.fence(a.putRecord)))
@@ -410,7 +417,7 @@ func (a *App) getRecord(w http.ResponseWriter, r *http.Request) {
 				"code": "not_found", "message": "record not found"}})
 			return
 		}
-		doc = meta.Policy.Strip(table, doc)
+		doc = meta.Policy.Apply(table, doc)
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("X-Arc-Ts", strconv.FormatUint(ts, 10))
@@ -689,6 +696,18 @@ func (a *App) deleteRange(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]string{
 			"code": "invalid_argument", "message": "prefix is empty; pass all=1 explicitly to delete every record of the table"}})
 		return
+	}
+	if prefix == "" {
+		// 整表清空与 SQL 的 DELETE 不带 WHERE 是同一类操作，走同一套守卫与确认头。
+		if msg, confirmed := a.checkGuard(r, sqlcore.DangerDeleteAll, strings.ToLower(table), "rest"); msg != "" {
+			a.deny(w, r, http.StatusForbidden, "guard_blocked", msg, "guard.deny")
+			return
+		} else if confirmed {
+			a.audit(engine.AuditEntry{
+				Actor: actorOf(r), Action: "guard.confirm", Target: strings.ToLower(table),
+				Result: "ok", Detail: "delete-all via REST confirmed by X-LIDB-Danger", Remote: clientIP(r),
+			})
+		}
 	}
 	limit, err := queryInt(r, "limit")
 	if err != nil {

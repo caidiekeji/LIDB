@@ -92,7 +92,7 @@ go build -o /tmp/lidb ./cmd/lidb && go build -o /tmp/replica ./cmd/replica && go
 go run ./tools/e2e -lidb /tmp/lidb -replica /tmp/replica -lidbctl /tmp/lidbctl -web web
 
 # 自家 SQL 通道验收（只用 Python 标准库，不需要任何数据库驱动）
-LIDB_KEY=<admin key> python3 scripts/sqlcheck/httpcheck.py    # 131 项（含 CTE/UNION/窗口/外键级联/ALTER/会话事务）
+LIDB_KEY=<admin key> python3 scripts/sqlcheck/httpcheck.py    # 178 项（含 CTE/UNION/窗口/外键级联/ALTER/会话事务）
 
 # 压测（写 + 检索混合）
 go run ./tools/loadgen -url http://127.0.0.1:9712 -token $KEY -n 3000 -dim 64 -q 1000 -c 8
@@ -291,8 +291,8 @@ curl -s -X POST http://127.0.0.1:9712/v2/sql -H "Authorization: Bearer $KEY" -H 
 | 默认值的回填 | `ALTER ADD COLUMN … DEFAULT x` 会重写存量行；表很大时这是一次全表写，心里要有数 |
 | 凭据 | 只有 API Key 一套（read / write / admin 三种作用域），SQL 与数据面共用 |
 
-验收脚本：`scripts/sqlcheck/httpcheck.py`（只用标准库，164 项，含只读 Key/表级 Key/行级策略的权限边界、审计链校验、CTE/递归 CTE/UNION/
-窗口帧/外键级联/ALTER/会话事务/隔离级别）。
+验收脚本：`scripts/sqlcheck/httpcheck.py`（只用标准库，178 项，含只读 Key/表级 Key/行级策略的权限边界、行范围比较、列掩码与「掩码列进 WHERE/聚合必须 403」、
+危险操作守卫的拒绝与确认头、审计链校验与外部锚定、CTE/递归 CTE/UNION/窗口帧/外键级联/ALTER/会话事务/隔离级别）。
 
 ## 分片
 
@@ -356,7 +356,7 @@ curl -H 'X-Arc-Cluster-Token: s3cret' localhost:8081/v2/cluster/status
 
 `web/` 是原生 HTML/CSS/JS（零构建、零依赖），由 `LIDB -web web` 同端口托管，分五个分类页：
 概览（引擎/缓存/请求数）、文档（列表、按字段查询、写入、重建索引、单条读删）、
-向量（集合、写入、检索）、密钥（签发）、接口（契约与 curl 示例）。
+向量（集合、写入、检索）、密钥（签发时可填行规则 / 隐藏列 / 掩码列，列表带策略摘要）、接口（契约与 curl 示例）。
 设计令牌在 `web/assets/app.css` 的 `:root` 与 `[data-theme="dark"]`，规则索引在 `.jie/`。
 
 ## 安全
@@ -390,12 +390,13 @@ lidbctl audit -limit 50        # 谁改了什么、谁被拒了
 | 密码策略 | 有；最短 10 位、禁弱口令、禁含用户名、禁连续序列 |
 | 安全响应头 | 有；`nosniff` / `DENY` / `no-referrer` / 接口 `no-store` / 控制台 CSP |
 | 静态加密 | 有；`-enc-key-file` 让 SST 块/索引/布隆、WAL、MANIFEST、向量段全变密文（AES-256-GCM，块级 AAD 防搬移）；旧库要 `lidb -encrypt` 离线迁移 |
-| 行级 / 列级权限 | 有；Key 上带 `row`（等值）与 `deny-col` 策略，落在 SQL 执行器的 Store 层，JOIN/子查询/聚合/UPDATE 全部受限 |
+| 行级 / 列级权限 | 有；Key 上带 `row`（等值 + `= != < <= > >= in / not in`）与 `deny-col`（隐藏）/ `mask-col`（`full`/`last4`/`email`），落在 SQL 执行器的 Store 层，JOIN/子查询/聚合/UPDATE 全部受限；掩码列离开裸列投影即 403 |
 | 向量集合隔离 | 有；集合名与表名共用 `-tables` 白名单（含列表过滤与创建校验） |
-| 抗篡改审计 | 有；每条记录带 `prev`/`mac` 的 HMAC 链，`GET /v2/audit/verify` 指出第一处断裂；可选 `-audit-mirror` 库外 append-only 镜像 |
+| 抗篡改审计 | 有；每条记录带 `prev`/`mac` 的 HMAC 链（记录自带 `mac_kind`，补上密钥不会把历史记录判成篡改），`GET /v2/audit/verify` 指出第一处断裂；`-audit-mirror` 库外镜像；`-audit-anchor` 把链尾锚到库外，「整链重算」也能被发现 |
 | 请求限流 | 有；令牌桶 per-key + 全局，超限 429 + `Retry-After`（默认关闭，`-rate-limit` 打开） |
 | WAF | **没有**；放在反代做（限流已在进程内解决，规则类拦截仍需 WAF） |
-| 密钥轮换 | **没有**；换密钥 = 再跑一次离线迁移 |
+| 密钥轮换 | 有（0.18.0）；`-enc-key-file new -enc-key-old old` 在线逐文件重写、原子换 MANIFEST、滚 WAL；去掉旧钥重启即丢弃 |
+| 危险操作守卫 | 有（0.18.0，默认开）；`DROP TABLE` / 无 `WHERE` 的 `DELETE`/`UPDATE` / `DROP COLUMN` 需 `X-LIDB-Danger: <表名>` 确认头，`-guard-allow` 按表放行 |
 
 细节与「Key 泄露怎么办」的处置流程见 `USAGE.md` 的「1.10 安全」。
 

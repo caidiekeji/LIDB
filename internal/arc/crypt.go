@@ -37,10 +37,47 @@ const (
 )
 
 // cipherBox 是一把密钥的加解密器。
+//
+// 轮换期间它还挂着几把「只读」的旧钥：文件头里的 keyID 决定用哪把解开，
+// 新写入一律用自己（当前钥）。这样服务不用停就能换钥，
+// 代价是内存里同时存在新旧密钥——轮换收尾、旧钥从参数里拿掉之后才真正只剩一把。
 type cipherBox struct {
-	aead  cipher.AEAD
-	keyID uint64 // sha256(key) 前 8 字节，写进文件头用于诊断「密钥不对」
+	aead   cipher.AEAD
+	keyID  uint64 // sha256(key) 前 8 字节，写进文件头用于诊断「密钥不对」
+	others map[uint64]*cipherBox
 }
+
+// withOldKeys 挂上只读旧钥，用于在线轮换：读时按 keyID 挑，写时永远用自己。
+func (c *cipherBox) withOldKeys(olds [][]byte) error {
+	for _, k := range olds {
+		b, err := newCipherBox(k)
+		if err != nil {
+			return err
+		}
+		if b.keyID == c.keyID {
+			continue // 新旧相同：不是错误，但也没必要挂
+		}
+		if c.others == nil {
+			c.others = map[uint64]*cipherBox{}
+		}
+		c.others[b.keyID] = b
+	}
+	return nil
+}
+
+// pick 按文件里的 keyID 选出一把能解密的密钥。
+func (c *cipherBox) pick(keyID uint64) (*cipherBox, bool) {
+	if c.keyID == keyID {
+		return c, true
+	}
+	if b, ok := c.others[keyID]; ok {
+		return b, true
+	}
+	return nil, false
+}
+
+// hasOld 报告是否还挂着旧钥（轮换尚未收尾时用来提示）。
+func (c *cipherBox) hasOld() bool { return len(c.others) > 0 }
 
 // newCipherBox 从 32 字节密钥构造。长度不对直接报错，不做「补齐/截断」——
 // 静默改密钥长度会让同一个密码在不同版本里解出不同的结果。

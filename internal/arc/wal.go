@@ -111,10 +111,14 @@ func openWAL(dir string, num uint64, syncWrites bool, c *cipherBox) (*wal, error
 				f.Close()
 				return nil, fmt.Errorf("%w: %s is not an encrypted WAL", ErrEncryptionRequired, path)
 			}
-			if binary.LittleEndian.Uint64(hdr[8:]) != c.keyID {
+			// 轮换期间老 WAL 可能还是旧钥写的：按头里的 keyID 挑一把，
+			// 之后对这个文件的追加也用它（同一文件不能混钥，否则回放读不了）。
+			box, ok := c.pick(binary.LittleEndian.Uint64(hdr[8:]))
+			if !ok {
 				f.Close()
 				return nil, fmt.Errorf("%w: %s", ErrWrongKey, path)
 			}
+			w.c = box
 			w.off = st.Size()
 		}
 	} else {
@@ -277,9 +281,11 @@ func replayWAL(path string, mem *memtable, c *cipherBox) (lastTs uint64, err err
 		if c == nil {
 			return 0, fmt.Errorf("%w: %s is encrypted", ErrEncryptionRequired, path)
 		}
-		if binary.LittleEndian.Uint64(data[8:16]) != c.keyID {
+		box, ok := c.pick(binary.LittleEndian.Uint64(data[8:16]))
+		if !ok {
 			return 0, fmt.Errorf("%w: %s", ErrWrongKey, path)
 		}
+		c = box
 		off, good = walHeaderLen, walHeaderLen
 	} else if c != nil {
 		// 加密模式遇到明文 WAL：拒绝启动，避免「重放明文后以为自己是加密库」。

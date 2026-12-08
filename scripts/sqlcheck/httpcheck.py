@@ -279,12 +279,13 @@ else:
     print("SKIP  只读 Key 用例（未设置 LIDB_READ_KEY）")
 
 # ---- 安全边界（0.16.0）：表级白名单 / DDL 独立授权 / Key 吊销 / 指标鉴权 / 审计 ----
-def http(method, path, body=None, key=None):  # noqa: D401
+def http(method, path, body=None, key=None, headers=None):  # noqa: D401
     """普通 JSON 请求：返回 (状态码, 解析后的 body 或原文)。"""
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(ADDR + path, data=data, method=method,
-                                 headers={"Authorization": "Bearer " + (key or KEY),
-                                          "Content-Type": "application/json"})
+    hdrs = {"Authorization": "Bearer " + (key or KEY), "Content-Type": "application/json"}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(ADDR + path, data=data, method=method, headers=hdrs)
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             raw = resp.read()
@@ -372,6 +373,56 @@ try:
     check("策略：列表端点要求走 SQL", code == 403, str(code))
     code, _ = http("GET", "/v2/tables/sqlcheck_rows/records/r-b1", None, pkey)
     check("策略：别人的记录 404", code == 404, str(code))
+
+    # ---- 0.18.0：范围规则 ----
+    code, issued = http("POST", "/v2/keys", {
+        "name": "httpcheck-range", "scope": "write", "tables": ["sqlcheck_rows"],
+        "policy": {"rows": [{"table": "sqlcheck_rows", "column": "n", "op": ">=", "value": "2"}]},
+    })
+    check("策略v2：签发范围规则 Key", code == 201, f"{code} {issued}")
+    rkey = issued.get("key", "")
+    code, body = http("POST", "/v2/sql", {"sql": "SELECT id,n FROM sqlcheck_rows"}, rkey)
+    rows = body.get("rows", []) if isinstance(body, dict) else []
+    check("策略v2：范围规则只放行 n>=2", code == 200 and len(rows) == 1 and rows[0][1] == 2,
+          f"{code} {body}")
+    code, _ = http("POST", "/v2/sql",
+                   {"sql": "INSERT INTO sqlcheck_rows (id,tenant,n) VALUES ('r-x2','acme',1)"}, rkey)
+    check("策略v2：范围外写入被拒", code == 403, str(code))
+
+    # ---- 0.18.0：列掩码 ----
+    code, issued = http("POST", "/v2/keys", {
+        "name": "httpcheck-mask", "scope": "read", "tables": ["sqlcheck_rows"],
+        "policy": {"cols": [{"table": "sqlcheck_rows", "columns": ["card_no"], "mask": "last4"}]},
+    })
+    check("策略v2：签发掩码 Key", code == 201, f"{code} {issued}")
+    mkey = issued.get("key", "")
+    code, body = http("POST", "/v2/sql", {"sql": "SELECT id,card_no FROM sqlcheck_rows WHERE id='r-a1'"}, mkey)
+    rows = body.get("rows", []) if isinstance(body, dict) else []
+    check("策略v2：掩码列返回值是掩码", code == 200 and rows and rows[0][1] == "****1111",
+          f"{code} {body}")
+    code, _ = http("POST", "/v2/sql", {"sql": "SELECT id FROM sqlcheck_rows WHERE card_no='6222-1111'"}, mkey)
+    check("策略v2：掩码列进 WHERE 被拒", code == 403, str(code))
+    code, _ = http("POST", "/v2/sql", {"sql": "SELECT COUNT(card_no) FROM sqlcheck_rows"}, mkey)
+    check("策略v2：掩码列进聚合被拒", code == 403, str(code))
+
+    # ---- 0.18.0：危险操作守卫（表名不在 -guard-allow 里）----
+    ok("守卫：建探针表", "CREATE TABLE guard_probe (id TEXT PRIMARY KEY)")
+    code, body = http("POST", "/v2/sql", {"sql": "DROP TABLE guard_probe"})
+    check("守卫：DROP TABLE 默认被拒", code == 403 and "dangerous statement" in str(body), f"{code} {body}")
+    code, _ = http("POST", "/v2/sql", {"sql": "DELETE FROM guard_probe"})
+    check("守卫：无 WHERE 的 DELETE 被拒", code == 403, str(code))
+    code, body = http("POST", "/v2/sql", {"sql": "DROP TABLE guard_probe"},
+                      headers={"X-LIDB-Danger": "guard_probe"})
+    check("守卫：带确认头放行一次", code == 200, f"{code} {body}")
+    code, body = http("POST", "/v2/sql", {"sql": "DROP TABLE guard_probe"},
+                      headers={"X-LIDB-Danger": "another_table"})
+    check("守卫：确认头值必须等于表名", code == 403, f"{code} {body}")
+
+    # ---- 0.18.0：审计链锚定 ----
+    code, anch = http("POST", "/v2/audit/anchor")
+    check("审计锚定：写一条", code == 200 and anch.get("tail"), f"{code} {anch}")
+    code, av = http("GET", "/v2/audit/anchor")
+    check("审计锚定：校验通过", code == 200 and av.get("ok") is True, f"{code} {av}")
     code, chk = http("GET", "/v2/audit/verify")
     check("审计链：校验通过", code == 200 and chk.get("ok") is True, f"{code} {chk}")
     # 老库升上来时有一批 0.16.x 的无 MAC 记录：必须如实报成 legacy，而不是当成篡改。

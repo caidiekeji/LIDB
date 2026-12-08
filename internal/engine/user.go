@@ -489,8 +489,8 @@ func (e *Engine) ListKeys() ([]KeyEntry, error) {
 			// 展示「有效权限」而不是原始字段：admin 天生可 DDL，
 			// 列表里显示 false 会让人以为它不能建表。
 			Tables: m.Tables, AllowDDL: m.CanDDL(),
-			Expired: m.Expires > 0 && now > int64(m.Expires),
-			Session: m.Owner != "",
+			Expired:    m.Expires > 0 && now > int64(m.Expires),
+			Session:    m.Owner != "",
 			PolicyRows: len(m.Policy.Rows), PolicyCols: len(m.Policy.Cols),
 		})
 	}

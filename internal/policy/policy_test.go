@@ -33,11 +33,11 @@ func TestAllowsRowAndStrip(t *testing.T) {
 	if !p2.AllowsRow("t", json.RawMessage(`{"n":7}`)) {
 		t.Fatal("numeric literal should compare as text")
 	}
-	stripped := string(p.Strip("docs", mine))
+	stripped := string(p.Apply("docs", mine))
 	if strings.Contains(stripped, "card_no") || strings.Contains(stripped, "6222") {
 		t.Fatalf("hidden column not stripped: %s", stripped)
 	}
-	if string(p.Strip("orders", mine)) != string(mine) {
+	if string(p.Apply("orders", mine)) != string(mine) {
 		t.Fatal("strip must not touch other tables")
 	}
 }
@@ -62,5 +62,107 @@ func TestCheckWriteAndDeniedColumn(t *testing.T) {
 	}
 	if bad := p.DeniedColumnIn([]string{"id", "n"}); bad != "" {
 		t.Fatalf("unexpected denied column %q", bad)
+	}
+}
+
+// 范围规则：数字按数值比，OCR 风格的怪值不能被「字典序」放行。
+func TestRangeRules(t *testing.T) {
+	p := Policy{Rows: []RowRule{
+		{Table: "orders", Column: "amount", Op: OpGe, Value: "1000"},
+		{Table: "orders", Column: "status", Op: OpIn, Values: []string{"paid", "shipped"}},
+	}}
+	ok := func(doc string) bool { return p.AllowsRow("orders", json.RawMessage(doc)) }
+	if !ok(`{"amount":1000,"status":"paid"}`) {
+		t.Fatal("boundary 1000 must pass >=")
+	}
+	if ok(`{"amount":999,"status":"paid"}`) {
+		t.Fatal("999 must fail >=")
+	}
+	if ok(`{"amount":5000,"status":"refunded"}`) {
+		t.Fatal("status not in list must fail")
+	}
+	// 关键：规则是数值，行值是文本 → 必须拒绝，不能靠字符串字典序放行
+	if ok(`{"amount":"abc","status":"paid"}`) {
+		t.Fatal("non-numeric value must not pass a numeric range rule")
+	}
+	if ok(`{"status":"paid"}`) {
+		t.Fatal("missing column must fail")
+	}
+	// 字符串范围按字典序
+	p2 := Policy{Rows: []RowRule{{Table: "t", Column: "day", Op: OpGe, Value: "2026-01-01"}}}
+	if !p2.AllowsRow("t", json.RawMessage(`{"day":"2026-03-01"}`)) {
+		t.Fatal("string range should compare lexicographically")
+	}
+	if p2.AllowsRow("t", json.RawMessage(`{"day":"2025-12-31"}`)) {
+		t.Fatal("string range should exclude earlier date")
+	}
+	// != / not in
+	p3 := Policy{Rows: []RowRule{
+		{Table: "t", Column: "a", Op: OpNe, Value: "x"},
+		{Table: "t", Column: "b", Op: OpNotIn, Values: []string{"p", "q"}},
+	}}
+	if p3.AllowsRow("t", json.RawMessage(`{"a":"x","b":"r"}`)) {
+		t.Fatal("!= should reject equal value")
+	}
+	if p3.AllowsRow("t", json.RawMessage(`{"a":"y","b":"p"}`)) {
+		t.Fatal("not in should reject listed value")
+	}
+	if !p3.AllowsRow("t", json.RawMessage(`{"a":"y","b":"r"}`)) {
+		t.Fatal("y/r should pass")
+	}
+	// 缺列时 != 也拒绝：无法证明这一行属于你
+	if p3.AllowsRow("t", json.RawMessage(`{"b":"r"}`)) {
+		t.Fatal("missing column must fail even for !=")
+	}
+}
+
+// 列掩码：值被替换，字段保留；掩码不参与「列名出现即 403」，但禁止写入。
+func TestColumnMask(t *testing.T) {
+	p := Policy{Cols: []ColRule{
+		{Table: "docs", Columns: []string{"card_no"}, Mask: MaskLast4},
+		{Table: "docs", Columns: []string{"email"}, Mask: MaskEmail},
+		{Table: "docs", Columns: []string{"secret"}}, // 隐藏
+	}}
+	doc := json.RawMessage(`{"id":"a1","card_no":"6222021234561111","email":"alice@example.com","secret":"s3"}`)
+	out := string(p.Apply("docs", doc))
+	for _, want := range []string{`"card_no":"****1111"`, `"email":"a***@example.com"`} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("masked doc missing %s: %s", want, out)
+		}
+	}
+	if strings.Contains(out, "6222021234561111") || strings.Contains(out, "s3") {
+		t.Fatalf("raw value leaked: %s", out)
+	}
+	// 掩码列可以出现在语句里，隐藏列不行
+	if got := p.DeniedColumnIn([]string{"card_no", "email"}); got != "" {
+		t.Fatalf("masked column must not be denied, got %q", got)
+	}
+	if got := p.DeniedColumnIn([]string{"card_no", "secret"}); got != "secret" {
+		t.Fatalf("hidden column should be denied, got %q", got)
+	}
+	// 写掩码列会被拒绝（否则一次 UPDATE 就把真值覆盖成 "****1111"）
+	if err := p.CheckWrite("docs", "a1", json.RawMessage(`{"card_no":"6222"}`)); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("writing masked col = %v, want ErrForbidden", err)
+	}
+	// 短值与怪值
+	if got := maskValue(MaskLast4, "123"); got != "***" {
+		t.Fatalf("short value mask = %q", got)
+	}
+	if got := maskValue(MaskEmail, "not-an-email"); got != "***" {
+		t.Fatalf("non-email mask = %q", got)
+	}
+	// 纯数字/布尔值的掩码不会 panic，且一定不是原值
+	for _, s := range []string{`{"card_no":6222021234561111}`, `{"card_no":true}`, `{"card_no":null}`} {
+		got := string(p.Apply("docs", json.RawMessage(s)))
+		if strings.Contains(got, "6222021234561111") {
+			t.Fatalf("numeric raw value leaked: %s", got)
+		}
+	}
+	// 解析不了的 doc 不能原样返回
+	if got := string(p.Apply("docs", json.RawMessage(`not json`))); got != "{}" {
+		t.Fatalf("unparsable doc = %q, want {}", got)
+	}
+	if _, err := NormalizedMask("bogus"); err == nil {
+		t.Fatal("unknown mask must be rejected, not silently treated as full")
 	}
 }

@@ -171,7 +171,8 @@ func openVecSeg(path string, c *cipherBox) (*vecSeg, error) {
 			f.Close()
 			return nil, fmt.Errorf("%w: 向量段 %s 已加密", ErrWrongKey, path)
 		}
-		if binary.LittleEndian.Uint64(head[vecSegKeyOff:]) != c.keyID {
+		box, ok := c.pick(binary.LittleEndian.Uint64(head[vecSegKeyOff:]))
+		if !ok {
 			f.Close()
 			return nil, fmt.Errorf("%w: 向量段 %s", ErrWrongKey, path)
 		}
@@ -180,7 +181,7 @@ func openVecSeg(path string, c *cipherBox) (*vecSeg, error) {
 			f.Close()
 			return nil, err
 		}
-		plain, derr := c.open(ct, head)
+		plain, derr := box.open(ct, head)
 		if derr != nil {
 			f.Close()
 			return nil, fmt.Errorf("%s: %w", path, derr)

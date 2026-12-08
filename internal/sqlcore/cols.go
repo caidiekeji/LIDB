@@ -175,3 +175,168 @@ func sortStrings(s []string) {
 		}
 	}
 }
+
+// MaskedMisuse 检查被掩码的列有没有出现在「掩码之后语义就不对」的位置。
+//
+// 允许的唯一位置是 SELECT 的裸列投影：值由 Store 换成掩码，语义清楚。
+// 其余位置（WHERE / JOIN ON / GROUP BY / ORDER BY / HAVING / 窗口 / 聚合参数 /
+// 任何表达式里）都会拿掩码值参与计算：SUM(card_no) 算出个假数字、ORDER BY card_no
+// 把原值的顺序泄漏出去、WHERE card_no LIKE '6222%' 变成对掩码串的匹配——
+// 这些都不会报错，只会给出看起来正常的错误答案。宁可直接拒绝。
+func MaskedMisuse(sql string, masked map[string]bool) (string, error) {
+	if len(masked) == 0 {
+		return "", nil
+	}
+	st, err := Parse(sql)
+	if err != nil {
+		return "", err
+	}
+	w := &maskWalker{masked: masked}
+	w.stmt(st)
+	return w.bad, nil
+}
+
+type maskWalker struct {
+	masked map[string]bool
+	bad    string
+}
+
+func (w *maskWalker) hit(name string) {
+	if w.bad == "" && name != "" && w.masked[strings.ToLower(name)] {
+		w.bad = name
+	}
+}
+
+func (w *maskWalker) stmt(s Stmt) {
+	switch x := s.(type) {
+	case *SelectStmt:
+		if x == nil {
+			return
+		}
+		for _, it := range x.Items {
+			// 裸列投影允许；其余表达式按严格模式走。
+			if ce, ok := it.Expr.(*ColExpr); ok && ce != nil {
+				continue
+			}
+			w.expr(it.Expr)
+		}
+		if x.FromSub != nil {
+			w.stmt(x.FromSub)
+		}
+		for _, j := range x.Joins {
+			if j.Sub != nil {
+				w.stmt(j.Sub)
+			}
+			w.expr(j.On)
+		}
+		w.expr(x.Where)
+		for _, g := range x.GroupBy {
+			w.hit(g)
+		}
+		w.expr(x.Having)
+		for _, o := range x.OrderBy {
+			w.hit(o.Col)
+		}
+		for _, win := range x.Windows {
+			if win == nil {
+				continue
+			}
+			for _, p := range win.PartitionBy {
+				w.hit(p)
+			}
+			for _, o := range win.OrderBy {
+				w.hit(o.Col)
+			}
+		}
+	case *UnionStmt:
+		for _, p := range x.Parts {
+			w.stmt(p)
+		}
+		for _, o := range x.OrderBy {
+			w.hit(o.Col)
+		}
+	case *WithStmt:
+		for _, cte := range x.CTEs {
+			w.stmt(cte.Sel)
+		}
+		w.stmt(x.Body)
+	case *InsertStmt:
+		for _, col := range x.Cols {
+			w.hit(col)
+		}
+		for _, row := range x.Rows {
+			for _, e := range row {
+				w.expr(e)
+			}
+		}
+		if x.Sel != nil {
+			w.stmt(x.Sel)
+		}
+	case *UpdateStmt:
+		for _, a := range x.Sets {
+			w.hit(a.Col)
+			w.expr(a.Expr)
+		}
+		w.expr(x.Where)
+	case *DeleteStmt:
+		w.expr(x.Where)
+	case *ExplainStmt:
+		w.stmt(x.Inner)
+	}
+}
+
+func (w *maskWalker) expr(e Expr) {
+	switch x := e.(type) {
+	case nil:
+		return
+	case *ColExpr:
+		if x != nil {
+			w.hit(x.Name)
+		}
+	case *UnaryExpr:
+		w.expr(x.X)
+	case *BinaryExpr:
+		w.expr(x.L)
+		w.expr(x.R)
+	case *InExpr:
+		w.expr(x.X)
+		for _, it := range x.List {
+			w.expr(it)
+		}
+	case *BoundInExpr:
+		w.expr(x.X)
+	case *BetweenExpr:
+		w.expr(x.X)
+		w.expr(x.Lo)
+		w.expr(x.Hi)
+	case *IsNullExpr:
+		w.expr(x.X)
+	case *FuncExpr:
+		w.expr(x.Arg)
+		for _, a := range x.Args {
+			w.expr(a)
+		}
+	case *WindowExpr:
+		if x.Fn != nil {
+			w.expr(x.Fn)
+		}
+		if x.Spec != nil {
+			for _, p := range x.Spec.PartitionBy {
+				w.hit(p)
+			}
+			for _, o := range x.Spec.OrderBy {
+				w.hit(o.Col)
+			}
+		}
+	case *SubqueryExpr:
+		w.stmt(x.Sel)
+	case *ExistsExpr:
+		w.stmt(x.Sel)
+	case *ClosureExpr:
+		for _, o := range x.Outer {
+			if o != nil {
+				w.hit(o.Name)
+			}
+		}
+	}
+}

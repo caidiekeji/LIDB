@@ -45,10 +45,11 @@ func (d *DB) loadManifest() error {
 		if d.crypt == nil {
 			return fmt.Errorf("%w: %s is encrypted but no key given", ErrWrongKey, manifestName)
 		}
-		if binary.LittleEndian.Uint64(data[8:manifestHdr]) != d.crypt.keyID {
+		box, ok := d.crypt.pick(binary.LittleEndian.Uint64(data[8:manifestHdr]))
+		if !ok {
 			return fmt.Errorf("%w: %s", ErrWrongKey, manifestName)
 		}
-		plain, err := d.crypt.open(data[manifestHdr:], data[:manifestHdr])
+		plain, err := box.open(data[manifestHdr:], data[:manifestHdr])
 		if err != nil {
 			return err
 		}

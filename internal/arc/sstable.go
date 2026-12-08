@@ -53,18 +53,18 @@ type indexEntry struct {
 // flag(0=del,1=put) | [uvarint valLen | val]。sharedLen 是与同块上一条 key 的公共前缀长度，
 // key 往往共享很长的表名/文档 id 前缀，前缀压缩能显著减小块体积（LevelDB/RocksDB 同款做法）。
 type sstWriter struct {
-	f     *os.File
-	bw    *bufio.Writer
+	f      *os.File
+	bw     *bufio.Writer
 	c      *cipherBox // 非空时输出加密块
-	legacy bool      // 仅测试用：产出 ARCSST03 老格式（meta 块不带 flag）
-	fileID uint64    // 作为 AAD 的一部分，防止密文在文件之间搬运
-	buf   []byte
-	off   int64
-	count int
-	index []indexEntry
-	keys  []string
-	last  internalKey
-	prev  string // 当前块内上一条 key，用于前缀压缩
+	legacy bool       // 仅测试用：产出 ARCSST03 老格式（meta 块不带 flag）
+	fileID uint64     // 作为 AAD 的一部分，防止密文在文件之间搬运
+	buf    []byte
+	off    int64
+	count  int
+	index  []indexEntry
+	keys   []string
+	last   internalKey
+	prev   string // 当前块内上一条 key，用于前缀压缩
 
 	zlz  []byte  // LZ 编码输出暂存，随 writer 复用
 	lzt  []int32 // LZ 哈希表，随 writer 复用（每块清零）
@@ -357,10 +357,13 @@ func openSST(path string, cache *blockCache, c *cipherBox) (*sstReader, error) {
 			return nil, fmt.Errorf("%w: %s is encrypted", ErrWrongKey, path)
 		}
 		keyID := binary.LittleEndian.Uint64(footer[48:56])
-		if keyID != c.keyID {
+		box, ok := c.pick(keyID)
+		if !ok {
 			f.Close()
 			return nil, fmt.Errorf("%w: %s keyID=%016x current=%016x", ErrWrongKey, path, keyID, c.keyID)
 		}
+		// 这份文件用哪把钥解密，后面读它的块就都用这把（轮换期间新旧钥并存）。
+		c = box
 	} else if c != nil {
 		// 加密模式下遇到明文文件：直接拒绝，由 `lidb -encrypt` 迁移。
 		// 静默接受明文会让「开启了加密」变成一句谎话。

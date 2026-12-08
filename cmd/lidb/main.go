@@ -3,8 +3,8 @@ package main
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"crypto/rand"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -73,10 +73,15 @@ func main() {
 	encKeyFile := flag.String("enc-key-file", envOr("LIDB_ENC_KEY_FILE", ""), "32-byte (or 64-hex) key file; encrypts SST/WAL/vector segments at rest")
 	auditKeyFile := flag.String("audit-key-file", envOr("LIDB_AUDIT_KEY_FILE", ""), "HMAC key for the tamper-evident audit chain (32 bytes / 64 hex, keep it outside the data dir)")
 	auditMirror := flag.String("audit-mirror", envOr("LIDB_AUDIT_MIRROR", ""), "append-only file that mirrors every audit record (kept outside the data dir)")
+	auditAnchor := flag.String("audit-anchor", envOr("LIDB_AUDIT_ANCHOR", ""), "append-only file outside the data dir; the audit chain tail is anchored here so a full chain rewrite is detectable")
+	anchorIv := flag.Duration("audit-anchor-interval", 60*time.Second, "how often to anchor the audit tail (0 = only with POST /v2/audit/anchor)")
 	ratePerSec := flag.Float64("rate-limit", envFloat("LIDB_RATE_LIMIT", 0), "per-key requests per second (0 = disabled; enable this in production)")
 	rateBurst := flag.Int("rate-burst", envInt("LIDB_RATE_BURST", 0), "per-key burst capacity (0 = 2x rate-limit)")
 	globalPerSec := flag.Float64("rate-limit-global", envFloat("LIDB_RATE_LIMIT_GLOBAL", 0), "process-wide requests per second (0 = 20x per-key)")
 	encryptDir := flag.Bool("encrypt", false, "offline: migrate the data dir to encrypted-at-rest with -enc-key-file, then exit (stop the server first)")
+	guardOn := flag.Bool("guard", envBool("LIDB_GUARD", true), "block whole-table statements (DROP TABLE / DELETE without WHERE / UPDATE without WHERE / ALTER DROP COLUMN) unless confirmed")
+	guardAllow := flag.String("guard-allow", envOr("LIDB_GUARD_ALLOW", ""), `tables exempt from -guard, comma separated (supports trailing *, e.g. "sqlcheck_*")`)
+	encKeyOld := flag.String("enc-key-old", envOr("LIDB_ENC_KEY_OLD", ""), "old key file kept for reading only; with -enc-key-file the data is rotated to the new key online")
 	flag.Parse()
 	if *showVersion {
 		fmt.Printf("LIDB %s %s/%s (%s)\n", version(), runtime.GOOS, runtime.GOARCH, runtime.Version())
@@ -128,6 +133,19 @@ func main() {
 		return
 	}
 
+	// 旧钥只用于读（在线轮换）：既不能单独启动，也不能与 -enc-key-file 缺省同时出现。
+	var encOldKeys [][]byte
+	if *encKeyOld != "" {
+		if encKey == nil {
+			log.Fatalf("-enc-key-old requires -enc-key-file (the new key decides what gets written)")
+		}
+		k, err := arc.LoadKeyFile(*encKeyOld)
+		if err != nil {
+			log.Fatalf("enc old key: %v", err)
+		}
+		encOldKeys = append(encOldKeys, k)
+	}
+
 	var auditKey []byte
 	if *auditKeyFile != "" {
 		k, err := arc.LoadKeyFile(*auditKeyFile)
@@ -147,6 +165,7 @@ func main() {
 		TTLSweepInterval:   *ttlSweep,
 		VecSegSize:         *vecSeg,
 		EncryptionKey:      encKey,
+		EncryptionOldKeys:  encOldKeys,
 	}
 
 	// 单库与分片共用同一套接口层：Store 接口让 api2 不需要知道有没有分片。
@@ -295,6 +314,50 @@ func main() {
 	if sqlDB != nil {
 		app = app.WithSQL(sqlDB) // POST /v2/sql：不装驱动也能跑 SQL 的自家通道
 	}
+	if *auditAnchor != "" {
+		if setter, ok := store.(interface{ SetAuditAnchor(string) }); ok {
+			setter.SetAuditAnchor(*auditAnchor)
+			log.Printf("audit anchor: %s (every %v)", *auditAnchor, *anchorIv)
+			if starter, ok := store.(interface{ StartAuditAnchor(time.Duration) }); ok {
+				starter.StartAuditAnchor(*anchorIv)
+			}
+		}
+	}
+
+	if *guardOn {
+		var allow []string
+		for _, t := range strings.Split(*guardAllow, ",") {
+			if t = strings.TrimSpace(t); t != "" {
+				allow = append(allow, t)
+			}
+		}
+		app = app.WithGuard(api2.GuardConfig{Enabled: true, Allow: allow})
+		log.Printf("danger guard on: DROP TABLE / whole-table UPDATE / DELETE / ALTER DROP COLUMN need confirmation"+
+			" (allow: %s)", strings.Join(allow, ","))
+	} else {
+		log.Printf("danger guard OFF: whole-table statements run without confirmation")
+	}
+	// 在线密钥轮换：给了 -enc-key-old 就说明「新钥已在用，旧数据还没搬完」。
+	// 后台跑，服务照常可用；崩溃/重启后重跑即可（每个文件是原子替换，MANIFEST 始终自洽）。
+	if len(encOldKeys) > 0 {
+		go func() {
+			rot, ok := store.(interface {
+				RotateKey() (arc.RotateReport, error)
+			})
+			if !ok {
+				log.Printf("key rotation: this build has no rotator for the current store")
+				return
+			}
+			rep, err := rot.RotateKey()
+			if err != nil {
+				log.Printf("key rotation failed (still serving with old+new keys, rerun to continue): %v", err)
+				return
+			}
+			log.Printf("key rotation done: %s — restart without -enc-key-old to drop the old key", rep)
+		}()
+		log.Printf("key rotation started in background (old key is read-only)")
+	}
+
 	// 启动时清掉早已过期的登录退避记录，键空间不留垃圾。
 	if pruner, ok := store.(interface{ PruneLocks() int }); ok {
 		if n := pruner.PruneLocks(); n > 0 {

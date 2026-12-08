@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -183,5 +184,113 @@ func TestAuditVerifyAfterTrim(t *testing.T) {
 	}
 	if !rep.OK || !rep.HeadTrimmed || rep.Checked != 30 {
 		t.Fatalf("trimmed head must verify with head_trimmed=true: %+v", rep)
+	}
+}
+
+// 给一个已经跑了很久的库补上 -audit-key-file：历史记录是 SHA-256 签的，
+// 不能因为「现在有密钥了」就全被判成篡改 —— 那会让一次正常的安全加固
+// 变成一条「审计链被改」的假警报，之后没人再信这个告警。
+func TestAuditVerifyAfterAddingKey(t *testing.T) {
+	dir := t.TempDir()
+	e, err := Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		if err := e.Audit(AuditEntry{Actor: "user:admin", Action: "login.ok"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rep, err := e.VerifyAudit()
+	if err != nil || !rep.OK || rep.Unkeyed != 4 || rep.Keyed {
+		t.Fatalf("unkeyed chain: %+v %v", rep, err)
+	}
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	key := bytes.Repeat([]byte{3}, 32)
+	e, err = Open(Options{Dir: dir, AuditKey: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	for i := 0; i < 2; i++ {
+		if err := e.Audit(AuditEntry{Actor: "user:admin", Action: "key.issue", Target: "k"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rep, err = e.VerifyAudit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.OK || !rep.Keyed || rep.Checked != 6 || rep.Unkeyed != 4 || rep.Unverifiable != 0 {
+		t.Fatalf("adding a key must not break the old rows: %+v", rep)
+	}
+
+	// 新记录必须带算法标记。
+	kv, err := e.db.NewSnapshot().Scan(auditPrefix, prefixEnd(auditPrefix), 0)
+	if err != nil || len(kv) != 6 {
+		t.Fatalf("audit rows = %d %v", len(kv), err)
+	}
+	var newest AuditEntry
+	if err := json.Unmarshal(kv[len(kv)-1].Value, &newest); err != nil {
+		t.Fatal(err)
+	}
+	if newest.MacKind != macKindHMAC {
+		t.Fatalf("new records must be marked hmac, got %q", newest.MacKind)
+	}
+
+	// 旧记录仍要能抓篡改：改一条 SHA 记录的内容。
+	var old AuditEntry
+	if err := json.Unmarshal(kv[1].Value, &old); err != nil {
+		t.Fatal(err)
+	}
+	old.Detail = "改过"
+	raw, _ := json.Marshal(old)
+	if _, err := e.db.Put(string(kv[1].Key), raw); err != nil {
+		t.Fatal(err)
+	}
+	rep, err = e.VerifyAudit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.OK || rep.FirstBadSeq != old.Seq {
+		t.Fatalf("tampering an unkeyed row must still be caught: %+v", rep)
+	}
+}
+
+// 反向：库里有 HMAC 记录，却拿掉 -audit-key-file 启动。
+// 这时算不出来，但那是「无法确认」，不是「被篡改」——必须如实区分开。
+func TestAuditVerifyKeyRemovedIsUnverifiable(t *testing.T) {
+	dir := t.TempDir()
+	key := bytes.Repeat([]byte{5}, 32)
+	e, err := Open(Options{Dir: dir, AuditKey: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if err := e.Audit(AuditEntry{Actor: "user:admin", Action: "login.ok"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	e, err = Open(Options{Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	rep, err := e.VerifyAudit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.OK || rep.Unverifiable != 3 {
+		t.Fatalf("lost key must report unverifiable, not pass: %+v", rep)
+	}
+	if !strings.Contains(rep.BadReason, "audit-key-file") {
+		t.Fatalf("reason should tell the operator what to do: %q", rep.BadReason)
 	}
 }

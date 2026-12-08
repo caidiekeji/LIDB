@@ -220,6 +220,14 @@ func (a *App) guardSQL(meta engine.KeyMeta, sql string) (stmtAnalysis, string) {
 		if bad := meta.Policy.DeniedColumnIn(cols); bad != "" {
 			return in, "column " + bad + " is hidden by your key policy"
 		}
+		// 掩码列只允许出现在 SELECT 的裸列投影里：换个位置（WHERE/ORDER BY/聚合参数）
+		// 就会拿掩码值参与计算，给出「看起来正常的错答案」，那比拒绝更难发现。
+		if bad, err := sqlcore.MaskedMisuse(sql, meta.Policy.MaskedColumns()); err != nil {
+			return in, "cannot parse statement: " + err.Error()
+		} else if bad != "" {
+			return in, "column " + bad + " is masked on your key; it may only be selected as a plain column" +
+				" (not in WHERE / GROUP BY / ORDER BY / aggregate arguments)"
+		}
 	}
 	if len(meta.Tables) > 0 && a.sql != nil {
 		switch in.Kind {
@@ -288,6 +296,7 @@ func (a *App) issueKey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"key": tok, "scope": meta.Scope, "name": body.Name,
 		"tables": meta.Tables, "allow_ddl": meta.AllowDDL, "policy": meta.Policy,
+		"policy_rows": len(meta.Policy.Rows), "policy_cols": len(meta.Policy.Cols),
 		"fingerprint": engine.KeyFingerprint(engine.TokenHash(tok)),
 	})
 }
@@ -358,4 +367,34 @@ func (a *App) verifyAudit(w http.ResponseWriter, r *http.Request) {
 		Remote: clientIP(r),
 	})
 	writeJSON(w, http.StatusOK, rep)
+}
+
+// verifyAnchor: GET /v2/audit/anchor —— 用库外锚定校验链尾。
+// 与 /v2/audit/verify 的区别必须说清楚：verify 校验「链自洽」，anchor 校验
+// 「链没被整条重算」。后者能发现前者看不见的攻击。
+func (a *App) verifyAnchor(w http.ResponseWriter, r *http.Request) {
+	rep, err := a.eng.VerifyAnchor()
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	a.audit(engine.AuditEntry{
+		Actor: actorOf(r), Action: "audit.anchor.check", Target: "audit",
+		Result: map[bool]string{true: "ok", false: "error"}[rep.OK],
+		Detail: fmt.Sprintf("anchors=%d checked=%d reason=%s", rep.Anchors, rep.Checked, rep.Reason),
+		Remote: clientIP(r),
+	})
+	writeJSON(w, http.StatusOK, rep)
+}
+
+// anchorNow: POST /v2/audit/anchor —— 立刻锚定一次（发布/变更前后的手动打点）。
+func (a *App) anchorNow(w http.ResponseWriter, r *http.Request) {
+	rec, err := a.eng.AnchorAudit()
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	a.audit(engine.AuditEntry{Actor: actorOf(r), Action: "audit.anchor", Target: "audit",
+		Result: "ok", Detail: fmt.Sprintf("checked=%d tail=%.12s", rec.Checked, rec.Tail), Remote: clientIP(r)})
+	writeJSON(w, http.StatusOK, rec)
 }

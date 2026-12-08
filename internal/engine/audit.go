@@ -64,6 +64,25 @@ type AuditEntry struct {
 	Remote string `json:"remote,omitempty"` // 客户端地址（不带端口）
 	Prev   string `json:"prev,omitempty"`   // 上一条的 MAC
 	Mac    string `json:"mac,omitempty"`    // 本条 MAC
+	// MacKind 标记 Mac 是用哪种算法算的：hmac-sha256（配了审计密钥）或 sha256（没配）。
+	// 必须随记录存下来：只按「当前有没有密钥」去重算，那么给一个已经跑了很久的库
+	// 补上 -audit-key-file 的那一刻，全部历史记录都会被判成「已被修改」——
+	// 一次正常的安全加固动作把整条链刷成红，之后没人再信这个告警。
+	MacKind string `json:"mac_kind,omitempty"`
+}
+
+// MAC 算法标记。
+const (
+	macKindHMAC = "hmac-sha256"
+	macKindSHA  = "sha256"
+)
+
+// macKindOf 返回当前密钥配置下新记录该用的算法标记。
+func macKindOf(key []byte) string {
+	if len(key) > 0 {
+		return macKindHMAC
+	}
+	return macKindSHA
 }
 
 var auditSeq atomic.Uint64
@@ -97,6 +116,42 @@ func auditMAC(key []byte, en AuditEntry) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// auditMacOK 按记录自带的算法标记校验一条记录，返回 (是否一致, 是否可校验)。
+// 第二个返回值区分「校验失败」与「用当前密钥根本算不了」：后者不能算篡改，
+// 但也不能当作通过——只能如实报成 unverifiable。
+func auditMacOK(key []byte, en AuditEntry) (ok, verifiable bool) {
+	shaOK := func() bool {
+		sum := sha256.Sum256(en.canonical())
+		return hmac.Equal([]byte(hex.EncodeToString(sum[:])), []byte(en.Mac))
+	}
+	hmacOK := func() bool {
+		m := hmac.New(sha256.New, key)
+		m.Write(en.canonical())
+		return hmac.Equal([]byte(hex.EncodeToString(m.Sum(nil))), []byte(en.Mac))
+	}
+	switch en.MacKind {
+	case macKindHMAC:
+		if len(key) == 0 {
+			return false, false
+		}
+		return hmacOK(), true
+	case macKindSHA:
+		return shaOK(), true
+	}
+	// 0.17 及更早写的记录没有标记：当时有没有配审计密钥都可能，两种算法都试。
+	// 试两种不削弱强度——攻击者要伪造内容仍需同时满足两种算法之一，那是同一条哈希原像问题。
+	if shaOK() {
+		return true, true
+	}
+	if len(key) > 0 {
+		if hmacOK() {
+			return true, true
+		}
+		return false, true
+	}
+	return false, false // 只可能是别人用旧密钥签的 HMAC 记录，拿当前无密钥无从判断
+}
+
 // Audit 追加一条审计。返回错误只用于测试；业务路径上审计失败不该挡住操作，
 // 但调用方应当把错误记进日志（否则就是「审计静默失效」）。
 func (e *Engine) Audit(en AuditEntry) error {
@@ -123,6 +178,7 @@ func (e *Engine) Audit(en AuditEntry) error {
 	en.Ts = ts
 	e.auditTs = ts
 	en.Prev = e.auditLast
+	en.MacKind = macKindOf(e.auditKey)
 	en.Mac = auditMAC(e.auditKey, en)
 	// 键按 (ts, seq) 排序：字典序即时间序，倒序扫描就是「最近的事件在前」。
 	key := fmt.Sprintf("%s%020d|%06d", auditPrefix, en.Ts, en.Seq)
@@ -349,10 +405,16 @@ type AuditVerifyReport struct {
 	Checked     int    `json:"checked"`
 	FirstBadSeq uint64 `json:"first_bad_seq,omitempty"` // 第一条对不上的记录
 	BadReason   string `json:"bad_reason,omitempty"`
-	Keyed       bool   `json:"keyed"`        // true = HMAC 链；false = 纯哈希链（可被整体重算）
+	Keyed       bool   `json:"keyed"`        // true = 当前配置了审计密钥
 	HeadTrimmed bool   `json:"head_trimmed"` // 最旧的记录已被裁剪，链头指针指向已删记录
 	Legacy      int    `json:"legacy"`       // 迁移前（0.16.x）的无 MAC 记录条数，无法校验
-	Tail        string `json:"tail,omitempty"`
+	// Unkeyed 是用 SHA-256（无密钥）签的记录条数：这些记录只能发现「随手改」，
+	// 挡不住「拿到写权限的人重算整条链」。链里混着这种记录时，整体强度=最弱的那一段。
+	Unkeyed int `json:"unkeyed"`
+	// Unverifiable 是用当前密钥无法校验的记录条数（例如补上审计密钥之前用别的密钥签的 HMAC）。
+	// 它们既不是通过也不是篡改，必须如实暴露，否则「加了密钥」会看起来像「链被改了」。
+	Unverifiable int    `json:"unverifiable"`
+	Tail         string `json:"tail,omitempty"`
 }
 
 // VerifyAudit 从头到尾重算整条链：既校验每条自己的 MAC，也校验 Prev 是否指向上一条的 MAC。
@@ -404,11 +466,29 @@ func (e *Engine) VerifyAudit() (AuditVerifyReport, error) {
 		} else if en.Prev != prev {
 			return fail(en, "prev 与上一条的 mac 不匹配（中间有记录被删除或被插入）")
 		}
-		if want := auditMAC(e.auditKey, en); want != en.Mac {
+		ok, verifiable := auditMacOK(e.auditKey, en)
+		if !ok {
+			if !verifiable {
+				rep.Unverifiable++
+				if rep.BadReason == "" {
+					rep.FirstBadSeq = en.Seq
+					rep.BadReason = "这条记录用当前密钥算不出 mac（不是篡改，也无法确认）：换回当时配置的 -audit-key-file 才能校验"
+				}
+				// 链本身仍然连续：把它的 mac 当作上一环，后面的 Prev 才能接上。
+				prev = en.Mac
+				continue
+			}
 			return fail(en, "本条内容与 mac 不匹配（记录被修改）")
+		}
+		if en.MacKind == "" || en.MacKind == macKindSHA {
+			rep.Unkeyed++
 		}
 		prev = en.Mac
 	}
 	rep.Tail = prev
+	if rep.Unverifiable > 0 {
+		// 有记录算不出来就不能报 ok：那等于把「不知道」说成「没问题」。
+		rep.OK = false
+	}
 	return rep, nil
 }

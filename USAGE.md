@@ -201,6 +201,26 @@ lidbctl key add -name shop-api -scope write -tables orders,order_items,products
 lidbctl key add -name bi-ro    -scope read  -tables orders,order_items
 ```
 
+再往下收一层——**行范围、隐藏列、掩码列**（0.18.0 的 `key add` 与 `#/keys` 页都能填）：
+
+```bash
+# 只看自己租户、金额 >= 1000、状态在集合里的行
+# 一条 -row 一个条件，多个 -row 按「与」叠加（每条形如 表.列 op 值）
+lidbctl key add -name shop-api -scope write -tables orders,order_items \
+  -row "orders.tenant=acme" \
+  -row "orders.amount>=1000" \
+  -row "orders.status in (paid,refunded)"
+
+# 隐藏列（引用即 403）与掩码列（只能原样投影）
+lidbctl key add -name cs-ro -scope read -tables orders \
+  -deny-col "orders.internal_note,orders.cost_price" \
+  -mask-col "orders.card_no=last4" \
+  -mask-col "orders.email=email"
+```
+
+规则写法的完整语义见下面「0.18.0 起」那张表：`= != < <= > >= in / not in`、缺列一律不匹配、
+掩码列离开裸列投影即 403。
+
 ### 已经做到的（都有测试与实测）
 
 | 能力 | 用法 | 说明 |
@@ -214,7 +234,7 @@ lidbctl key add -name bi-ro    -scope read  -tables orders,order_items
 | 安全响应头 | 默认开 | `nosniff` / `X-Frame-Options: DENY` / `Referrer-Policy: no-referrer`；接口 `no-store`，控制台有 CSP |
 | 登录退避落盘 | 默认开 | 连续 5 次失败锁 30 秒起、上限 5 分钟；**重启进程不清零** |
 | 密码策略 | 默认开 | 最短 10 位、弱口令表、不得含用户名、不得是连续序列 |
-| 控制台 | `#/keys` 页 | 列表带指纹与吊销按钮，签发时可填表白名单/DDL/有效期 |
+| 控制台 | `#/keys` 页 | 列表带指纹、策略摘要与吊销按钮；签发时可填表白名单/DDL/有效期，以及行规则、隐藏列、掩码列 |
 
 **被拒的访问也会进审计**（`sql.denied`），所以「谁在拿越权 Key 试表」是看得见的。
 审计写失败会打到 stderr，不会静默吞掉。
@@ -240,7 +260,29 @@ lidbctl key add -name bi-ro    -scope read  -tables orders,order_items
 | **抗篡改审计** | `-audit-key-file audit.bin` + 可选 `-audit-mirror audit.log` | 每条审计带 `prev`/`mac`，形成 HMAC-SHA256 链；`GET /v2/audit/verify` 从头重算并指出第一处断裂。镜像文件是库外 append-only，库被清也在 |
 | **内置限流** | `-rate-limit 1200 -rate-burst 2400` | 令牌桶，per-key（按 Key 指纹，换 IP 不刷新）+ 全局，超限 429 带 `Retry-After`。默认**关闭**，因为打开会改变既有部署的时延曲线 |
 
-这些边界是刻意选的窄：
+### 0.18.0 起：策略 v2、危险操作守卫、在线轮换、审计锚定
+
+上表那五项在 0.18.0 里各补了一块「原来写着不做」的能力，语义与边界如下：
+
+| 能力 | 怎么开 | 边界与取舍 |
+|---|---|---|
+| **行级策略支持范围比较** | `key add -row "orders.amount>=1000"`、`orders.status in (paid,refunded)`、`orders.tenant<>acme` | 支持 `= != < <= > >= in "not in"`。规则值是数字时按数值比（行里是 `"abc"` 判为不匹配，不会被字典序放过去）；行里**没有这一列**一律不匹配，`!=` / `not in` 也一样——否则「缺列」就成了绕过范围条件的最短路径 |
+| **列级脱敏（返回掩码）** | `key add -mask-col "orders.card_no=last4"`（`full` / `last4` / `email`） | 掩码列只允许出现在 `SELECT` 的裸列投影里：进 `WHERE` / `JOIN ON` / `GROUP BY` / `ORDER BY` / `HAVING` / 窗口 / 聚合参数 / 二元表达式 / `UPDATE SET` / `INSERT` 列一律 403。理由很直接——`WHERE card_no='6222-1111'` 和 `ORDER BY card_no` 会把掩码列变成一台「猜真值」的机器，而返回的仍是「看起来很正常」的结果 |
+| **危险操作守卫** | 默认**开**；`-guard-allow "orders,order_items"` 放行指定表（支持 `sqlcheck_*` 这种后缀通配） | 认四种形态：`DROP TABLE` / 无 `WHERE` 的 `DELETE` / 无 `WHERE` 的 `UPDATE` / `ALTER TABLE … DROP COLUMN`（CTE 里的写语句也会被下沉判定）。命中就 403 `guard_blocked`，带 `X-LIDB-Danger: <表名>` 且值**等于**表名才放行一次。拒绝记 `guard.deny`、放行记 `guard.confirm`，都进审计。`DELETE /v2/tables/{t}/records?all=1` 走同一守卫 |
+| **在线密钥轮换** | 启动时同时给新钥与旧钥：`-enc-key-file new.key -enc-key-old old.key` | 读路径按文件头 `keyID` 选钥，写永远用新钥。后台在 `compactMu` 下逐文件重写，最后一次 `persist` 原子换掉 MANIFEST，再删旧文件、滚新 WAL；向量段只重排「头 + 密文」封装，不重建 HNSW。**做完去掉 `-enc-key-old` 再启动一次**，旧钥才算真丢掉（带上它只是「还能读」，不会往回写） |
+| **审计链外部锚定** | `-audit-anchor /var/lib/lidb/audit.anchor -audit-anchor-interval 60s` | 每轮把 `(条数, 链尾 mac)` 追加到库外文件，每行还带自己的 `prev`/`mac` 链。`GET /v2/audit/anchor` 会把锚定文件验一遍，再把审计链重算到锚定条数比对 tail。**这是唯一能抓「整链重算」的东西**：拿写权限的人把整条链重算后 `GET /v2/audit/verify` 依然 `ok:true`，锚定会报 tail 不一致 |
+
+这两条是 0.18.0 的新语义，升级时容易踩：
+
+- **`audit verify` 多了 `unkeyed` 与 `unverifiable` 两个字段**。`unkeyed` 是「当时没配
+  `-audit-key-file`，用 SHA-256 签的历史记录」——能发现随手改，挡不住整链重算；
+  `unverifiable` 是「用当前密钥算不出来」（比如库里是 HMAC 记录，这次却没给密钥）。
+  后者既不算通过也不算篡改，`ok` 会是 `false` 并说明该去补哪个参数。
+  记录自带 `mac_kind`，所以**给老库补上审计密钥不会把历史记录刷成「被修改」**。
+- **守卫默认开**。升级后第一次跑会挡住所有不在 `-guard-allow` 里的整表操作；自动化脚本
+  如果依赖 `DROP TABLE` / 清空表，要么加表名，要么在请求头带 `X-LIDB-Danger: <表名>`。
+
+### 这些边界是刻意选的窄：
 
 - 行级策略**只支持等值**。更复杂的表达式（`amount < 1000`、函数、子查询）无法证明「真的拦得住」，
   只能做成一堆 `WHERE` 注入，漏一条就是静默越权。
@@ -250,7 +292,7 @@ lidbctl key add -name bi-ro    -scope read  -tables orders,order_items
 - 列级判定是「列名出现即拒绝」，不做跨表归属解析。JOIN 里有同名禁列会被误伤——这是可见的误伤，
   比漏判好处理。
 
-### 迁移与升级（0.16.x → 0.17.0，破坏性）
+### 迁移与升级（0.16.x → 0.18.0）
 
 ```bash
 # 1. 停服务，备份（这一步不能省：迁移是原地重写）
@@ -275,6 +317,32 @@ lidb -dir /var/lib/lidb -enc-key-file /etc/lidb/enc.key -audit-key-file /etc/lid
 但新写入一律 `ARCSST05`，回退到 0.16.0 会读不了新文件（不可逆）。加密模式下遇到 `ARCSST03`
 仍然拒绝并要求 `-encrypt` 迁移——「开了加密」不能有静默例外。
 
+**0.17.0 → 0.18.0 不需要数据迁移**：磁盘格式没动，换二进制即可。两点要注意：
+
+- 守卫默认开（见上一节），现有自动化里「整表删/改」的动作要先补 `-guard-allow` 或确认头；
+- 如果想给已经在跑的库补上 `-audit-key-file`，直接加上就行：旧记录是 SHA-256 签的，
+  记录格式里没有算法标记的那批会按 SHA-256 校验（计入 `unkeyed`），不会被判成篡改；
+  从这版起新写入的记录带 `mac_kind`，之后就算再来回切换也能各自按自己的算法校验。
+
+**加密迁移报告现在报「重写出的文件数」**：迁移是全库归并，14 个 SST 被合成 1 个是正常的
+（旧版本这里会打印 `SST 1 个 / 0.0 MB`，字节数恒为 0，看着像数据被吃掉了）。
+
+**在线换密钥**（0.18.0 起，不用停机）：
+
+```bash
+# 1. 生成新钥，两个都带上启动一次
+head -c 32 /dev/urandom > /etc/lidb/enc.new
+lidb -dir /var/lib/lidb -enc-key-file /etc/lidb/enc.new -enc-key-old /etc/lidb/enc.key
+
+# 2. 日志出现 "key rotation done: SST N 个 …" 后，去掉 -enc-key-old 重启
+#    （重启前旧钥只是「还能读」，不会再往回写）
+```
+
+轮换要能重跑：中途崩了，再带两个钥启动一次就继续；它只重写「文件头 keyID ≠ 当前钥」的文件。
+一个已知的观感问题：轮换与后台压实并发时，压实可能已经把若干旧文件合并成新钥文件，
+日志里的 `SST N 个` 只数这次真正重写的文件，会比目录里的文件数少——数据是对的，
+判断是否轮换干净看的是「目录里还有没有别的 keyID」。
+
 **升级后第一次 `GET /v2/audit/verify` 会看到 `legacy` 不为 0**：0.16.x 的审计记录没有
 `prev`/`mac`，从这版起才开始成链，历史部分无法校验，只能如实计数。`legacy` 之后的部分
 一旦出现无 MAC 记录，就会按篡改报错（删中间记录再塞一条假的走不通）。
@@ -294,11 +362,11 @@ lidb -dir /var/lib/lidb -enc-key-file /etc/lidb/enc.key -audit-key-file /etc/lid
 
 | 没做 | 原因 / 你该怎么做 |
 |---|---|
-| 密钥轮换（在线换密钥） | 现在一把密钥到底，换密钥 = 再跑一次离线迁移。在线轮换要给「同一文件用两把密钥」留一套状态机，那是另一个量级的风险 |
-| 列级脱敏（返回掩码而不是隐藏） | 掩码会让人以为「这就是真值」。当前是拒绝或不出现在结果里，语义更硬 |
-| 行级策略支持范围/表达式 | 见上：只做能证明拦得住的等值 |
-| 防「合法但危险」的操作 | admin 仍然能删表、删库、删账户；审计只保证「事后查得到、改过查得出」，不保证「做不成」 |
-| 审计链的定期锚定 | 链只能证明「库里的记录没被改」。要更强就把 `/v2/audit/verify` 的 `tail` 定期抄到外部（或镜像文件已经做到了 append-only） |
+| 行级策略的表达式（跨列、函数、子查询） | 仍是单列比较。`amount > other_col`、`status = f(x)` 这类无法在执行器里证明「一定拦得住」，做成语义注入后漏一条就是静默越权。需要复杂条件就建视图或窄表 |
+| 掩码格式自定义 | 只有 `full`（全 `*`）、`last4`、`email` 三种。自定义正则等于把「掩码」变成「部分泄漏」，边界说不清 |
+| 守卫的语义级判定 | 只按语法形态判（有没有 `WHERE`、是不是整表 `DROP`），不看执行计划。`DELETE FROM t WHERE 1=1` 和 `WHERE id='x'` 在语法上一样，前者拦不住——这是守卫，不是权限 |
+| 第三方时间锚 | 锚定文件现在只写本地（`-audit-anchor`）。要防「连锚定文件一起改」需要外部不可变存储（S3 Object Lock、TSA、另一台机器的 syslog），这一版没做 |
+| 列级权限的跨表归属解析 | 隐藏列按 `表.列` 记，但执行器判定是「列名出现即拒绝」。JOIN 里有同名被禁列会被误伤——可见的误伤，好过漏判 |
 
 ### Key 泄露了怎么办
 
@@ -342,6 +410,11 @@ lidbctl audit -limit 50             # 看它在你发现之前干了什么
 | `-encrypt` | — | 离线把数据目录迁成密文后退出（需同时给 `-enc-key-file`，且服务已停） |
 | `-audit-key-file` | 空 | 审计链的 HMAC 密钥（32 字节）。不给时退化成纯哈希链，`verify` 会报 `keyed=false` |
 | `-audit-mirror` | 空 | 每条审计同时追加写的库外文件（append-only） |
+| `-audit-anchor` | 空 | 审计链外部锚定文件；每轮把 (条数, 链尾) 追加进去并自带 mac 链 |
+| `-audit-anchor-interval` | `60s` | 锚定间隔；链路没变化时跳过 |
+| `-enc-key-old` | 空 | 在线轮换用的旧钥（只读）；必须与 `-enc-key-file` 同时给，轮换完去掉 |
+| `-guard` | 开 | 危险操作守卫：`DROP TABLE` / 无 `WHERE` 的 `DELETE`/`UPDATE` / `DROP COLUMN` 需确认头 |
+| `-guard-allow` | 空 | 守卫放行的表（逗号分隔，支持 `sqlcheck_*` 后缀通配） |
 | `-rate-limit` | `0` | 单 Key 每秒请求数（0=关闭）。生产建议打开 |
 | `-rate-burst` | `0` | 单 Key 突发容量；0 表示取 `2 × rate-limit` |
 | `-rate-limit-global` | `0` | 全进程每秒上限；0 表示取 `20 × rate-limit` |
@@ -353,7 +426,8 @@ lidbctl audit -limit 50             # 看它在你发现之前干了什么
 环境变量同名可用：`ADDR`、`LIDB_DIR`、`LIDB_WEB`、`LIDB_SHARDS`、`LIDB_NODE`、`LIDB_PEERS`、
 `LIDB_CLUSTER_TOKEN`、`LIDB_SQL`、`LIDB_TLS_CERT`、`LIDB_TLS_KEY`、`LIDB_METRICS_PUBLIC`、
 `LIDB_FSYNC=1`（每次提交都 fsync）、`LIDB_ENC_KEY_FILE`、`LIDB_AUDIT_KEY_FILE`、`LIDB_AUDIT_MIRROR`、
-`LIDB_RATE_LIMIT`、`LIDB_RATE_BURST`、`LIDB_RATE_LIMIT_GLOBAL`。
+`LIDB_RATE_LIMIT`、`LIDB_RATE_BURST`、`LIDB_RATE_LIMIT_GLOBAL`、
+`LIDB_AUDIT_ANCHOR`、`LIDB_ENC_KEY_OLD`、`LIDB_GUARD`、`LIDB_GUARD_ALLOW`（`-audit-anchor-interval` 没有环境变量，用命令行给）。
 
 `LIDB_FSYNC=1` 是唯一需要认真考虑的开关：默认是组提交的异步 fsync（掉电可能丢最后几十毫秒），
 打开后每次提交都落盘，写入吞吐会明显下降。**钱相关的数据打开它。**

@@ -50,7 +50,7 @@ func (s *PolicyStore) Get(table, id string) (Row, error) {
 		// 403 会告诉对方「这行存在，但你没权限」，那本身就是一次信息泄漏。
 		return Row{}, ErrNotFound
 	}
-	r.Doc = s.P.Strip(table, r.Doc)
+	r.Doc = s.P.Apply(table, r.Doc)
 	return r, nil
 }
 
@@ -100,7 +100,7 @@ func (s *PolicyStore) paged(table string, limit int,
 			if !s.P.AllowsRow(table, r.Doc) {
 				continue
 			}
-			r.Doc = s.P.Strip(table, r.Doc)
+			r.Doc = s.P.Apply(table, r.Doc)
 			out = append(out, r)
 			if len(out) == limit {
 				// 已经够了：底层可能还有，保守地说「还有更多」，让上层继续翻页。

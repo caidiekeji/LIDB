@@ -81,7 +81,9 @@ type Engine struct {
 	nodeID string
 
 	// encKey 是静态加密密钥（nil 表示不加密）；打开向量集合时要一起传下去。
+	// encOld 是轮换期间的只读旧钥，读旧段要用。
 	encKey []byte
+	encOld [][]byte
 
 	// 审计链：auditMu 串行化「读链尾→算 MAC→写库」，auditKey 是 HMAC 密钥。
 	auditMu   sync.Mutex
@@ -89,6 +91,9 @@ type Engine struct {
 	auditLast string
 	auditTs   uint64
 	auditSink func(AuditEntry)
+	// anchorPath 非空时把链尾定期锚定到库外文件（见 anchor.go）。
+	anchorPath string
+	anchor     anchorState
 
 	// vecSegSize 是向量活跃段封盘阈值的默认值（来自引擎配置），集合级 Options 可覆盖。
 	vecSegSize int
@@ -97,6 +102,7 @@ type Engine struct {
 	clock     func() time.Time // 测试注入；nil 表示用系统时间
 	stopCh    chan struct{}
 	sweepWG   sync.WaitGroup
+	anchorWG  sync.WaitGroup
 	sweepErr  atomic.Value // string，后台清理最近一次错误
 }
 
@@ -137,6 +143,8 @@ type Options struct {
 	// EncryptionKey 非空时整个数据目录静态加密（32 字节）：
 	// SST/WAL/向量段全部密文落盘。启用后明文目录会拒绝启动，需先 `lidb -encrypt`。
 	EncryptionKey []byte
+	// EncryptionOldKeys 是只读旧钥（在线轮换期间）：读旧文件用，写永远用 EncryptionKey。
+	EncryptionOldKeys [][]byte
 }
 
 func (o Options) arcOptions() arc.Options {
@@ -152,6 +160,7 @@ func (o Options) arcOptions() arc.Options {
 		BlockCacheSize:     o.BlockCacheSize,
 		CompactBytesPerSec: o.CompactBytesPerSec,
 		EncryptionKey:      o.EncryptionKey,
+		EncryptionOldKeys:  o.EncryptionOldKeys,
 	}
 }
 
@@ -170,6 +179,7 @@ func Open(opts Options) (*Engine, error) {
 	e := &Engine{
 		nodeID:     opts.NodeID,
 		encKey:     opts.EncryptionKey,
+		encOld:     opts.EncryptionOldKeys,
 		auditKey:   opts.AuditKey,
 		vecSegSize: opts.VecSegSize,
 		db:         db,
@@ -209,6 +219,7 @@ func (e *Engine) Close() error {
 		close(e.stopCh)
 	})
 	e.sweepWG.Wait()
+	e.anchorWG.Wait()
 	e.mu.Lock()
 	cols := make([]*collection, 0, len(e.cols))
 	for _, c := range e.cols {
@@ -703,7 +714,7 @@ func (e *Engine) CreateCollection(name string, dim int, metric string, opts Opti
 	}
 	vec, err := arc.OpenVecStore(arc.VecStoreOptions{
 		Dir: e.vecDir(name), Dim: dim, M: mOf(opts), EfConstruction: efOf(opts),
-		SegSize: e.segSizeOf(opts), Seed: 1, EncryptionKey: e.encKey,
+		SegSize: e.segSizeOf(opts), Seed: 1, EncryptionKey: e.encKey, EncryptionOldKeys: e.encOld,
 	})
 	if err != nil {
 		return err
@@ -1035,7 +1046,7 @@ func (e *Engine) restoreCollection(name string, dim int, metric string, opts Opt
 	}
 	vec, err := arc.OpenVecStore(arc.VecStoreOptions{
 		Dir: e.vecDir(name), Dim: dim, M: mOf(opts), EfConstruction: efOf(opts),
-		SegSize: e.segSizeOf(opts), Seed: 1, EncryptionKey: e.encKey,
+		SegSize: e.segSizeOf(opts), Seed: 1, EncryptionKey: e.encKey, EncryptionOldKeys: e.encOld,
 	})
 	if err != nil {
 		return nil, err
@@ -1162,14 +1173,44 @@ func normalizePolicy(p policy.Policy, tables []string) policy.Policy {
 	for _, r := range p.Rows {
 		t := strings.ToLower(strings.TrimSpace(r.Table))
 		c := strings.TrimSpace(r.Column)
-		if t == "" || c == "" || len(r.Values) == 0 {
+		if t == "" || c == "" {
 			continue
 		}
-		vals := make([]string, 0, len(r.Values))
-		for _, v := range r.Values {
-			vals = append(vals, v)
+		op := strings.ToLower(strings.TrimSpace(r.Op))
+		switch op {
+		case "", "=", "==":
+			op = policy.OpEq
+		case "!=", "<>":
+			op = policy.OpNe
+		case "<", "<=", ">", ">=", "in", "not in", "notin":
+			if op == "notin" {
+				op = policy.OpNotIn
+			}
+		default:
+			continue // 不认识的操作符：宁可少一条规则也不能让它变成「不限制」
 		}
-		out.Rows = append(out.Rows, policy.RowRule{Table: t, Column: c, Values: vals})
+		rule := policy.RowRule{Table: t, Column: c, Op: op}
+		switch op {
+		case policy.OpIn, policy.OpNotIn:
+			for _, v := range r.Values {
+				if v = strings.TrimSpace(v); v != "" {
+					rule.Values = append(rule.Values, v)
+				}
+			}
+			if len(rule.Values) == 0 {
+				continue
+			}
+		default:
+			v := strings.TrimSpace(r.Value)
+			if v == "" && len(r.Values) > 0 {
+				v = strings.TrimSpace(r.Values[0])
+			}
+			if v == "" {
+				continue
+			}
+			rule.Value = v
+		}
+		out.Rows = append(out.Rows, rule)
 	}
 	for _, cr := range p.Cols {
 		t := strings.ToLower(strings.TrimSpace(cr.Table))
@@ -1182,10 +1223,57 @@ func normalizePolicy(p policy.Policy, tables []string) policy.Policy {
 		if t == "" || len(cols) == 0 {
 			continue
 		}
-		out.Cols = append(out.Cols, policy.ColRule{Table: t, Columns: cols})
+		mask, err := policy.NormalizedMask(cr.Mask)
+		if err != nil {
+			continue // 未知掩码：这条规则作废，签发时由调用方另行校验
+		}
+		out.Cols = append(out.Cols, policy.ColRule{Table: t, Columns: cols, Mask: mask})
 	}
 	_ = tables
 	return out
+}
+
+// ValidatePolicy 校验策略本身是否合法（操作符、掩码算法、必须有值）。
+// 签发接口先校验再落库：静默丢掉一条规则的后果是「权限比预期大」，
+// 与其让人以为收窄了，不如让签发直接失败。
+func ValidatePolicy(p policy.Policy) error {
+	for _, r := range p.Rows {
+		if strings.TrimSpace(r.Table) == "" || strings.TrimSpace(r.Column) == "" {
+			return fmt.Errorf("%w: row rule needs table.column", ErrInvalid)
+		}
+		op := strings.ToLower(strings.TrimSpace(r.Op))
+		switch op {
+		case "", "=", "==", "!=", "<>", "<", "<=", ">", ">=":
+			v := strings.TrimSpace(r.Value)
+			if v == "" && len(r.Values) > 0 {
+				v = strings.TrimSpace(r.Values[0])
+			}
+			if v == "" {
+				return fmt.Errorf("%w: row rule %s.%s needs a value", ErrInvalid, r.Table, r.Column)
+			}
+		case "in", "not in", "notin":
+			n := 0
+			for _, v := range r.Values {
+				if strings.TrimSpace(v) != "" {
+					n++
+				}
+			}
+			if n == 0 {
+				return fmt.Errorf("%w: row rule %s.%s needs values", ErrInvalid, r.Table, r.Column)
+			}
+		default:
+			return fmt.Errorf("%w: row rule %s.%s has unknown operator %q", ErrInvalid, r.Table, r.Column, r.Op)
+		}
+	}
+	for _, cr := range p.Cols {
+		if strings.TrimSpace(cr.Table) == "" || len(cr.Columns) == 0 {
+			return fmt.Errorf("%w: column rule needs table.columns", ErrInvalid)
+		}
+		if _, err := policy.NormalizedMask(cr.Mask); err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalid, err)
+		}
+	}
+	return nil
 }
 
 // IssueKey 生成一个 API Key，库内只保存摘要。等价于「沿用旧默认」的 IssueKeyEx：
@@ -1202,6 +1290,9 @@ func (e *Engine) IssueKeyEx(sp KeySpec) (string, error) {
 	}
 	if scope != ScopeAdmin && scope != ScopeWrite && scope != ScopeRead {
 		return "", fmt.Errorf("%w: bad scope", ErrInvalid)
+	}
+	if err := ValidatePolicy(sp.Policy); err != nil {
+		return "", err
 	}
 	raw := make([]byte, 16)
 	if _, err := rand.Read(raw); err != nil {
@@ -1239,4 +1330,14 @@ func (e *Engine) Authorize(tok string) (string, bool) {
 func (e *Engine) KeyCount() (int, error) {
 	kv, err := e.db.NewSnapshot().Scan(authPrefix, prefixEnd(authPrefix), 0)
 	return len(kv), err
+}
+
+// RotateKey 在线把整个目录的数据改写成当前密钥（新钥加密，旧钥只读解密）。
+// 没有挂旧钥时是无操作：返回值里的 NoOldKey 为真，不会白白重写一遍。
+func (e *Engine) RotateKey() (arc.RotateReport, error) {
+	var rep arc.RotateReport
+	if !e.EncryptionEnabled() {
+		return rep, fmt.Errorf("%w: encryption is not enabled", ErrInvalid)
+	}
+	return e.db.Rotate()
 }

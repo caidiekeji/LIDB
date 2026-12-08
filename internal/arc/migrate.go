@@ -54,16 +54,13 @@ func MigrateEncrypt(dir string, key []byte) (MigrateReport, error) {
 		return rep, err
 	}
 	if plain {
-		if err := migrateTables(dir, c); err != nil {
+		n, b, err := migrateTables(dir, c)
+		if err != nil {
 			return rep, err
 		}
-	}
-	_, encSST, err := countSST(dir)
-	if err != nil {
-		return rep, err
+		rep.TableFiles, rep.TableBytes = n, b
 	}
 	rep.AlreadyEncrypted = !plain
-	rep.TableFiles = encSST
 
 	// 向量段：整段重加密，不重建图（不改变布局、不需要 HNSW 在内存里）。
 	segs, err := filepath.Glob(filepath.Join(dir, indexSubdir2, "*.vec", "seg-*.vseg"))
@@ -147,17 +144,19 @@ func countSST(dir string) (plain, enc int, err error) {
 }
 
 // migrateTables 把全部明文 SST 归并重写成加密 SST，并切换 MANIFEST。
-func migrateTables(dir string, c *cipherBox) (err error) {
+// 返回重写出的文件数与字节数：报告如果只数「迁移后目录里有几个密文 SST」，
+// 那么 14 个文件被归并成 1 个时运维会看到「SST 1 个 / 0.0 MB」，误以为数据被吃掉了。
+func migrateTables(dir string, c *cipherBox) (nOut int, bytesOut int64, err error) {
 	d, err := Open(dir, Options{})
 	if err != nil {
 		if errors.Is(err, ErrEncryptionRequired) || errors.Is(err, ErrWrongKey) {
-			return fmt.Errorf("目录状态不一致，先停止服务并备份后再迁移：%w", err)
+			return 0, 0, fmt.Errorf("目录状态不一致，先停止服务并备份后再迁移：%w", err)
 		}
-		return err
+		return 0, 0, err
 	}
 	// WaitIdle 把内存表刷成 SST，之后不会再有人写：先排空再停后台。
 	if err := d.WaitIdle(); err != nil {
-		return err
+		return 0, 0, err
 	}
 	d.mu.Lock()
 	select {
@@ -193,7 +192,7 @@ func migrateTables(dir string, c *cipherBox) (err error) {
 		for _, r := range old {
 			r.release()
 		}
-		return werr
+		return 0, 0, werr
 	}
 
 	var total int64
@@ -214,7 +213,7 @@ func migrateTables(dir string, c *cipherBox) (err error) {
 		for _, r := range old {
 			r.release()
 		}
-		return perr
+		return 0, 0, perr
 	}
 
 	// MANIFEST 已指向新文件，旧明文文件现在可以删。
@@ -231,7 +230,7 @@ func migrateTables(dir string, c *cipherBox) (err error) {
 	num := d.nextFile.Add(1)
 	nw, err := openWAL(dir, num, d.opts.SyncWrites, c)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
 	d.wal = nw
 	d.man.NextFile = d.nextFile.Load()
@@ -240,7 +239,7 @@ func migrateTables(dir string, c *cipherBox) (err error) {
 	for _, r := range files {
 		r.release()
 	}
-	return nw.close()
+	return len(files), total, nw.close()
 }
 
 // reencryptVecSegFile 把一个明文段就地改写成加密段；已是加密段时返回 false。

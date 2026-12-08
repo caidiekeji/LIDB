@@ -312,6 +312,97 @@
     };
   };
 
+  // 策略编辑：把三行输入解析成 /v2/keys 的 policy 结构。
+  // 解析失败必须报错——悄悄丢掉一条规则等于给出比预期更大的权限。
+  function policyLabel(k) {
+    var rows = k.policy_rows || 0, cols = k.policy_cols || 0;
+    if (!rows && !cols) return '-';
+    return '行' + rows + '/列' + cols;
+  }
+
+  function splitRules(text) {
+    return String(text || '').split(/[;\n]/).map(function (s) { return s.trim(); })
+      .filter(function (s) { return s; });
+  }
+
+  function parseRowRule(spec) {
+    var lower = spec.toLowerCase();
+    var kw = null, at = -1;
+    [' not in ', ' in '].forEach(function (k) {
+      if (kw) return;
+      var i = lower.indexOf(k);
+      if (i > 0) { kw = k.trim(); at = i; }
+    });
+    if (kw) {
+      var left = spec.slice(0, at).trim();
+      var right = spec.slice(at + kw.length + 2).trim().replace(/^\(/, '').replace(/\)$/, '');
+      var lc = left.split('.');
+      if (lc.length !== 2 || !lc[0] || !lc[1]) throw new Error('列要写成 表.列：' + left);
+      var vals = right.split(',').map(function (v) { return v.trim(); }).filter(function (v) { return v; });
+      if (!vals.length) throw new Error('至少要给一个值：' + spec);
+      return { table: lc[0].toLowerCase().trim(), column: lc[1].trim(), op: kw, values: vals };
+    }
+    var ops = ['>=', '<=', '!=', '<>', '>', '<', '='];
+    var op = null, idx = -1;
+    ops.forEach(function (o) {
+      if (op) return;
+      var i = spec.indexOf(o);
+      if (i > 0) { op = o; idx = i; }
+    });
+    if (!op) throw new Error('缺少比较符：' + spec + '（例：orders.amount>=1000）');
+    var l = spec.slice(0, idx).trim(), r = spec.slice(idx + op.length).trim();
+    var parts = l.split('.');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) throw new Error('列要写成 表.列：' + l);
+    if (!r) throw new Error('缺少值：' + spec);
+    var table = parts[0].toLowerCase().trim(), column = parts[1].trim();
+    if (op === '=') {
+      var list = r.split(',').map(function (v) { return v.trim(); }).filter(function (v) { return v; });
+      if (!list.length) throw new Error('至少要给一个值：' + spec);
+      if (list.length === 1) return { table: table, column: column, op: '=', value: list[0] };
+      return { table: table, column: column, op: 'in', values: list };
+    }
+    if (op === '<>') op = '!=';
+    return { table: table, column: column, op: op, value: r };
+  }
+
+  function buildPolicyFromUI(rowText, hideText, maskText) {
+    var pol = {};
+    var rows = splitRules(rowText).map(parseRowRule);
+    if (rows.length) pol.rows = rows;
+
+    // 隐藏列按表合并；掩码列按「表 + 算法」合并——服务端按规则条数展示，
+    // 一条规则里混两种算法会让人看不懂列表里的数字。
+    var hide = {}, hideOrder = [];
+    String(hideText || '').split(',').forEach(function (one) {
+      one = one.trim();
+      if (!one) return;
+      var p = one.split('.');
+      if (p.length !== 2 || !p[0] || !p[1]) throw new Error('隐藏列要写成 表.列：' + one);
+      var t = p[0].toLowerCase().trim();
+      if (!hide[t]) { hide[t] = { table: t, columns: [], mask: '' }; hideOrder.push(t); }
+      hide[t].columns.push(p[1].trim());
+    });
+    var mask = {}, maskOrder = [];
+    String(maskText || '').split(',').forEach(function (one) {
+      one = one.trim();
+      if (!one) return;
+      var at = one.lastIndexOf('=');
+      if (at <= 0 || at === one.length - 1) {
+        throw new Error('掩码列要写成 表.列=full|last4|email：' + one);
+      }
+      var left = one.slice(0, at).trim(), m = one.slice(at + 1).trim();
+      var p = left.split('.');
+      if (p.length !== 2 || !p[0] || !p[1]) throw new Error('掩码列要写成 表.列：' + left);
+      var t = p[0].toLowerCase().trim(), key = t + '\u0000' + m;
+      if (!mask[key]) { mask[key] = { table: t, columns: [], mask: m }; maskOrder.push(key); }
+      mask[key].columns.push(p[1].trim());
+    });
+    var cols = hideOrder.map(function (t) { return hide[t]; })
+      .concat(maskOrder.map(function (k) { return mask[k]; }));
+    if (cols.length) pol.cols = cols;
+    return (pol.rows || pol.cols) ? pol : null;
+  }
+
   views.keys = async function () {
     page('密钥', '库内只保存 SHA-256 摘要，签发时明文只出现一次。作用域 read < write < admin；表白名单留空=全库，DDL 默认只给 admin。',
       '<section class="section"><div class="section-head"><h2>签发</h2></div>' +
@@ -322,6 +413,12 @@
       '<div class="row mt-16"><label class="muted"><input type="checkbox" id="k-ddl"> 允许 DDL</label>' +
       '<input class="input-narrow" id="k-ttl" placeholder="有效期（如 720h，留空=永久）">' +
       '<button id="k-issue">签发</button></div>' +
+      '<div class="section-head mt-16"><h2>访问策略（可选）</h2></div>' +
+      '<div class="row"><input id="k-row" placeholder="行规则，; 分隔：orders.tenant=acme；orders.amount>=1000；orders.status in (paid,refunded)">' +
+      '</div><div class="row mt-16"><input class="input-narrow" id="k-hide" placeholder="隐藏列：orders.card_no, orders.phone">' +
+      '<input class="input-narrow" id="k-mask" placeholder="掩码列：orders.card_no=last4, orders.email=email"></div>' +
+      '<p class="muted">行规则按「与」叠加，只支持单列比较（= != &lt; &lt;= &gt; &gt;= in / not in）；' +
+      '隐藏列在被 SELECT 时直接 403，掩码列只能原样投影、不能进 WHERE/ORDER BY/聚合。</p>' +
       '<div id="k-out" class="mt-16"></div></section>' +
       '<section class="section"><div class="section-head"><h2>现有密钥</h2></div>' +
       '<div id="k-count"><p class="muted">读取中…</p></div>' +
@@ -333,7 +430,7 @@
         var res = await api('/v2/keys');
         document.getElementById('k-count').innerHTML = row('API Key 数', res.count);
         var keys = res.keys || [];
-        list.innerHTML = table(['指纹', '名字', '作用域', '表', 'DDL', '属主', '过期', '操作'],
+        list.innerHTML = table(['指纹', '名字', '作用域', '表', 'DDL', '策略', '属主', '过期', '操作'],
           keys.map(function (k) {
             var exp = k.expires ? new Date(k.expires * 1000).toISOString().slice(0, 10) : '永久';
             if (k.expired) exp = '已过期';
@@ -341,6 +438,7 @@
               '<td>' + esc(k.scope) + '</td>' +
               '<td class="mono">' + esc((k.tables && k.tables.length) ? k.tables.join(', ') : '全库') + '</td>' +
               '<td>' + (k.allow_ddl ? '是' : '') + '</td>' +
+              '<td>' + esc(policyLabel(k)) + '</td>' +
               '<td>' + esc(k.owner || '') + '</td><td>' + esc(exp) + '</td>' +
               '<td><button class="ghost" data-revoke="' + esc(k.fingerprint) + '">吊销</button></td></tr>';
           }));
@@ -368,6 +466,14 @@
         return t.trim();
       }).filter(function (t) { return t; });
       if (tabs.length) body.tables = tabs;
+      var pol;
+      try {
+        pol = buildPolicyFromUI(
+          document.getElementById('k-row').value,
+          document.getElementById('k-hide').value,
+          document.getElementById('k-mask').value);
+      } catch (e) { notice(e.message, 'error'); return; }
+      if (pol) body.policy = pol;
       var ttl = document.getElementById('k-ttl').value.trim();
       if (ttl) {
         var m = ttl.match(/^(\d+)([smhd])$/);
@@ -381,7 +487,8 @@
           '<p class="muted">新密钥（仅显示一次，请立即保存）：</p><pre class="mono">' + esc(r.key) + '</pre>' +
           row('指纹', r.fingerprint, true) + row('作用域', r.scope) +
           row('表', (r.tables && r.tables.length) ? r.tables.join(', ') : '全库') +
-          row('DDL', r.allow_ddl ? '允许' : '不允许');
+          row('DDL', r.allow_ddl ? '允许' : '不允许') +
+          row('策略', policyLabel(r));
         loadKeys();
       } catch (e) { notice(e.message, 'error'); }
     };

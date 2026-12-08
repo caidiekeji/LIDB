@@ -29,6 +29,9 @@ type Options struct {
 	// SST 块/索引/布隆、WAL 记录、向量段全部密文落盘。
 	// 一旦启用，目录里的明文文件会让 Open 直接失败——必须先跑 `lidb -encrypt` 迁移。
 	EncryptionKey []byte
+	// EncryptionOldKeys 是只读旧钥（在线轮换期间）：读时按文件头 keyID 挑，
+	// 写永远用 EncryptionKey。轮换完成、旧钥从参数里拿掉之后，库里就只剩一把钥。
+	EncryptionOldKeys [][]byte
 }
 
 func (o Options) norm() Options {
@@ -125,6 +128,11 @@ func Open(dir string, opts Options) (*DB, error) {
 		c, err := newCipherBox(opts.EncryptionKey)
 		if err != nil {
 			return nil, err
+		}
+		if len(opts.EncryptionOldKeys) > 0 {
+			if err := c.withOldKeys(opts.EncryptionOldKeys); err != nil {
+				return nil, err
+			}
 		}
 		crypt = c
 	}
