@@ -1,0 +1,432 @@
+/* LIDB 管理台：原生 JS，单文件路由 + /v2 接口客户端。
+   契约：所有写操作都需要 Bearer API Key；Key 只存在浏览器 localStorage。 */
+(function () {
+  'use strict';
+
+  var TOKEN_KEY = 'lidb_token';
+  var state = { token: localStorage.getItem(TOKEN_KEY) || '' };
+  var content = document.getElementById('content');
+
+  // ---- 基础工具 ----
+
+  function esc(v) {
+    return String(v == null ? '' : v)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function pretty(v) {
+    try { return JSON.stringify(v, null, 2); } catch (e) { return String(v); }
+  }
+
+  async function api(path, options) {
+    var headers = { 'Accept': 'application/json' };
+    if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
+    var opts = Object.assign({}, options || {});
+    if (opts.body && typeof opts.body !== 'string') {
+      opts.body = JSON.stringify(opts.body);
+      headers['Content-Type'] = 'application/json';
+    }
+    opts.headers = headers;
+    var res = await fetch(path, opts);
+    var text = await res.text();
+    var data = text ? safeParse(text) : null;
+    if (!res.ok) {
+      var msg = data && data.error ? data.error.code + ': ' + data.error.message : 'HTTP ' + res.status;
+      throw new Error(msg);
+    }
+    return data === null ? text : data;
+  }
+
+  function safeParse(text) {
+    try { return JSON.parse(text); } catch (e) { return text; }
+  }
+
+  function notice(msg, kind) {
+    var el = document.getElementById('notice');
+    if (!el) return;
+    el.className = 'notice' + (kind ? ' ' + kind : '');
+    el.textContent = msg || '';
+    el.hidden = !msg;
+  }
+
+  function page(title, sub, body) {
+    content.innerHTML =
+      '<h1 class="page-title">' + esc(title) + '</h1>' +
+      '<p class="page-sub">' + esc(sub) + '</p>' +
+      '<div class="notice" id="notice" hidden></div>' + body;
+  }
+
+  function row(label, value, mono) {
+    return '<div class="kv-row"><span class="kv-key">' + esc(label) + '</span>' +
+      '<span class="kv-val' + (mono ? ' mono' : '') + '">' + esc(value) + '</span></div>';
+  }
+
+  function table(headers, rows) {
+    if (!rows.length) return '<p class="muted">暂无数据。</p>';
+    return '<table><thead><tr>' + headers.map(function (h) { return '<th>' + esc(h) + '</th>'; }).join('') +
+      '</tr></thead><tbody>' + rows.join('') + '</tbody></table>';
+  }
+
+  // ---- 视图 ----
+
+  var views = {};
+
+  views.overview = async function () {
+    page('概览', '引擎状态、块缓存与请求计数，数据来自 GET /v2/stats。',
+      '<div id="ov-body"><p class="muted">读取中…</p></div>');
+    var st, health;
+    try {
+      health = await api('/v2/health');
+      st = await api('/v2/stats');
+    } catch (e) {
+      notice(e.message, 'error');
+      document.getElementById('ov-body').innerHTML = '<p class="muted">需要有效的 API Key 才能读取统计。</p>';
+      return;
+    }
+    var e = st.engine || {};
+    var req = st.requests || {};
+    var cache = e.cache || {};
+    var levels = (e.level_files || []).map(function (n, i) { return 'L' + i + '=' + n; }).join(' · ');
+    var body =
+      '<section class="section"><div class="section-head"><h2>引擎</h2></div>' +
+      row('健康状态', health ? health.status : '-') +
+      row('最后写入 ts', e.last_ts) +
+      row('内存表字节', e.mem_bytes) +
+      row('SST 文件', e.sst_files) +
+      row('各层文件', levels || '-') +
+      row('压实次数', e.compactions) +
+      row('压实耗时(ms)', e.compact_ms) +
+      '</section>' +
+      '<section class="section"><div class="section-head"><h2>块缓存</h2></div>' +
+      row('命中', cache.hits) +
+      row('未命中', cache.misses) +
+      row('占用字节', cache.bytes) +
+      '</section>' +
+      '<section class="section"><div class="section-head"><h2>接口</h2></div>' +
+      row('请求总数', req.total) +
+      row('读请求', req.reads) +
+      row('写请求', req.writes) +
+      row('错误数', req.errors) +
+      row('API Key 数', st.keys) +
+      '</section>' +
+      (st.shards ? '<section class="section"><div class="section-head"><h2>分片</h2>' +
+        '<p class="muted">各分片文件数/向量数差异过大说明路由不均。</p></div>' +
+        table(['目录', 'ts', 'SST', '内存字节', '向量数', '压实'], st.shards.map(function (s) {
+          return '<tr><td class="mono">' + esc(s.dir) + '</td><td>' + esc(s.last_ts) + '</td><td>' +
+            esc(s.sst_files) + '</td><td>' + esc(s.mem_bytes) + '</td><td>' + esc(s.vectors) +
+            '</td><td>' + esc(s.compactions) + '</td></tr>';
+        })) + '</section>' : '') +
+      '<section class="section"><div class="section-head"><h2>向量集合</h2></div>' +
+      table(['集合', '维度', '度量', '向量数'], (st.collections || []).map(function (c) {
+        return '<tr><td>' + esc(c.name) + '</td><td>' + esc(c.dim) + '</td><td>' + esc(c.metric) +
+          '</td><td>' + esc(c.count) + '</td></tr>';
+      })) + '</section>';
+    document.getElementById('ov-body').innerHTML = body;
+  };
+
+  views.records = async function () {
+    page('文档', '按表写读文档；字段等值查询走二级索引，索引可由服务端重建。',
+      '<section class="section"><div class="section-head"><h2>列表 / 查询</h2>' +
+      '<p class="muted">留空前缀与字段即按 id 顺序分页列出。</p></div>' +
+      '<div class="row">' +
+      '<input class="input-narrow" id="r-table" placeholder="表名，如 docs" value="docs">' +
+      '<input class="input-narrow" id="r-prefix" placeholder="id 前缀（可选）">' +
+      '<input class="input-narrow" id="r-field" placeholder="字段（可选）">' +
+      '<input class="input-narrow" id="r-value" placeholder="字段值">' +
+      '<input class="input-narrow" id="r-limit" placeholder="limit" value="50">' +
+      '<button id="r-list">查询</button></div>' +
+      '<div id="r-list-out" class="mt-16"></div></section>' +
+
+      '<section class="section"><div class="section-head"><h2>写入</h2>' +
+      '<p class="muted">PUT /v2/tables/{table}/records/{id}，请求体是任意 JSON 对象。</p></div>' +
+      '<div class="row"><input class="input-narrow" id="w-table" placeholder="表名" value="docs">' +
+      '<input class="input-narrow" id="w-id" placeholder="记录 id"></div>' +
+      '<div class="field mt-16"><label>文档 JSON</label>' +
+      '<textarea id="w-doc" rows="5">{"title":"hello","tag":"rag"}</textarea></div>' +
+      '<div class="row"><button id="w-put">写入</button><button class="ghost" id="w-reindex">重建该表索引</button></div>' +
+      '</section>' +
+
+      '<section class="section"><div class="section-head"><h2>单条</h2></div>' +
+      '<div class="row"><input class="input-narrow" id="o-table" placeholder="表名" value="docs">' +
+      '<input class="input-narrow" id="o-id" placeholder="记录 id">' +
+      '<button class="ghost" id="o-get">读取</button><button class="danger" id="o-del">删除</button></div>' +
+      '<div id="o-out" class="mt-16"></div></section>');
+
+    function out(id, html) { document.getElementById(id).innerHTML = html; }
+
+    document.getElementById('r-list').onclick = async function () {
+      var tableName = document.getElementById('r-table').value.trim();
+      var q = new URLSearchParams();
+      var prefix = document.getElementById('r-prefix').value.trim();
+      var field = document.getElementById('r-field').value.trim();
+      var value = document.getElementById('r-value').value.trim();
+      var limit = document.getElementById('r-limit').value.trim();
+      if (prefix) q.set('prefix', prefix);
+      if (field) { q.set('field', field); q.set('value', value); }
+      if (limit) q.set('limit', limit);
+      try {
+        var res = await api('/v2/tables/' + encodeURIComponent(tableName) + '/records?' + q.toString());
+        out('r-list-out', '<p class="muted">共 ' + res.count + ' 条</p>' +
+          table(['id', 'ts', 'doc'], (res.records || []).map(function (r) {
+            return '<tr><td class="mono">' + esc(r.id) + '</td><td>' + esc(r.ts || '—') +
+              '</td><td class="mono">' + esc(pretty(r.doc)) + '</td></tr>';
+          })));
+      } catch (e) { notice(e.message, 'error'); }
+    };
+
+    document.getElementById('w-put').onclick = async function () {
+      var tableName = document.getElementById('w-table').value.trim();
+      var id = document.getElementById('w-id').value.trim();
+      var doc;
+      try { doc = JSON.parse(document.getElementById('w-doc').value); }
+      catch (e) { notice('文档不是合法 JSON', 'error'); return; }
+      try {
+        var res = await api('/v2/tables/' + encodeURIComponent(tableName) + '/records/' + encodeURIComponent(id), {
+          method: 'PUT', body: doc
+        });
+        notice('写入成功，ts=' + res.ts, 'ok');
+      } catch (e) { notice(e.message, 'error'); }
+    };
+
+    document.getElementById('w-reindex').onclick = async function () {
+      var tableName = document.getElementById('w-table').value.trim();
+      try {
+        var res = await api('/v2/tables/' + encodeURIComponent(tableName) + '/reindex', { method: 'POST' });
+        notice('索引已重建，扫描 ' + res.records + ' 条记录', 'ok');
+      } catch (e) { notice(e.message, 'error'); }
+    };
+
+    document.getElementById('o-get').onclick = async function () {
+      var tableName = document.getElementById('o-table').value.trim();
+      var id = document.getElementById('o-id').value.trim();
+      try {
+        var doc = await api('/v2/tables/' + encodeURIComponent(tableName) + '/records/' + encodeURIComponent(id));
+        out('o-out', '<pre class="mono">' + esc(pretty(doc)) + '</pre>');
+      } catch (e) { out('o-out', ''); notice(e.message, 'error'); }
+    };
+
+    document.getElementById('o-del').onclick = async function () {
+      var tableName = document.getElementById('o-table').value.trim();
+      var id = document.getElementById('o-id').value.trim();
+      if (!window.confirm('确认删除 ' + tableName + '/' + id + '？')) return;
+      try {
+        var res = await api('/v2/tables/' + encodeURIComponent(tableName) + '/records/' + encodeURIComponent(id), { method: 'DELETE' });
+        notice('已删除，ts=' + res.ts, 'ok');
+      } catch (e) { notice(e.message, 'error'); }
+    };
+  };
+
+  views.vectors = async function () {
+    page('向量', '集合、写入与 HNSW 近邻检索；度量支持 l2 与 cosine。',
+      '<section class="section"><div class="section-head"><h2>集合</h2></div>' +
+      '<div id="v-cols"><p class="muted">读取中…</p></div>' +
+      '<div class="row mt-16"><input class="input-narrow" id="c-name" placeholder="集合名">' +
+      '<input class="input-narrow" id="c-dim" placeholder="维度，如 64">' +
+      '<select class="input-narrow" id="c-metric"><option value="cosine">cosine</option><option value="l2">l2</option></select>' +
+      '<button id="c-create">新建</button></div></section>' +
+
+      '<section class="section"><div class="section-head"><h2>写入向量</h2></div>' +
+      '<div class="row"><input class="input-narrow" id="u-coll" placeholder="集合名">' +
+      '<input class="input-narrow" id="u-id" placeholder="向量 id"></div>' +
+      '<div class="field mt-16"><label>向量（逗号分隔的浮点数）</label>' +
+      '<input id="u-vec" placeholder="0.1,0.2,0.3"></div>' +
+      '<div class="field"><label>元数据 JSON（可选）</label>' +
+      '<input id="u-meta" placeholder="{&quot;src&quot;:&quot;doc-1&quot;}"></div>' +
+      '<button id="u-put">写入</button></section>' +
+
+      '<section class="section"><div class="section-head"><h2>检索</h2></div>' +
+      '<div class="row"><input class="input-narrow" id="s-coll" placeholder="集合名">' +
+      '<input class="input-narrow" id="s-k" placeholder="k" value="10">' +
+      '<input class="input-narrow" id="s-ef" placeholder="ef（可选）"></div>' +
+      '<div class="field mt-16"><label>查询向量</label><input id="s-vec" placeholder="0.1,0.2,0.3"></div>' +
+      '<button id="s-run">检索</button>' +
+      '<div id="s-out" class="mt-16"></div></section>');
+
+    function parseVec(text) {
+      return text.split(/[\s,]+/).filter(Boolean).map(Number);
+    }
+
+    async function loadCollections() {
+      try {
+        var res = await api('/v2/collections');
+        document.getElementById('v-cols').innerHTML = table(['集合', '维度', '度量', '向量数'],
+          (res.collections || []).map(function (c) {
+            return '<tr><td>' + esc(c.name) + '</td><td>' + esc(c.dim) + '</td><td>' + esc(c.metric) +
+              '</td><td>' + esc(c.count) + '</td></tr>';
+          }));
+      } catch (e) { notice(e.message, 'error'); }
+    }
+    loadCollections();
+
+    document.getElementById('c-create').onclick = async function () {
+      var name = document.getElementById('c-name').value.trim();
+      var dim = parseInt(document.getElementById('c-dim').value, 10);
+      var metric = document.getElementById('c-metric').value;
+      try {
+        await api('/v2/collections', { method: 'POST', body: { name: name, dim: dim, metric: metric } });
+        notice('集合已创建', 'ok');
+        loadCollections();
+      } catch (e) { notice(e.message, 'error'); }
+    };
+
+    document.getElementById('u-put').onclick = async function () {
+      var coll = document.getElementById('u-coll').value.trim();
+      var id = document.getElementById('u-id').value.trim();
+      var body = { vector: parseVec(document.getElementById('u-vec').value) };
+      var metaRaw = document.getElementById('u-meta').value.trim();
+      if (metaRaw) {
+        try { body.metadata = JSON.parse(metaRaw); }
+        catch (e) { notice('元数据不是合法 JSON', 'error'); return; }
+      }
+      try {
+        var res = await api('/v2/collections/' + encodeURIComponent(coll) + '/vectors/' + encodeURIComponent(id), {
+          method: 'PUT', body: body
+        });
+        notice('已写入，ts=' + res.ts, 'ok');
+        loadCollections();
+      } catch (e) { notice(e.message, 'error'); }
+    };
+
+    document.getElementById('s-run').onclick = async function () {
+      var coll = document.getElementById('s-coll').value.trim();
+      var body = {
+        vector: parseVec(document.getElementById('s-vec').value),
+        k: parseInt(document.getElementById('s-k').value, 10) || 10
+      };
+      var ef = parseInt(document.getElementById('s-ef').value, 10);
+      if (ef) body.ef = ef;
+      try {
+        var res = await api('/v2/collections/' + encodeURIComponent(coll) + '/search', { method: 'POST', body: body });
+        document.getElementById('s-out').innerHTML =
+          '<p class="muted">' + (res.hits || []).length + ' 条结果，耗时 ' + res.took_ms + ' ms</p>' +
+          table(['id', 'distance', 'metadata'], (res.hits || []).map(function (h) {
+            return '<tr><td class="mono">' + esc(h.id) + '</td><td>' + esc(h.distance) +
+              '</td><td class="mono">' + esc(pretty(h.metadata || null)) + '</td></tr>';
+          }));
+      } catch (e) { notice(e.message, 'error'); }
+    };
+  };
+
+  views.keys = async function () {
+    page('密钥', '库内只保存 SHA-256 摘要，签发时明文只出现一次。作用域 read < write < admin。',
+      '<section class="section"><div class="section-head"><h2>当前数量</h2></div>' +
+      '<div id="k-count"><p class="muted">读取中…</p></div></section>' +
+      '<section class="section"><div class="section-head"><h2>签发</h2></div>' +
+      '<div class="row"><input class="input-narrow" id="k-name" placeholder="名称">' +
+      '<select class="input-narrow" id="k-scope"><option value="read">read</option>' +
+      '<option value="write">write</option><option value="admin">admin</option></select>' +
+      '<button id="k-issue">签发</button></div>' +
+      '<div id="k-out" class="mt-16"></div></section>');
+
+    try {
+      var res = await api('/v2/keys');
+      document.getElementById('k-count').innerHTML = row('API Key 数', res.count);
+    } catch (e) { notice(e.message, 'error'); }
+
+    document.getElementById('k-issue').onclick = async function () {
+      var name = document.getElementById('k-name').value.trim() || 'console';
+      var scope = document.getElementById('k-scope').value;
+      try {
+        var r = await api('/v2/keys', { method: 'POST', body: { name: name, scope: scope } });
+        document.getElementById('k-out').innerHTML =
+          '<p class="muted">新密钥（仅显示一次，请立即保存）：</p><pre class="mono">' + esc(r.key) + '</pre>';
+      } catch (e) { notice(e.message, 'error'); }
+    };
+  };
+
+  views.api = function () {
+    page('接口', '全部接口都在 /v2 前缀下，鉴权头 Authorization: Bearer <key>。',
+      '<section class="section"><div class="section-head"><h2>系统</h2></div>' +
+      '<pre class="mono">GET  /v2/health       无需鉴权\nGET  /v2/stats        作用域 read\n' +
+      'GET  /v2/metrics      Prometheus 文本，无需鉴权\nGET  /v2/keys         admin\nPOST /v2/keys         admin</pre></section>' +
+
+      '<section class="section"><div class="section-head"><h2>文档</h2></div>' +
+      '<pre class="mono">PUT    /v2/tables/{table}/records/{id}          write，body 为 JSON 文档\n' +
+      'GET    /v2/tables/{table}/records/{id}          read，响应头 X-Arc-Ts 是当前版本\n' +
+      'DELETE /v2/tables/{table}/records/{id}          write\n' +
+      'GET    /v2/tables/{table}/records?prefix=&field=&value=&order=&after=&limit=   read\n' +
+      'DELETE /v2/tables/{table}/records?prefix=&limit=  write，按前缀范围删，空前缀需 all=1\n' +
+      'POST   /v2/tables/{table}/batch                 write，原子批写 + if 前置条件 + idem\n' +
+      'GET    /v2/tables/{table}/sort-keys             read，已声明的排序字段\n' +
+      'POST   /v2/tables/{table}/sort-keys             admin，声明排序字段（≤4）\n' +
+      'POST   /v2/tables/{table}/reindex               admin，按记录重建字段/排序索引\n' +
+      'POST   /v2/tables/{table}/verify-index?fix=1    admin，比对记录与索引，fix 时一次事务修完\n' +
+      'GET    /v2/changes?since=&after=                read，增量变更流（分片模式 501）\n\n' +
+      '排序：order=字段:asc|desc，字段须先用 sort-keys 声明；order=id 走主键\n' +
+      '批写：idem 幂等键默认 24 小时过期，可用 idem_ttl 指定（0<小时≤30 天）\n' +
+      '跨分片批写：无 if 条件时原子，提交期间持写屏障（单次读看不到中间态）\n' +
+      '条件写：PUT/DELETE 加 ?if_ts=N 或 If-Match: N / If-None-Match: *\n' +
+      'TTL：PUT 加 ?ttl=秒，到期后读不到，物理删除由后台清理</pre></section>' +
+
+      '<section class="section"><div class="section-head"><h2>向量</h2></div>' +
+      '<pre class="mono">POST   /v2/collections                        write\n' +
+      'GET    /v2/collections                        read\n' +
+      'PUT    /v2/collections/{name}/vectors/{id}    write\n' +
+      'DELETE /v2/collections/{name}/vectors/{id}    write\n' +
+      'POST   /v2/collections/{name}/search          read，body {"vector":[...],"k":10}\n' +
+      'POST   /v2/collections/{name}/compact         admin，重建段（清墓碑与碎片）\n' +
+      'GET    /v2/collections/{name}/stats           read，段数/活跃段/活条目/墓碑/段字节</pre></section>' +
+
+      '<section class="section"><div class="section-head"><h2>集群</h2></div>' +
+      '<pre class="mono">GET  /v2/cluster/status     集群密钥 X-Arc-Cluster-Token，返回角色/任期/主\n' +
+      'POST /v2/cluster/vote       集群密钥，投票\n' +
+      'POST /v2/cluster/heartbeat  集群密钥，主的心跳\n' +
+      'POST /v2/merge              admin，对端推送变更，按 (ts,origin) LWW 合并\n\n' +
+      '写栅栏：非主写请求返回 409 not_leader，响应头 X-Arc-Leader / X-Arc-Term\n' +
+      '启动：LIDB -node n1 -peers \'n2=http://…,n3=http://…\' -cluster-token SECRET</pre></section>' +
+
+      '<section class="section"><div class="section-head"><h2>curl 示例</h2></div>' +
+      '<pre class="mono">' + esc(
+        'curl -X PUT http://127.0.0.1:8080/v2/tables/docs/records/d1 \\\n' +
+        '  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \\\n' +
+        '  -d \'{"title":"hello","tag":"rag"}\'\n\n' +
+        'curl -X POST http://127.0.0.1:8080/v2/collections/demo/search \\\n' +
+        '  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \\\n' +
+        '  -d \'{"vector":[0.1,0.2,0.3],"k":5}\''
+      ) + '</pre>' +
+      '<p class="muted">错误统一为 {"error":{"code","message"}}，code 取值 invalid_argument / not_found / conflict / unauthorized / forbidden / internal。</p>' +
+      '</section>');
+  };
+
+  // ---- 路由与登录态 ----
+
+  var routes = ['overview', 'records', 'vectors', 'keys', 'api'];
+
+  function renderAuthBar() {
+    var bar = document.getElementById('auth-bar');
+    bar.innerHTML =
+      '<label for="token-input">API Key</label>' +
+      '<input id="token-input" type="password" placeholder="粘贴 Bearer Key" value="' + esc(state.token) + '">' +
+      '<button id="token-save">保存</button>' +
+      '<button class="ghost" id="token-clear">清除</button>' +
+      '<span class="muted">' + (state.token ? '已配置' : '未配置，写操作会被拒绝') + '</span>';
+    document.getElementById('token-save').onclick = function () {
+      state.token = document.getElementById('token-input').value.trim();
+      localStorage.setItem(TOKEN_KEY, state.token);
+      renderAuthBar();
+      route();
+    };
+    document.getElementById('token-clear').onclick = function () {
+      state.token = '';
+      localStorage.removeItem(TOKEN_KEY);
+      renderAuthBar();
+      route();
+    };
+  }
+
+  function route() {
+    var name = (location.hash.replace(/^#\//, '') || 'overview').split('?')[0];
+    if (routes.indexOf(name) < 0) name = 'overview';
+    Array.prototype.forEach.call(document.querySelectorAll('.nav a'), function (a) {
+      a.classList.toggle('active', a.getAttribute('data-route') === name);
+    });
+    Promise.resolve(views[name]()).catch(function (e) {
+      notice(e.message || String(e), 'error');
+    });
+  }
+
+  renderAuthBar();
+  window.addEventListener('hashchange', route);
+  route();
+})();

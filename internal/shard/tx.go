@@ -1,0 +1,171 @@
+package shard
+
+import (
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/caidiekeji/LIDB/internal/engine"
+)
+
+// 跨分片原子写。
+//
+// 单分片内的批写是引擎自己的事务，天然原子；跨分片没有共享的写锁、也没有全局提交序号，
+// 所以这里用「协调记录 + 幂等重放」：
+//
+//  1. 把整个批按分片分组，写成一条协调记录 #tx|<id>（含表名、每片要执行的 ops）；
+//  2. 逐片执行，每片带自己的幂等 token（txid#片号），重复执行不会重复生效；
+//  3. 全部成功后写一条幂等结果 #txidem|<客户端 token>，再删协调记录。
+//
+// 崩在任何一步：重启时 Open 扫 #tx|，把没完成的协调记录重放一遍（靠幂等 token 保证不重复），
+// 再补写幂等结果并删除协调记录。
+//
+// 语义边界（写进接口行为，不做静默降级）：
+//   - 只保证「最终全部生效或一条都不生效」，**不提供隔离**：执行期间别的请求可能读到中间状态；
+//   - 不支持 if 前置条件：条件只能在单分片内原子判定，跨片判定必然有竞态窗口，
+//     而「一片已写、另一片报冲突」比直接拒绝危险得多，所以跨分片批写带 if 直接 400；
+//   - 每个分片内部的操作顺序保持，跨分片的先后顺序没有定义。
+const (
+	txPrefix     = "#tx|"
+	txIdemPrefix = "#txidem|"
+	// txIdemTTL 是客户端幂等结果保留时长：重试窗口过去后允许同一个 token 重新执行。
+	txIdemTTL = 24 * 3600
+	// txInternalTTL 是分片内部幂等标记的保留时长，必须远大于一次进程重启的时间。
+	txInternalTTL = 30 * 24 * 3600
+)
+
+type txGroup struct {
+	Shard int         `json:"shard"`
+	Ops   []engine.Op `json:"ops"`
+}
+
+type txRecord struct {
+	ID      string    `json:"id"`
+	Table   string    `json:"table"`
+	Token   string    `json:"token,omitempty"`
+	Groups  []txGroup `json:"groups"`
+	Created int64     `json:"created"`
+}
+
+func txKey(id string) string      { return txPrefix + id }
+func txIdemKey(tok string) string { return txIdemPrefix + tok }
+
+// lookupTxIdem 查询客户端幂等结果，返回 (ts, applied, 命中)。
+func (s *Shards) lookupTxIdem(tok string) (uint64, int, bool) {
+	if tok == "" {
+		return 0, 0, false
+	}
+	v, err := s.engines[0].InternalGet(txIdemKey(tok))
+	if err != nil || len(v) == 0 {
+		return 0, 0, false
+	}
+	parts := strings.Split(string(v), "|")
+	if len(parts) != 3 {
+		return 0, 0, false
+	}
+	ts, err1 := strconv.ParseUint(parts[0], 10, 64)
+	applied, err2 := strconv.Atoi(parts[1])
+	exp, err3 := strconv.ParseInt(parts[2], 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return 0, 0, false
+	}
+	if exp > 0 && exp <= time.Now().Unix() {
+		return 0, 0, false
+	}
+	return ts, applied, true
+}
+
+func (s *Shards) putTxIdem(tok string, ts uint64, applied int) error {
+	if tok == "" {
+		return nil
+	}
+	exp := time.Now().Unix() + txIdemTTL
+	val := strconv.FormatUint(ts, 10) + "|" + strconv.Itoa(applied) + "|" + strconv.FormatInt(exp, 10)
+	_, err := s.engines[0].InternalPut(txIdemKey(tok), []byte(val))
+	return err
+}
+
+// batchCrossShard 执行跨分片批写。调用方保证：至少涉及两个分片、没有 if 条件，且已校验 ops。
+func (s *Shards) batchCrossShard(table string, groups []txGroup, token string) (engine.BatchResult, error) {
+	// 写屏障：整段提交（写协调记录 → 逐片重放 → 写幂等结果 → 删协调记录）对读者不可见中间态。
+	// 代价是一次跨片批写会短暂阻塞全库读；批写本来就是低频操作，这个代价换的是「读不到半个事务」。
+	s.barrier.Lock()
+	defer s.barrier.Unlock()
+	if ts, applied, ok := s.lookupTxIdem(token); ok {
+		return engine.BatchResult{Ts: ts, Applied: applied, Idempotent: true}, nil
+	}
+	id := strconv.FormatInt(time.Now().UnixNano(), 36) + "-" + strconv.Itoa(len(groups))
+	rec := txRecord{ID: id, Table: table, Token: token, Groups: groups, Created: time.Now().Unix()}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return engine.BatchResult{}, err
+	}
+	if _, err := s.engines[0].InternalPut(txKey(id), raw); err != nil {
+		return engine.BatchResult{}, err
+	}
+
+	ts, applied, err := s.applyTxRecord(rec)
+	if err != nil {
+		// 协调记录保留，下次 Open 会重放；这里不假装成功。
+		return engine.BatchResult{Ts: ts, Applied: applied}, err
+	}
+	if err := s.putTxIdem(token, ts, applied); err != nil {
+		return engine.BatchResult{Ts: ts, Applied: applied}, err
+	}
+	if _, err := s.engines[0].InternalDelete(txKey(id)); err != nil {
+		return engine.BatchResult{Ts: ts, Applied: applied}, err
+	}
+	return engine.BatchResult{Ts: ts, Applied: applied}, nil
+}
+
+// applyTxRecord 逐片重放；每片的幂等 token 是 txid#片号，重复执行不会重复生效。
+func (s *Shards) applyTxRecord(rec txRecord) (uint64, int, error) {
+	var maxTs uint64
+	applied := 0
+	for _, g := range rec.Groups {
+		if g.Shard < 0 || g.Shard >= len(s.engines) {
+			return maxTs, applied, fmt.Errorf("%w: tx %s refers to shard %d out of range", engine.ErrInvalid, rec.ID, g.Shard)
+		}
+		res, err := s.engines[g.Shard].Batch(rec.Table, g.Ops, nil, rec.ID+"#"+strconv.Itoa(g.Shard), txInternalTTL)
+		if err != nil {
+			return maxTs, applied, err
+		}
+		applied += res.Applied
+		if res.Ts > maxTs {
+			maxTs = res.Ts
+		}
+	}
+	return maxTs, applied, nil
+}
+
+// recoverTx 在 Open 时补完未提交的协调记录。
+func (s *Shards) recoverTx() error {
+	kv, err := s.engines[0].InternalScan(txPrefix, 1000)
+	if err != nil {
+		return err
+	}
+	for _, p := range kv {
+		var rec txRecord
+		if err := json.Unmarshal(p.Value, &rec); err != nil {
+			// 记录本身坏了：删掉并跳过，别让它每次都卡在启动路径上。
+			_, _ = s.engines[0].InternalDelete(p.Key)
+			continue
+		}
+		if rec.ID == "" {
+			rec.ID = strings.TrimPrefix(p.Key, txPrefix)
+		}
+		ts, applied, err := s.applyTxRecord(rec)
+		if err != nil {
+			return fmt.Errorf("recover tx %s: %w", rec.ID, err)
+		}
+		if err := s.putTxIdem(rec.Token, ts, applied); err != nil {
+			return err
+		}
+		if _, err := s.engines[0].InternalDelete(p.Key); err != nil {
+			return err
+		}
+	}
+	return nil
+}

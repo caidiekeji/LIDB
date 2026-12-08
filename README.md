@@ -1,0 +1,315 @@
+# LIDB
+
+自研数据库：**LSM 存储引擎 + HNSW 向量索引**，纯 Go 标准库实现，不依赖 SQLite 或任何第三方存储库。
+面向 AI / RAG 与普通 Web 应用：同一套接口既能存 JSON 文档，也能存向量并按近邻检索。
+
+- 引擎设计与实测数字：[ENGINE.md](ENGINE.md)
+- 完整开发过程（需求演变、磁盘格式、踩过的坑、瓶颈清单）：[DATABASE-DEV.md](DATABASE-DEV.md)
+- 目标架构与选型依据：[DESIGN-RAG.md](DESIGN-RAG.md) · 与 MySQL / PostgreSQL 的差距：[COMPARISON.md](COMPARISON.md)
+
+> **关于更名**：本项目的旧名是 ARCDB，0.10.2 起统一叫 **LIDB**（模块 `github.com/caidiekeji/LIDB`、
+> 二进制 `lidb` / `lidbctl`、环境变量前缀 `LIDB_`、默认数据目录 `data/lidb`、SQL 系统表 `__lidb_schema`）。
+> 旧库升级只跑一条命令：`lidb -migrate -dir <旧目录>`（把 `__arcdb_schema` 的记录搬成新名，幂等）。
+
+## 安装
+
+三种方式，从易到难：
+
+```bash
+# 1) 下载发行包（Windows / Linux / macOS × amd64 / arm64，解压即用，不需要 Go）
+#    https://github.com/caidiekeji/LIDB/releases
+
+# 2) 用 Go 直接装（需要 Go 1.26+）
+go install github.com/caidiekeji/LIDB/cmd/lidb@latest
+go install github.com/caidiekeji/LIDB/cmd/lidbctl@latest
+
+# 3) 从仓库构建（零第三方依赖，不需要 cgo 和任何数据库客户端库）
+git clone https://github.com/caidiekeji/LIDB.git && cd LIDB && go build ./... && ./lidb -version
+```
+
+装完的验证：`lidb -version` 打印 `LIDB <版本> <os>/<arch>`，`lidbctl version` 打印 `LIDB ctl ...`。
+
+## 快速开始
+
+```bash
+go build ./...
+go run ./cmd/lidb -addr :9712 -dir data/lidb -web web
+# 分片模式（4 个独立目录，写吞吐约 2.3 倍，检索会因扇出变慢）
+go run ./cmd/lidb -addr :9712 -dir data/lidb -shards 4 -web web
+```
+
+**默认端口 9712，说一种协议：HTTP**。管理台、JSON API（`/v2/...`）和 SQL 通道（`/v2/sql`）都在这个口上，
+没有第二个端口、没有别的线协议——不需要装任何数据库驱动，`curl` 就能跑 SQL。
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `-dir` | `data/lidb` | 数据目录；分片模式下每片是 `dir/shard-00…` |
+| `-shards` | `1` | 分片数，环境变量 `LIDB_SHARDS` |
+| `-block-cache-mb` | `64` | 每个分片的块缓存 |
+| `-compact-mbps` | `0` | 每个分片的压实限速（MiB/s），0 不限速 |
+| `-ttl-sweep` | `30s` | 过期记录清理周期，0 关闭（到期后读不到，但物理删除靠它） |
+| `-vec-seg-size` | `20000` | 向量索引每段多少条；越小段越多、常驻内存越低、检索要多归并几段 |
+| `-node` | 空 | 集群节点 ID；为空是单机（不跑选举、不加写栅栏） |
+| `-peers` | 空 | 其它节点，`id=url` 逗号分隔，如 `n2=http://10.0.0.2:8081` |
+| `-cluster-token` | 空 | 集群端点（投票/心跳/状态）的共享密钥，配了 `-peers` 就必须给 |
+| `-election-timeout` | `2s` | 多久没收到主的心跳就开始竞选 |
+| `-heartbeat-interval` | `300ms` | 主发心跳的间隔 |
+| `-sql` | 开 | 在主端口上开 `POST /v2/sql`，`-sql=false` 只留数据面 API，环境变量 `LIDB_SQL` |
+| `-migrate` | — | 只做一件事：把旧名的系统表搬成 `__lidb_schema` 后退出（不监听端口） |
+| `-web` | `web` | 管理台静态目录，空字符串则只提供接口 |
+| `LIDB_FSYNC=1` | 关 | 每次提交都 fsync |
+
+首次启动会在日志里打印一把 **admin Key（只显示一次）**，浏览器打开 `http://localhost:9712`，
+把 Key 粘进顶部输入框即可使用管理台。
+
+```bash
+export KEY=<bootstrap key>
+curl -X PUT localhost:9712/v2/tables/docs/records/d1 \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"title":"hello","tag":"rag"}'
+
+curl -X POST localhost:9712/v2/collections/demo/search \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"vector":[0.1,0.2,0.3],"k":5}'
+```
+
+`LIDB_FSYNC=1` 打开同步写（每次提交都 fsync，默认为组提交的异步 fsync）。
+
+## 测试
+
+```bash
+# 单元 + 竞态
+go test ./internal/arc/ ./internal/engine/ ./internal/api2/ ./internal/shard/ ./internal/cluster/ -race
+
+# 整体联调：真拉进程 → 全链路 → 重启校验 → 并发校验 → 事务/分页/TTL → 副本 → 分片 → 改分片数 → 三节点选主
+go build -o /tmp/lidb ./cmd/lidb && go build -o /tmp/replica ./cmd/replica && go build -o /tmp/lidbctl ./cmd/lidbctl
+go run ./tools/e2e -lidb /tmp/lidb -replica /tmp/replica -lidbctl /tmp/lidbctl -web web
+
+# 自家 SQL 通道验收（只用 Python 标准库，不需要任何数据库驱动）
+LIDB_KEY=<admin key> python3 scripts/sqlcheck/httpcheck.py    # 35 项
+
+# 压测（写 + 检索混合）
+go run ./tools/loadgen -url http://127.0.0.1:9712 -token $KEY -n 3000 -dim 64 -q 1000 -c 8
+```
+
+## HTTP 接口（`Authorization: Bearer <key>`）
+
+| 方法 | 路径 | 作用域 | 说明 |
+|---|---|---|---|
+| GET | `/v2/health` | 无 | 健康检查 |
+| GET | `/v2/stats` | read | 引擎统计、缓存命中、请求计数、集合列表 |
+| GET | `/v2/metrics` | 无 | Prometheus 文本（含路由级延迟均值与峰值） |
+| GET/POST | `/v2/keys` | admin | 查询 Key 数量 / 签发新 Key |
+| PUT/GET/DELETE | `/v2/tables/{table}/records/{id}` | write/read/write | 单条文档读写删 |
+| GET | `/v2/tables/{table}/records?prefix=&field=&value=&order=&after=&limit=` | read | 前缀/等值/排序三种列表，均支持游标翻页 |
+| DELETE | `/v2/tables/{table}/records?prefix=&limit=` | write | 按前缀范围删除（空前缀需 `all=1`，防误删整表） |
+| POST | `/v2/tables/{table}/reindex` | admin | 按当前记录重建该表字段索引 |
+| POST/GET | `/v2/collections` | write/read | 创建 / 列出向量集合 |
+| PUT/DELETE | `/v2/collections/{name}/vectors/{id}` | write | 写入 / 删除向量 |
+| POST | `/v2/tables/{table}/batch` | write | 原子批写：`{"ops":[…],"if":[…],"idem":"token","idem_ttl":小时}`，全成或全败 |
+| GET/POST | `/v2/tables/{table}/sort-keys` | read/admin | 声明排序字段（最多 4 个），声明后需 reindex 历史数据 |
+| POST | `/v2/collections/{name}/search` | read | HNSW 最近邻检索，`{"vector":[...],"k":10,"ef":64}` |
+| POST | `/v2/tables/{table}/verify-index?fix=1&limit=` | admin | 比对记录与字段索引、排序索引、TTL 两侧的派生键；`fix=1` 一次事务修完 |
+| POST | `/v2/collections/{name}/compact` | admin | 重建向量段（清墓碑与碎片），返回活条目与统计 |
+| GET | `/v2/collections/{name}/stats` | read | 段数、活跃段大小、活条目、墓碑、段字节 |
+| GET | `/v2/changes?since=&after=&limit=` | read | 增量变更流（含墓碑），供只读副本拉取；分片模式返回 501 |
+| POST | `/v2/merge` | admin | 对端推送变更，按 `(ts,origin)` LWW 合并（集群内复制用） |
+| POST | `/v2/cluster/vote` · `/v2/cluster/heartbeat` · `GET /v2/cluster/status` | 集群密钥 | 选主用；不接受数据面 API Key |
+
+批写的 body 里，每条操作必须明确是写还是删（`put` / `delete` 二选一，同时给会被 400 拒绝）：
+
+```json
+{
+  "ops": [
+    {"put": {"id": "o1", "doc": {"amount": 100, "status": "open"}}},
+    {"put": {"id": "o2", "doc": {"amount": 60}, "ttl": 3600}},
+    {"delete": {"id": "o3"}}
+  ],
+  "if": [{"id": "o1", "ts": 0}],
+  "idem": "retry-token-1",
+  "idem_ttl": 2
+}
+```
+
+`if` 里的 `ts: 0` 表示「必须不存在」，`ts: N` 表示「当前版本必须等于 N」（N 从 `GET` 的 `X-Arc-Ts` 拿）。
+
+单条记录接口的附加参数（都是可选的）：
+
+- `PUT .../records/{id}?ttl=秒`——到期后读不到（由后台清理物理删除）；
+  覆盖写不带 `ttl` 等于**清除**过期时间（整篇替换语义），想续期就把 `ttl` 再带上；
+- `PUT/DELETE ...?if_ts=N`、`If-Match: N`、`If-None-Match: *`——条件写，冲突返回 409 且带 `actual_ts`；
+- `GET` 响应带 `X-Arc-Ts`，就是下一次条件写的期望值；
+- `GET .../records?after=<id>&limit=N`——游标翻页，响应里的 `next` 只在还有下一页时出现；
+- `?field=&value=` 等值查询；`?order=<field>:asc|desc` 按声明字段升/降序，
+  未声明同名字段时 `order=id` 按主键排序；
+- `DELETE .../records?prefix=<p>&limit=N` 按前缀范围删，`all=1` 才能删空前缀（整表）。
+
+`/v2/stats` 在分片模式下会额外返回 `shards` 数组（每片的目录、ts、SST 文件数、向量数、压实次数），
+用于发现路由不均。
+
+错误统一为 `{"error":{"code","message"}}`；`code` 取值 `invalid_argument`(400) / `not_found`(404) / `conflict`(409) /
+`not_leader`(409，集群模式下本节点不是主，响应头带 `X-Arc-Leader` / `X-Arc-Term`) / `unauthorized`(401) /
+`forbidden`(403) / `not_implemented`(501) / `internal`(500)。
+删除不存在的记录或向量返回 404，不做静默成功。
+
+## SQL 接口（自家通道，不模仿 PG/MySQL）
+
+SQL 执行器在 `internal/sqlcore`，跑在自研引擎之上：**表 = 文档表，列 = JSON 顶层字段，主键是 `id` 列**。
+对外只有一种连接方式——HTTP 上的 `POST /v2/sql`，鉴权就是数据面那同一把 API Key：
+
+```bash
+# 启动（默认就这样，什么也不用配）
+./lidb -addr :9712 -dir data/lidb -web web
+
+# 一条语句：curl 就够
+curl -s -X POST http://127.0.0.1:9712/v2/sql \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"sql":"SELECT id, name FROM users ORDER BY id"}'
+
+# 参数化 + 命令行外壳（自带表格渲染、DESCRIBE、交互式终端）
+lidbctl sql -key $KEY -c "INSERT INTO users (id,name,age) VALUES ($1,$2,$3)"   # 参数走 params 数组
+lidbctl sql -key $KEY            # 进交互式：\dt 列表，\d users 看结构，\q 退出
+```
+
+返回就是 JSON：`{"columns":[…],"rows":[[…]],"tag":"SELECT 3","affected":0}`，
+`NULL` 是 JSON `null`（不是空串），整数不会被转成浮点。任何语言只要能发 HTTP 就能用：
+
+```python
+import json, urllib.request
+def sql(q, params=None):
+    req = urllib.request.Request("http://127.0.0.1:9712/v2/sql",
+        data=json.dumps({"sql": q, "params": params or []}).encode(),
+        headers={"Authorization": "Bearer " + KEY, "Content-Type": "application/json"})
+    return json.loads(urllib.request.urlopen(req).read())
+
+sql("CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT, age INT)")
+sql("INSERT INTO users (id,name,age) VALUES ($1,$2,$3)", ["u1", "alice", 30])
+print(sql("SELECT id, name FROM users WHERE age > $1", [18])["rows"])
+```
+
+支持的语句：`CREATE TABLE`（`PRIMARY KEY`、`int/float/bool/text/json`）、`DROP TABLE`、
+`CREATE [UNIQUE] INDEX`（单列）、`INSERT`（多行）、`UPDATE`、`DELETE`、`SELECT`
+（`WHERE` / `ORDER BY` / `LIMIT` / `OFFSET` / `DISTINCT` / `GROUP BY` / `COUNT·SUM·AVG·MIN·MAX` /
+`LIKE` / `IN` / `BETWEEN` / `IS [NOT] NULL`）、`BEGIN` / `COMMIT` / `ROLLBACK`，
+以及自省命令 `SHOW TABLES` / `DESCRIBE t`（`DESC t`、`SHOW COLUMNS FROM t` 等价）。
+
+明确不做并直接报错：`JOIN`、`HAVING`、子查询、窗口函数、`COUNT(DISTINCT …)`、多列索引。
+`UPDATE` / `DELETE` 没有 `WHERE` 会被拒绝，避免全表误伤。
+
+**这一版主动砍掉了 PG/MySQL 线协议**（0.11.0 起）：不实现别人的报文，也就不承诺别人的语义与元数据，
+不再有「连上了但 `\d` 没结果」「两套凭据」这类夹生状态。要跨语言就发 HTTP，要命令行就用 `lidbctl sql`。
+
+语义边界（都是明确的取舍，不是没做完）：
+
+| 边界 | 说明 |
+|---|---|
+| 事务范围 | 一次 HTTP 请求一条语句、一个事务；跨请求事务不支持（无状态通道上假装有事务只会骗人）。需要多语句原子性用文档批写 `/v2/tables/{t}/batch` |
+| `ORDER BY` 的 NULL 位置 | 恒排在最后 |
+| DDL 在事务里 | 隐式提交且 `ROLLBACK` 不回滚（LSM 上做可回滚 DDL 代价过大，不制造假象） |
+| 跨表事务 | 不是全局原子：提交时逐表批写，中途失败会留下部分已提交的表 |
+| 凭据 | 只有 API Key 一套（read / write / admin 三种作用域），SQL 与数据面共用 |
+
+验收脚本：`scripts/sqlcheck/httpcheck.py`（只用标准库，35 项，含只读 Key 的权限边界）。
+
+## 分片
+
+`-shards N` 把逻辑库按 `FNV-1a(名字 + id) % N` 切到 N 个独立目录，每片一个完整的 LSM + HNSW：
+
+- 记录与向量的读写只落一个分片；
+- 列表、字段查询扇出全部分片后按 id 归并，limit 在归并后生效；
+- 向量检索扇出全部分片各取 top-k，再按距离归并出全局 top-k；
+- 任一分片报错就整体报错，不会用部分结果冒充成功；
+- 跨分片批写：一次 batch 里的 id 可以落在不同分片，逐片提交 + 幂等 token 重放；提交期间持**写屏障**，
+  所以任一单个读操作看不到半个事务（原子且单次读不可见中间态，但仍不是 MVCC）；
+  带 `if` 前置条件的跨片批写直接 400（跨片条件无法在一次判定里成立）；
+- 改分片数不需要重灌：`lidbctl reshard -dir <目录> -shards <N>`，`SHARDS` 清单是 N 的唯一真相，
+  重启自动跟随清单；迁移后 ts 从 1 重新开始，靠 ts 增量同步的副本必须全量重同步；
+- API Key 只存在 0 号分片。
+
+实测（2 核、2000 条 64 维、8 并发）：1 分片 1227 写/秒 + 5165 检索 QPS；4 分片 2779 写/秒 + 2886 检索 QPS。
+分片换来写并行，代价是检索扇出在多核不足时更慢——按机器核数和集合规模选，不要默认开。
+
+## 只读副本
+
+```bash
+# 一次性追平（初始化 / cron）
+go run ./cmd/replica -upstream http://127.0.0.1:9712 -key $KEY -dir data/replica -once
+
+# 常驻轮询
+go run ./cmd/replica -upstream http://127.0.0.1:9712 -key $KEY -dir data/replica -interval 2s
+```
+
+副本按 `/v2/changes` 拉「每键最新版本」并重放进本地引擎：记录、字段索引、HNSW 全部由引擎自己重建，
+不需要第二套索引逻辑；墓碑也在流里，删除会传播。checkpoint 存 `_replica.state`，重启从断点继续。
+
+边界：这条链路是「拉」，最终一致，不含共识；分片主库的变更流返回 501（没有全局有序 ts）；
+副本不复制 API Key，需要单独签发（通常只给 read）。
+
+## 集群：自动选主 + 冲突合并
+
+三个节点互相投票选一个主，只有主能写。写请求打到从节点会拿到 `409 not_leader`，
+响应头 `X-Arc-Leader` 告诉你该找谁（负载均衡可以据此改道或直接返回重定向信息）。
+
+```bash
+# n1 上（n2/n3 同理，-peers 里排除自己）
+go run ./cmd/lidb -addr :8081 -dir data/n1 -node n1 -cluster-token s3cret \
+  -peers "n2=http://10.0.0.2:8081,n3=http://10.0.0.3:8081" -web ""
+
+# 看角色与任期（集群密钥，不是数据面 Key）
+curl -H 'X-Arc-Cluster-Token: s3cret' localhost:8081/v2/cluster/status
+```
+
+- 选举是 Raft 的选举部分：任期递增 + 每任期一票 + 过半数，心跳 300ms、超时 2s（可调）；
+- **不做日志复制**：数据复制仍走 `/v2/changes` 拉取或 `POST /v2/merge` 推送两条旁路；
+- 冲突按 LWW 合并：`ts` 大者胜 → `ts` 相同比 `origin` → 全同则墓碑胜（删除是终止状态）；
+  只有记录与向量参与合并，索引/鉴权/幂等键一律拒绝（派生结构由本地写路径重建）；
+- 集群端点用独立的 `-cluster-token`，不复用数据面 API Key：业务凭据不该带投票权；
+- 边界：分区时可能出现双主（少数派一侧的主在收到更高任期前仍自认为是主），靠 LWW 收敛；
+  follower 的读不保证不落后（要强一致读主）；`-peers` 是静态配置，加节点要重启。
+
+单节点（不传 `-peers`）不跑选举，直接是主——单机部署不会被自己的栅栏挡住。
+
+## 管理台
+
+`web/` 是原生 HTML/CSS/JS（零构建、零依赖），由 `LIDB -web web` 同端口托管，分五个分类页：
+概览（引擎/缓存/请求数）、文档（列表、按字段查询、写入、重建索引、单条读删）、
+向量（集合、写入、检索）、密钥（签发）、接口（契约与 curl 示例）。
+设计令牌在 `web/assets/app.css` 的 `:root` 与 `[data-theme="dark"]`，规则索引在 `.jie/`。
+
+## 目录结构
+
+```
+cmd/lidb/main.go          LIDB 服务入口（HTTP + 管理台静态页，优雅停机）
+cmd/replica/main.go       只读副本：拉 /v2/changes 并重放，带 checkpoint
+cmd/lidbctl/main.go        运维工具：reshard（改分片数）/ verify（索引校验）/ tables（每表记录数）
+STORE-DESIGN.md           事务/CAS/TTL/排序索引的设计与风险清单
+internal/arc/             自研 LSM 引擎：WAL、跳表、SSTable、布隆、MANIFEST、压实、块缓存、HNSW
+internal/engine/          存储层：文档记录、字段二级索引、向量集合、API Key 鉴权
+internal/shard/           分片层：按 (名字,id) 哈希路由、跨片归并与检索扇出
+internal/api2/            /v2 HTTP 契约、指标与处理器（依赖 Store 接口，单库/分片共用）
+internal/cluster/         自动选主：任期 + 投票 + 心跳 + 写栅栏（不含日志复制）
+tools/e2e/main.go         整体联调测试（含重启与并发校验）
+tools/loadgen/main.go     写 + 检索压测客户端
+web/                      管理台静态产物（原生零依赖）
+edge/worker.js            Cloudflare Worker 薄代理（转发 /v2）
+internal/sqlcore/         SQL 层：词法/语法/执行器，直接跑在引擎/分片之上
+scripts/sqlcheck/         自家 SQL 通道验收脚本（httpcheck.py，标准库实现）
+tools/legacyfixture/      造一个更名前的库目录，用来验 `-migrate`
+```
+
+## 依赖与「不是什么」
+
+`go.mod` 里没有任何 `require`：整个仓库只用 Go 标准库。**没有嵌入 SQLite，也没有嵌入 PostgreSQL / MySQL**
+——`internal/sqlcore` 的 SQL 层（词法、语法树、执行器）是手写的，数据全部落在自研的 LSM 引擎上。
+连接方式也只有一种：HTTP 上的 JSON + SQL 通道，不实现任何第三方线协议。
+
+第一版那套 `modernc.org/sqlite` 包装（`/v1` 接口、行级 CDC、备份）已在 0.10.0 里删除：
+它只是对照用的旧实现，留着会让人误以为这个项目在包别人的数据库。
+
+## 开发规则
+
+- 不谎报、不猜测：不确定的技术点先查证官方文档 / 源码，再写码。
+- 最小代码量，不写用不上的代码；表名与集合名走白名单校验，输入在边界处校验。
+- 前端按菜单分类分页，少卡片多留白，原生零依赖。
+- 数据正确性优先于吞吐：写入返回只代表「已进 WAL」，要确认落盘用 `WaitIdle()` 或 `LIDB_FSYNC=1`。
+- `Put` 会拷贝值：调用方可以放心复用写入缓冲区；内存表不再持有外部内存。

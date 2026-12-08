@@ -1,0 +1,976 @@
+package sqlcore
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+)
+
+// ErrNotFound 由 Store 返回，表示记录不存在（与「引擎出错」区分开）。
+var ErrNotFound = errors.New("sqlcore: not found")
+
+// ErrNoTable / ErrNoColumn 是「对象不存在」的带类型错误：协议层据此分别映射
+// PG 的 42P01 / 42703 与 MySQL 的 1146 / 1054，不能只看错误文本。
+type ErrNoTable struct{ Name string }
+
+func (e *ErrNoTable) Error() string { return fmt.Sprintf("sql: table %q does not exist", e.Name) }
+
+type ErrNoColumn struct{ Name, Table string }
+
+func (e *ErrNoColumn) Error() string {
+	return fmt.Sprintf("sql: column %q does not exist on %q", e.Name, e.Table)
+}
+
+// Row 是 Store 返回的一行：主键、文档正文、当前版本号。
+type Row struct {
+	ID  string
+	Doc json.RawMessage
+	Ts  uint64
+}
+
+// Store 是执行器依赖的最小存储面。真实实现见 engineStore（包内），
+// 测试用内存实现，避免单测依赖磁盘引擎。
+type Store interface {
+	Get(table, id string) (Row, error)
+	Put(table, id string, doc json.RawMessage, expectTs int64) (uint64, error)
+	Del(table, id string, expectTs int64) (uint64, error)
+	// ScanPage 按 id 升序翻页；after 为空表示从头。
+	ScanPage(table, after string, limit int) (rows []Row, more bool, err error)
+	// ByField 走二级索引的等值查询。
+	ByField(table, field string, val Value, after string, limit int) (rows []Row, more bool, err error)
+	SetSortKeys(table string, fields []string) error
+	Reindex(table string) (int, error)
+	DeleteAll(table string) (int, error)
+	// Batch 原子执行一批写；任一条的前置版本不满足则整批不生效并返回 ErrConflict。
+	Batch(table string, ops []WriteOp) (int, error)
+}
+
+// maxScanRows 是单条查询允许扫描/收集的行数上限，防止一个大表把内存打满。
+const maxScanRows = 200000
+
+// pageSize 是向 Store 翻页时每页的条数。
+const pageSize = 512
+
+// catalogTable 存表结构（列、主键、索引声明）。用保留名，用户不能建这个表。
+const catalogTable = "__lidb_schema"
+
+// legacyCatalogTable 是更名前的系统表（ARCDB 时期）。旧库升级上来时表结构还在里面，
+// 读的时候按原名兜底一次，避免「文件都在、表却一个都看不见」。
+const legacyCatalogTable = "__arcdb_schema"
+
+// Schema 是 CREATE TABLE 落盘的元数据。
+type Schema struct {
+	Table   string     `json:"table"`
+	Columns []ColDef   `json:"columns"`
+	Primary string     `json:"primary"`
+	Indexes [][]string `json:"indexes,omitempty"`
+}
+
+// colType 返回列类型；未声明的列按 json 处理（宽松读，严格写）。
+// id 永远是可用列：它既可以由 CREATE TABLE 显式声明，也可以是隐式主键。
+func (s *Schema) colType(name string) (string, bool) {
+	if strings.EqualFold(name, "id") {
+		return "text", true
+	}
+	for _, c := range s.Columns {
+		if c.Name == name {
+			return c.Type, true
+		}
+	}
+	return "", false
+}
+
+// DB 是 SQL 入口：一个 DB 对应一个引擎（或分片集合）。
+type DB struct {
+	store Store
+}
+
+// New 构造一个 SQL 入口。store 为空会 panic——调用方必须给。
+func New(store Store) *DB {
+	if store == nil {
+		panic("sqlcore: nil store")
+	}
+	return &DB{store: store}
+}
+
+// Result 是一条语句的执行结果。
+type Result struct {
+	Columns  []string
+	Rows     [][]Value
+	Tag      string // 形如 SELECT 3 / INSERT 0 1
+	Affected int64
+}
+
+// Session 承载一个客户端连接的会话状态（当前事务）。
+// 没有事务时每条语句各自原子；有事务时写入先缓冲，COMMIT 时一次性提交。
+type Session struct {
+	db *DB
+	tx *txState
+}
+
+func (d *DB) Session() *Session { return &Session{db: d} }
+
+// InTx 报告当前是否在事务里。
+func (s *Session) InTx() bool { return s.tx != nil }
+
+// TxStatus 返回 PG 的 ReadyForQuery 需要的状态位：I 空闲 / T 事务中 / E 失败事务。
+func (s *Session) TxStatus() byte {
+	if s.tx == nil {
+		return 'I'
+	}
+	if s.tx.failed {
+		return 'E'
+	}
+	return 'T'
+}
+
+// Exec 执行一条 SQL，参数按 $1..$n 或 ? 顺序绑定。
+func (s *Session) Exec(sql string, args []Value) (*Result, error) {
+	if s.tx != nil && s.tx.failed {
+		// 与 PG 一致：事务一旦出错，后续语句一律拒绝，直到 ROLLBACK
+		if up := strings.ToUpper(strings.TrimSpace(sql)); !strings.HasPrefix(up, "ROLLBACK") && !strings.HasPrefix(up, "COMMIT") {
+			return nil, fmt.Errorf("sql: current transaction is aborted, run ROLLBACK")
+		}
+	}
+	st, err := Parse(sql)
+	if err != nil {
+		if s.tx != nil {
+			s.tx.failed = true
+		}
+		return nil, err
+	}
+	res, err := s.execStmt(st, args)
+	if err != nil {
+		if s.tx != nil && !isTxControl(st) {
+			s.tx.failed = true
+		}
+		return nil, err
+	}
+	return res, nil
+}
+
+// noDDLInTx 记录事务内发生的 DDL。行为与 MySQL 的「隐式提交」一致：
+// DDL 立即生效、不会随 ROLLBACK 撤销。这是有意的取舍——在 LSM 上把建表/删表也做成
+// 可回滚的代价过大，与其做出「能回滚」的假象，不如按 MySQL 的语义来，并在文档里写明。
+func (s *Session) noDDLInTx(op string) error {
+	if s.tx != nil {
+		s.tx.ddlDone = append(s.tx.ddlDone, op)
+	}
+	return nil
+}
+
+func isTxControl(st Stmt) bool {
+	switch st.(type) {
+	case *BeginStmt, *CommitStmt, *RollbackStmt:
+		return true
+	}
+	return false
+}
+
+func (s *Session) execStmt(st Stmt, args []Value) (*Result, error) {
+	switch x := st.(type) {
+	case *BeginStmt:
+		if s.tx != nil {
+			// 与 PG 一致：已经在事务里再发 BEGIN 只给警告，不报错（客户端会自己包 BEGIN）
+			return &Result{Tag: "BEGIN"}, nil
+		}
+		s.tx = &txState{}
+		return &Result{Tag: "BEGIN"}, nil
+	case *CommitStmt:
+		if s.tx == nil {
+			return &Result{Tag: "COMMIT"}, nil // PG 里 COMMIT 无事务也只回 warning
+		}
+		if s.tx.failed {
+			s.tx = nil
+			return nil, fmt.Errorf("sql: transaction is aborted, run ROLLBACK")
+		}
+		err := s.commit()
+		s.tx = nil
+		if err != nil {
+			return nil, err
+		}
+		return &Result{Tag: "COMMIT"}, nil
+	case *RollbackStmt:
+		s.tx = nil
+		return &Result{Tag: "ROLLBACK"}, nil
+	case *CreateTableStmt:
+		if err := s.noDDLInTx("CREATE TABLE"); err != nil {
+			return nil, err
+		}
+		return s.createTable(x)
+	case *DropTableStmt:
+		if err := s.noDDLInTx("DROP TABLE"); err != nil {
+			return nil, err
+		}
+		return s.dropTable(x)
+	case *CreateIndexStmt:
+		if err := s.noDDLInTx("CREATE INDEX"); err != nil {
+			return nil, err
+		}
+		return s.createIndex(x)
+	case *InsertStmt:
+		return s.insert(x, args)
+	case *UpdateStmt:
+		return s.update(x, args)
+	case *DeleteStmt:
+		return s.delete(x, args)
+	case *SelectStmt:
+		return s.selectRows(x, args)
+	case *SetStmt:
+		return &Result{Tag: "SET"}, nil
+	case *ShowStmt:
+		if strings.EqualFold(x.Name, "tables") {
+			return s.listTables()
+		}
+		return &Result{Columns: []string{strings.ToLower(x.Name)}, Rows: [][]Value{{showValue(x.Name)}}, Tag: "SHOW"}, nil
+	case *DescribeStmt:
+		return s.describeTable(x.Table)
+	case *NoopStmt:
+		return &Result{Tag: x.Tag}, nil
+	}
+	return nil, fmt.Errorf("sql: unsupported statement")
+}
+
+// showValue 回答客户端常问的几个会话参数。答不上来的返回空值，
+// 不编造一个看起来像 PM 的字符串。
+func showValue(name string) Value {
+	switch strings.ToLower(name) {
+	case "server_version":
+		return TextVal("15.0 (lidb)")
+	case "server_encoding", "client_encoding":
+		return TextVal("UTF8")
+	case "standard_conforming_strings", "integer_datetimes":
+		return TextVal("on")
+	case "timezone", "time zone":
+		return TextVal("UTC")
+	case "search_path":
+		return TextVal("public")
+	case "transaction_isolation":
+		return TextVal("read committed")
+	}
+	return NullVal()
+}
+
+// ---------- schema ----------
+
+func (s *Session) loadSchema(table string) (*Schema, error) {
+	row, err := s.db.store.Get(catalogTable, table)
+	if err == ErrNotFound {
+		// 兼容更名前的系统表：读到就顺手按新名字写回，下次不必再回退
+		row, err = s.db.store.Get(legacyCatalogTable, table)
+		if err == nil {
+			_, _ = s.db.store.Put(catalogTable, table, row.Doc, -1)
+		}
+	}
+	if err == ErrNotFound {
+		return nil, &ErrNoTable{Name: table}
+	}
+	if err != nil {
+		return nil, err
+	}
+	var sc Schema
+	if err := json.Unmarshal(row.Doc, &sc); err != nil {
+		return nil, fmt.Errorf("sql: corrupt schema for %q: %v", table, err)
+	}
+	return &sc, nil
+}
+
+func (s *Session) saveSchema(sc *Schema) error {
+	b, err := json.Marshal(sc)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.store.Put(catalogTable, sc.Table, b, -1)
+	return err
+}
+
+func (s *Session) createTable(x *CreateTableStmt) (*Result, error) {
+	if err := checkTableName(x.Name); err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	for _, c := range x.Cols {
+		if err := checkTableName(c.Name); err != nil {
+			return nil, fmt.Errorf("sql: bad column %q", c.Name)
+		}
+		if seen[c.Name] {
+			return nil, fmt.Errorf("sql: duplicate column %q", c.Name)
+		}
+		seen[c.Name] = true
+	}
+	if !seen[x.Primary] {
+		return nil, fmt.Errorf("sql: primary key %q is not a declared column", x.Primary)
+	}
+	_, err := s.db.store.Get(catalogTable, x.Name)
+	if err == nil {
+		return nil, fmt.Errorf("sql: table %q already exists", x.Name)
+	}
+	if err != ErrNotFound {
+		return nil, err
+	}
+	sc := &Schema{Table: x.Name, Columns: x.Cols, Primary: x.Primary}
+	if err := s.saveSchema(sc); err != nil {
+		return nil, err
+	}
+	return &Result{Tag: "CREATE TABLE"}, nil
+}
+
+func (s *Session) dropTable(x *DropTableStmt) (*Result, error) {
+	_, err := s.db.store.Get(catalogTable, x.Name)
+	if err == ErrNotFound {
+		if x.IfExists {
+			return &Result{Tag: "DROP TABLE"}, nil
+		}
+		return nil, &ErrNoTable{Name: x.Name}
+	}
+	if err != nil {
+		return nil, err
+	}
+	n, err := s.db.store.DeleteAll(x.Name)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.db.store.Del(catalogTable, x.Name, -1); err != nil && err != ErrNotFound {
+		return nil, err
+	}
+	return &Result{Tag: "DROP TABLE", Affected: int64(n)}, nil
+}
+
+func (s *Session) createIndex(x *CreateIndexStmt) (*Result, error) {
+	sc, err := s.loadSchema(x.Table)
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range x.Cols {
+		if _, ok := sc.colType(c); !ok {
+			return nil, &ErrNoColumn{Name: c, Table: x.Table}
+		}
+	}
+	// 排序索引只按一个字段建；多列索引在这个引擎里没有对应结构，直接说明不支持。
+	if len(x.Cols) > 1 {
+		return nil, fmt.Errorf("sql: composite indexes are not supported (got %d columns)", len(x.Cols))
+	}
+	if err := s.db.store.SetSortKeys(x.Table, x.Cols); err != nil {
+		return nil, err
+	}
+	n, err := s.db.store.Reindex(x.Table)
+	if err != nil {
+		return nil, err
+	}
+	sc.Indexes = append(sc.Indexes, x.Cols)
+	if err := s.saveSchema(sc); err != nil {
+		return nil, err
+	}
+	return &Result{Tag: fmt.Sprintf("CREATE INDEX %d", n), Affected: int64(n)}, nil
+}
+
+func checkTableName(n string) error {
+	if n == "" || len(n) > 64 {
+		return fmt.Errorf("sql: invalid name %q", n)
+	}
+	lower := strings.ToLower(n)
+	if strings.HasPrefix(lower, "__lidb") || strings.HasPrefix(lower, "__arcdb") {
+		return fmt.Errorf("sql: name %q is reserved", n)
+	}
+	for _, r := range n {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '$':
+			continue
+		}
+		return fmt.Errorf("sql: invalid character %q in name %q", r, n)
+	}
+	return nil
+}
+
+// ---------- DML ----------
+
+func (s *Session) insert(x *InsertStmt, args []Value) (*Result, error) {
+	sc, err := s.loadSchema(x.Table)
+	if err != nil {
+		return nil, err
+	}
+	cols := x.Cols
+	if len(cols) == 0 {
+		for _, c := range sc.Columns {
+			cols = append(cols, c.Name)
+		}
+	}
+	for _, c := range cols {
+		if _, ok := sc.colType(c); !ok {
+			return nil, &ErrNoColumn{Name: c, Table: x.Table}
+		}
+	}
+	var affected int64
+	for _, exprs := range x.Rows {
+		if len(exprs) != len(cols) {
+			return nil, fmt.Errorf("sql: INSERT has %d columns but %d values", len(cols), len(exprs))
+		}
+		vals := make(map[string]Value, len(cols))
+		for i, e := range exprs {
+			v, err := eval(e, nil, args)
+			if err != nil {
+				return nil, err
+			}
+			cv, err := Coerce(v, mustType(sc, cols[i]))
+			if err != nil {
+				return nil, fmt.Errorf("sql: column %q: %v", cols[i], err)
+			}
+			vals[cols[i]] = cv
+		}
+		id, doc, err := s.buildRow(sc, vals)
+		if err != nil {
+			return nil, err
+		}
+		// 先在会话视图里查一次：事务内重复插入同一条也必须当场报错，
+		// 不能等到 COMMIT 靠引擎的前置条件才发现。
+		if _, err := s.get(x.Table, id); err == nil {
+			return nil, fmt.Errorf("sql: duplicate key value violates unique constraint %q", sc.Primary)
+		} else if !errors.Is(err, ErrNotFound) {
+			return nil, err
+		}
+		if _, err := s.write(x.Table, id, doc, 0); err != nil {
+			if errors.Is(err, ErrConflict) {
+				return nil, fmt.Errorf("sql: duplicate key value violates unique constraint %q", sc.Primary)
+			}
+			return nil, err
+		}
+		affected++
+	}
+	return &Result{Tag: fmt.Sprintf("INSERT 0 %d", affected), Affected: affected}, nil
+}
+
+func mustType(sc *Schema, col string) string {
+	t, ok := sc.colType(col)
+	if !ok {
+		return "json"
+	}
+	return t
+}
+
+// buildRow 把列值拼成文档，并算出主键字符串。主键列同时保留在文档里，方便 SELECT 回来。
+func (s *Session) buildRow(sc *Schema, vals map[string]Value) (string, json.RawMessage, error) {
+	obj := make(map[string]json.RawMessage, len(vals))
+	for k, v := range vals {
+		obj[k] = v.JSON()
+	}
+	pk := vals[sc.Primary]
+	if pk.IsNull() {
+		return "", nil, fmt.Errorf("sql: primary key %q must not be null", sc.Primary)
+	}
+	id := pk.Text()
+	obj["id"] = TextVal(id).JSON() // id 恒等冗余一列，便于按主键取回
+	doc, err := json.Marshal(obj)
+	if err != nil {
+		return "", nil, err
+	}
+	return id, doc, nil
+}
+
+func (s *Session) update(x *UpdateStmt, args []Value) (*Result, error) {
+	sc, err := s.loadSchema(x.Table)
+	if err != nil {
+		return nil, err
+	}
+	if x.Where == nil {
+		return nil, fmt.Errorf("sql: UPDATE without WHERE is refused; add a condition or use DROP TABLE")
+	}
+	for _, a := range x.Sets {
+		if _, ok := sc.colType(a.Col); !ok {
+			return nil, &ErrNoColumn{Name: a.Col, Table: x.Table}
+		}
+	}
+	rows, err := s.match(x.Table, sc, x.Where, args, false)
+	if err != nil {
+		return nil, err
+	}
+	var affected int64
+	for _, r := range rows {
+		vals := docValues(r.Doc)
+		for _, a := range x.Sets {
+			v, err := eval(a.Expr, vals, args)
+			if err != nil {
+				return nil, err
+			}
+			cv, err := Coerce(v, mustType(sc, a.Col))
+			if err != nil {
+				return nil, fmt.Errorf("sql: column %q: %v", a.Col, err)
+			}
+			vals[a.Col] = cv
+		}
+		id, doc, err := s.buildRow(sc, vals)
+		if err != nil {
+			return nil, err
+		}
+		expect, err := s.freshTs(x.Table, r.ID)
+		if err != nil {
+			return nil, err
+		}
+		if id != r.ID {
+			// 改主键 = 换一条记录：先写新的，再删旧的，避免中途丢数据
+			if _, err := s.write(x.Table, id, doc, 0); err != nil {
+				return nil, err
+			}
+			if _, err := s.write(x.Table, r.ID, nil, expect); err != nil {
+				return nil, err
+			}
+		} else if _, err := s.write(x.Table, r.ID, doc, expect); err != nil {
+			if errors.Is(err, ErrConflict) {
+				return nil, fmt.Errorf("sql: concurrent update on %q, retry the statement", r.ID)
+			}
+			return nil, err
+		}
+		affected++
+	}
+	return &Result{Tag: fmt.Sprintf("UPDATE %d", affected), Affected: affected}, nil
+}
+
+func (s *Session) delete(x *DeleteStmt, args []Value) (*Result, error) {
+	sc, err := s.loadSchema(x.Table)
+	if err != nil {
+		return nil, err
+	}
+	if x.Where == nil {
+		return nil, fmt.Errorf("sql: DELETE without WHERE is refused; use DROP TABLE to remove all rows")
+	}
+	rows, err := s.match(x.Table, sc, x.Where, args, false)
+	if err != nil {
+		return nil, err
+	}
+	var affected int64
+	for _, r := range rows {
+		expect, err := s.freshTs(x.Table, r.ID)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := s.write(x.Table, r.ID, nil, expect); err != nil {
+			if errors.Is(err, ErrConflict) {
+				return nil, fmt.Errorf("sql: concurrent delete on %q, retry the statement", r.ID)
+			}
+			return nil, err
+		}
+		affected++
+	}
+	return &Result{Tag: fmt.Sprintf("DELETE %d", affected), Affected: affected}, nil
+}
+
+// ---------- SELECT ----------
+
+func (s *Session) selectRows(x *SelectStmt, args []Value) (*Result, error) {
+	if x.Table == "" {
+		// 无 FROM：一行空行，只允许常量与标量函数
+		return selectConstants(x.Items, args)
+	}
+	sc, err := s.loadSchema(x.Table)
+	if err != nil {
+		return nil, err
+	}
+	// 列名解析：SELECT 里出现的列必须存在（聚合参数除外由 eval 处理）
+	for _, it := range x.Items {
+		if it.Star {
+			continue
+		}
+		for _, c := range exprCols(it.Expr) {
+			if _, ok := sc.colType(c); !ok {
+				return nil, &ErrNoColumn{Name: c, Table: x.Table}
+			}
+		}
+	}
+	for _, c := range x.GroupBy {
+		if _, ok := sc.colType(c); !ok {
+			return nil, &ErrNoColumn{Name: c, Table: x.Table}
+		}
+	}
+	needAll := x.GroupBy != nil || hasAggInList(x.Items) || x.Distinct
+	for _, o := range x.OrderBy {
+		if _, ok := sc.colType(o.Col); ok {
+			continue
+		}
+		// 聚合查询里 ORDER BY 可以引用 SELECT 的别名（ORDER BY n DESC）
+		if needAll && aliasExists(x.Items, o.Col) {
+			continue
+		}
+		return nil, &ErrNoColumn{Name: o.Col, Table: x.Table}
+	}
+	rows, err := s.match(x.Table, sc, x.Where, args, !needAll)
+	if err != nil {
+		return nil, err
+	}
+
+	// 聚合 / GROUP BY
+	if needAll {
+		return aggregateResult(sc, x, rows)
+	}
+
+	// ORDER BY：单键且无 WHERE 过滤时直接走排序索引，避免全表排序
+	sortRows(rows, x.OrderBy)
+
+	// OFFSET / LIMIT
+	rows = sliceRows(rows, x.Offset, x.Limit)
+
+	res := &Result{Columns: selectColumns(sc, x.Items)}
+	for _, r := range rows {
+		vals := docValues(r.Doc)
+		out := make([]Value, 0, len(x.Items))
+		for _, it := range x.Items {
+			if it.Star {
+				for _, c := range res.Columns {
+					out = append(out, vals[c])
+				}
+				continue
+			}
+			v, err := eval(it.Expr, vals, args)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, v)
+		}
+		res.Rows = append(res.Rows, out)
+	}
+	res.Tag = fmt.Sprintf("SELECT %d", len(res.Rows))
+	res.Affected = int64(len(res.Rows))
+	return res, nil
+}
+
+func aliasExists(items []SelectItem, name string) bool {
+	for _, it := range items {
+		if it.Alias != "" && strings.EqualFold(it.Alias, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// selectConstants 处理没有 FROM 的 SELECT。
+func selectConstants(items []SelectItem, args []Value) (*Result, error) {
+	res := &Result{}
+	for _, it := range items {
+		if it.Star {
+			return nil, fmt.Errorf("sql: SELECT * requires a FROM clause")
+		}
+		if HasAgg(it.Expr) {
+			return nil, fmt.Errorf("sql: aggregate function requires a FROM clause")
+		}
+		switch e := it.Expr.(type) {
+		case *ColExpr:
+			return nil, fmt.Errorf("sql: column %q requires a FROM clause", e.Name)
+		}
+		if it.Alias != "" {
+			res.Columns = append(res.Columns, it.Alias)
+		} else if c, ok := it.Expr.(*ColExpr); ok {
+			res.Columns = append(res.Columns, c.Name)
+		} else if f, ok := it.Expr.(*FuncExpr); ok {
+			res.Columns = append(res.Columns, f.Name)
+		} else {
+			res.Columns = append(res.Columns, "?column?")
+		}
+	}
+	row := make([]Value, 0, len(items))
+	for _, it := range items {
+		v, err := eval(it.Expr, map[string]Value{}, args)
+		if err != nil {
+			return nil, err
+		}
+		row = append(row, v)
+	}
+	res.Rows = [][]Value{row}
+	res.Tag = "SELECT 1"
+	res.Affected = 1
+	return res, nil
+}
+
+func hasAggInList(items []SelectItem) bool {
+	for _, it := range items {
+		if it.Star {
+			continue
+		}
+		if HasAgg(it.Expr) {
+			return true
+		}
+	}
+	return false
+}
+
+func selectColumns(sc *Schema, items []SelectItem) []string {
+	var out []string
+	for _, it := range items {
+		if it.Star {
+			for _, c := range sc.Columns {
+				out = append(out, c.Name)
+			}
+			return out
+		}
+		if it.Alias != "" {
+			out = append(out, it.Alias)
+			continue
+		}
+		switch e := it.Expr.(type) {
+		case *ColExpr:
+			out = append(out, e.Name)
+		case *FuncExpr:
+			out = append(out, e.Name)
+		default:
+			if it.Alias != "" {
+				out = append(out, it.Alias)
+			} else {
+				out = append(out, "?column?")
+			}
+		}
+	}
+	return out
+}
+
+// freshTs 取一行的当前版本号，用作写入的前置条件。
+// 扫描出来的行不带版本号（引擎的翻页接口不返回 ts），所以写之前必须现读一次：
+// 这正是 read committed 的语义——语句执行时看到的最新的值。
+func (s *Session) freshTs(table, id string) (int64, error) {
+	row, err := s.get(table, id)
+	if err == ErrNotFound {
+		return 0, nil // 不存在 → 前置条件是「必须不存在」
+	}
+	if err != nil {
+		return 0, err
+	}
+	return int64(row.Ts), nil
+}
+
+// match 找出满足 WHERE 的行。pointOnly=true 表示调用方只要「能提前截断」的结果（无排序、无聚合），
+// 这时遇到 LIMIT 就能停，减少扫描；否则必须扫完。
+func (s *Session) match(table string, sc *Schema, where Expr, args []Value, canStopEarly bool) ([]Row, error) {
+	if where != nil {
+		if id, ok := pkEquality(where, sc, args); ok {
+			r, err := s.get(table, id)
+			if err == ErrNotFound {
+				return nil, nil
+			}
+			if err != nil {
+				return nil, err
+			}
+			vals := docValues(r.Doc)
+			t, known, err := evalBool(where, vals, args)
+			if err != nil {
+				return nil, err
+			}
+			if known && t {
+				return []Row{r}, nil
+			}
+			return nil, nil
+		}
+		if field, val, ok := fieldEquality(where, args); ok && indexable(val) {
+			if rows, err := s.scanByField(table, field, val); err == nil {
+				return filterRows(rows, where, args)
+			}
+			// 索引不可用时退回全表扫，不把「索引缺失」当错误
+		}
+	}
+	rows, err := s.scanAll(table, where, args, canStopEarly)
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+func (s *Session) scanAll(table string, where Expr, args []Value, canStopEarly bool) ([]Row, error) {
+	var out []Row
+	cursor := ""
+	for {
+		rows, more, err := s.db.store.ScanPage(table, cursor, pageSize)
+		if err != nil {
+			return nil, err
+		}
+		rows = s.overlay(table, rows)
+		for _, r := range rows {
+			if where != nil {
+				t, known, err := evalBool(where, docValues(r.Doc), args)
+				if err != nil {
+					return nil, err
+				}
+				if !known || !t {
+					continue
+				}
+			}
+			out = append(out, r)
+		}
+		if len(out) > maxScanRows {
+			return nil, fmt.Errorf("sql: scan exceeds %d rows, add a WHERE or LIMIT", maxScanRows)
+		}
+		if !more || len(rows) == 0 {
+			return out, nil
+		}
+		cursor = rows[len(rows)-1].ID
+	}
+}
+
+// indexable 判断这个值是否能被引擎的二级索引命中：空串和超长字符串不入索引，
+// 这种情况必须退回全表扫，否则会把「索引里没有」误当成「没有匹配行」。
+func indexable(v Value) bool {
+	if v.K == KText {
+		return len(v.S) > 0 && len(v.S) <= 128
+	}
+	return true
+}
+
+func (s *Session) scanByField(table, field string, val Value) ([]Row, error) {
+	var out []Row
+	cursor := ""
+	for {
+		rows, more, err := s.db.store.ByField(table, field, val, cursor, pageSize)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rows...)
+		if len(out) > maxScanRows {
+			return nil, fmt.Errorf("sql: index scan exceeds %d rows", maxScanRows)
+		}
+		if !more || len(rows) == 0 {
+			return out, nil
+		}
+		cursor = rows[len(rows)-1].ID
+	}
+}
+
+func filterRows(rows []Row, where Expr, args []Value) ([]Row, error) {
+	if where == nil {
+		return rows, nil
+	}
+	out := rows[:0]
+	for _, r := range rows {
+		t, known, err := evalBool(where, docValues(r.Doc), args)
+		if err != nil {
+			return nil, err
+		}
+		if known && t {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+// pkEquality 识别 WHERE 里「主键 = 常量」这一种形态（只认顶层 AND 的某一项）。
+func pkEquality(where Expr, sc *Schema, args []Value) (string, bool) {
+	b, ok := where.(*BinaryExpr)
+	if !ok || b.Op != "=" {
+		return "", false
+	}
+	col, ok := b.L.(*ColExpr)
+	if !ok || !strings.EqualFold(col.Name, sc.Primary) {
+		return "", false
+	}
+	if hasCol(b.R) {
+		return "", false
+	}
+	v, err := eval(b.R, nil, args)
+	if err != nil || v.IsNull() {
+		return "", false
+	}
+	return v.Text(), true
+}
+
+// fieldEquality 识别 WHERE 里「某列 = 常量」，交给二级索引。
+func fieldEquality(where Expr, args []Value) (field string, val Value, ok bool) {
+	b, isBin := where.(*BinaryExpr)
+	if !isBin || b.Op != "=" {
+		return "", Value{}, false
+	}
+	col, isCol := b.L.(*ColExpr)
+	if !isCol || hasCol(b.R) {
+		return "", Value{}, false
+	}
+	v, err := eval(b.R, nil, args)
+	if err != nil || v.IsNull() || v.K == KJSON {
+		return "", Value{}, false
+	}
+	return col.Name, v, true
+}
+
+func hasCol(e Expr) bool { return len(exprCols(e)) > 0 }
+
+// exprCols 收集表达式里引用的列名。
+func exprCols(e Expr) []string {
+	var out []string
+	var walk func(Expr)
+	walk = func(x Expr) {
+		switch v := x.(type) {
+		case *ColExpr:
+			out = append(out, v.Name)
+		case *UnaryExpr:
+			walk(v.X)
+		case *BinaryExpr:
+			walk(v.L)
+			walk(v.R)
+		case *InExpr:
+			walk(v.X)
+			for _, it := range v.List {
+				walk(it)
+			}
+		case *BetweenExpr:
+			walk(v.X)
+			walk(v.Lo)
+			walk(v.Hi)
+		case *IsNullExpr:
+			walk(v.X)
+		case *FuncExpr:
+			if v.Arg != nil {
+				walk(v.Arg)
+			}
+		}
+	}
+	walk(e)
+	return out
+}
+
+func sortRows(rows []Row, keys []OrderKey) {
+	if len(keys) == 0 {
+		return
+	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		vi, vj := docValues(rows[i].Doc), docValues(rows[j].Doc)
+		for _, k := range keys {
+			a, b := vi[k.Col], vj[k.Col]
+			// NULL 恒排最后，与 PG 的默认顺序不同；这条差异写进文档，不静默改变语义。
+			if a.IsNull() != b.IsNull() {
+				return b.IsNull()
+			}
+			if a.IsNull() {
+				continue
+			}
+			c, incomparable := cmpValues(a, b)
+			if incomparable || c == 0 {
+				continue
+			}
+			if k.Desc {
+				return c > 0
+			}
+			return c < 0
+		}
+		return false
+	})
+}
+
+func sliceRows(rows []Row, offset, limit int) []Row {
+	if offset >= len(rows) {
+		return nil
+	}
+	rows = rows[offset:]
+	if limit >= 0 && limit < len(rows) {
+		rows = rows[:limit]
+	}
+	return rows
+}
+
+// docValues 把文档解析成列名到值的映射。id 列始终可用。
+func docValues(doc json.RawMessage) map[string]Value {
+	out := make(map[string]Value, 12)
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(doc, &obj); err != nil {
+		return out
+	}
+	for k, raw := range obj {
+		out[k] = fromJSON(raw)
+	}
+	return out
+}
+
+// Store 暴露底层存储，供 -migrate 这类需要直接搬记录的维护命令使用。
+func (d *DB) Store() Store { return d.store }

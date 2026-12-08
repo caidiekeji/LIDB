@@ -1,0 +1,828 @@
+package api2
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/caidiekeji/LIDB/internal/arc"
+	"github.com/caidiekeji/LIDB/internal/cluster"
+	"github.com/caidiekeji/LIDB/internal/engine"
+	"github.com/caidiekeji/LIDB/internal/shard"
+	"github.com/caidiekeji/LIDB/internal/sqlcore"
+)
+
+// Store 是接口层依赖的最小存储契约。engine.Engine（单库）与 shard.Shards（分片）
+// 都实现它，接口层不为分片与否写两套代码。
+type Store interface {
+	Authorize(tok string) (string, bool)
+	LastTs() uint64
+	Stats() arc.Stats
+	Collections() []engine.CollectionInfo
+	KeyCount() (int, error)
+	IssueKey(name, scope string) (string, error)
+
+	PutRecordEx(table, id string, doc json.RawMessage, ttl int64, expect *int64) (uint64, error)
+	GetRecord(table, id string) (json.RawMessage, uint64, error)
+	DeleteRecordEx(table, id string, expect *int64) (uint64, error)
+	Batch(table string, ops []engine.Op, conds []engine.Cond, idem string, idemTTL int64) (engine.BatchResult, error)
+	DeleteRange(table, idPrefix string, limit int) (int, uint64, error)
+	ListPage(table, idPrefix, after string, limit int) (engine.Page, error)
+	QueryFieldPage(table, field, value, after string, limit int) (engine.Page, error)
+	QueryOrdered(table, field, after string, limit int) (engine.Page, error)
+	QueryOrderedDesc(table, field, before string, limit int) (engine.Page, error)
+	ListPageDesc(table, idPrefix, before string, limit int) (engine.Page, error)
+	SetSortKeys(table string, fields []string) error
+	SortKeys(table string) ([]string, error)
+	ReindexTable(table string) (int, error)
+	VerifyIndex(table string, fix bool, maxIssues int) (engine.VerifyReport, error)
+
+	CreateCollection(name string, dim int, metric string, opts engine.Options) error
+	UpsertVector(collection, id string, vec []float32, meta json.RawMessage) (uint64, error)
+	DeleteVector(collection, id string) error
+	SearchVectors(collection string, q []float32, k, ef int) ([]engine.VectorHit, error)
+	CompactVectors(collection string) (int, error)
+	VectorStats(collection string) (arc.VecStoreStats, error)
+}
+
+// shardReporter 由分片实现额外提供，用于在 /v2/stats 里暴露分片明细。
+type shardReporter interface {
+	ShardStats() []shard.ShardStats
+}
+
+// App 是 v2 接口层：把自研引擎暴露成 JSON HTTP 服务。
+type App struct {
+	eng Store
+	sql *sqlcore.DB // 非空时开放 POST /v2/sql
+	// coord 非空表示这是集群模式的写节点：写请求要过选主栅栏。
+	coord *cluster.Coordinator
+
+	reqs   atomic.Uint64
+	reads  atomic.Uint64
+	writes atomic.Uint64
+	errs   atomic.Uint64
+
+	latMu sync.Mutex
+	lat   map[string]*routeLatency
+}
+
+// routeLatency 记录单条路由的请求数、总耗时与最坏耗时，
+// 用于暴露 avg / max 延迟；完整分位图需要额外开销，这里先给最朴素的可用指标。
+type routeLatency struct {
+	count int64
+	total time.Duration
+	max   time.Duration
+}
+
+func New(e Store) *App {
+	return &App{eng: e, lat: make(map[string]*routeLatency)}
+}
+
+// WithCluster 挂上选主协调器。nil 表示单机模式：不栅栏、不暴露集群端点。
+func (a *App) WithCluster(c *cluster.Coordinator) *App {
+	a.coord = c
+	return a
+}
+
+// Routes 返回挂载了全部 v2 路由的 handler（Go 1.22+ 方法+通配符路由）。
+func (a *App) Routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v2/health", a.health)
+	mux.HandleFunc("GET /v2/stats", a.auth(engine.ScopeRead, a.stats))
+	mux.HandleFunc("GET /v2/metrics", a.metrics)
+	mux.HandleFunc("GET /v2/keys", a.auth(engine.ScopeAdmin, a.listKeys))
+	mux.HandleFunc("POST /v2/keys", a.auth(engine.ScopeAdmin, a.fence(a.issueKey)))
+
+	mux.HandleFunc("PUT /v2/tables/{table}/records/{id}", a.auth(engine.ScopeWrite, a.fence(a.putRecord)))
+	mux.HandleFunc("GET /v2/tables/{table}/records/{id}", a.auth(engine.ScopeRead, a.getRecord))
+	mux.HandleFunc("DELETE /v2/tables/{table}/records/{id}", a.auth(engine.ScopeWrite, a.fence(a.deleteRecord)))
+	mux.HandleFunc("GET /v2/tables/{table}/records", a.auth(engine.ScopeRead, a.listRecords))
+	mux.HandleFunc("DELETE /v2/tables/{table}/records", a.auth(engine.ScopeWrite, a.fence(a.deleteRange)))
+	mux.HandleFunc("POST /v2/tables/{table}/batch", a.auth(engine.ScopeWrite, a.fence(a.batchRecords)))
+	mux.HandleFunc("GET /v2/tables/{table}/sort-keys", a.auth(engine.ScopeRead, a.getSortKeys))
+	mux.HandleFunc("POST /v2/tables/{table}/sort-keys", a.auth(engine.ScopeAdmin, a.fence(a.setSortKeys)))
+	mux.HandleFunc("POST /v2/tables/{table}/reindex", a.auth(engine.ScopeAdmin, a.fence(a.reindexTable)))
+	mux.HandleFunc("POST /v2/tables/{table}/verify-index", a.auth(engine.ScopeAdmin, a.verifyIndex))
+
+	mux.HandleFunc("GET /v2/changes", a.auth(engine.ScopeRead, a.changes))
+
+	// 自研 SQL 通道：HTTP + API Key，不需要驱动，也不需要数据库账号
+	if a.sql != nil {
+		mux.HandleFunc("POST /v2/sql", a.authSQL(a.fence(a.sqlExec)))
+	}
+
+	mux.HandleFunc("POST /v2/collections", a.auth(engine.ScopeWrite, a.fence(a.createCollection)))
+	mux.HandleFunc("GET /v2/collections", a.auth(engine.ScopeRead, a.listCollections))
+	mux.HandleFunc("PUT /v2/collections/{name}/vectors/{id}", a.auth(engine.ScopeWrite, a.fence(a.upsertVector)))
+	mux.HandleFunc("DELETE /v2/collections/{name}/vectors/{id}", a.auth(engine.ScopeWrite, a.fence(a.deleteVector)))
+	mux.HandleFunc("POST /v2/collections/{name}/search", a.auth(engine.ScopeRead, a.searchVectors))
+	mux.HandleFunc("POST /v2/collections/{name}/compact", a.auth(engine.ScopeAdmin, a.fence(a.compactVectors)))
+	mux.HandleFunc("GET /v2/collections/{name}/stats", a.auth(engine.ScopeRead, a.vectorStats))
+
+	if a.coord != nil {
+		// 集群端点不复用数据面 API Key：投票权不该跟着业务凭据统计。
+		mux.HandleFunc("POST /v2/cluster/vote", a.clusterVote)
+		mux.HandleFunc("POST /v2/cluster/heartbeat", a.clusterHeartbeat)
+		mux.HandleFunc("GET /v2/cluster/status", a.clusterStatus)
+		mux.HandleFunc("POST /v2/merge", a.auth(engine.ScopeAdmin, a.mergeChanges))
+	}
+	return a.count(mux)
+}
+
+func (a *App) count(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		a.reqs.Add(1)
+		if r.Method == http.MethodGet {
+			a.reads.Add(1)
+		} else {
+			a.writes.Add(1)
+		}
+		start := time.Now()
+		next.ServeHTTP(w, r)
+		// 用路由模板做标签，避免把具体 id 变成指标维度。
+		route := r.Method + " " + r.Pattern
+		d := time.Since(start)
+		a.latMu.Lock()
+		rl := a.lat[route]
+		if rl == nil {
+			rl = &routeLatency{}
+			a.lat[route] = rl
+		}
+		rl.count++
+		rl.total += d
+		if d > rl.max {
+			rl.max = d
+		}
+		a.latMu.Unlock()
+	})
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func fail(w http.ResponseWriter, err error) {
+	code := http.StatusInternalServerError
+	kind := "internal"
+	switch {
+	case errors.Is(err, engine.ErrInvalid):
+		code, kind = http.StatusBadRequest, "invalid_argument"
+	case errors.Is(err, arc.ErrNotFound):
+		code, kind = http.StatusNotFound, "not_found"
+	case errors.Is(err, engine.ErrConflict):
+		code, kind = http.StatusConflict, "conflict"
+	}
+	writeJSON(w, code, map[string]any{"error": map[string]string{"code": kind, "message": err.Error()}})
+}
+
+func (a *App) auth(need string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		scope, ok := a.eng.Authorize(strings.TrimSpace(tok))
+		if !ok {
+			a.errs.Add(1)
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": map[string]string{"code": "unauthorized", "message": "missing or invalid API key"}})
+			return
+		}
+		if !scopeAllows(scope, need) {
+			a.errs.Add(1)
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": map[string]string{"code": "forbidden", "message": "key scope " + scope + " cannot " + need}})
+			return
+		}
+		next(w, r)
+	}
+}
+
+// fence 是写栅栏：只有当前任期的主能写。旧主在收到更高任期后会退位，
+// 它的写请求到这里就被 409 挡住（附带 X-Arc-Leader 告诉客户端该找谁）。
+func (a *App) fence(next http.HandlerFunc) http.HandlerFunc {
+	if a.coord == nil {
+		return next
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		if a.coord.IsLeader() {
+			next(w, r)
+			return
+		}
+		leader, term := a.coord.Leader()
+		a.errs.Add(1)
+		w.Header().Set("X-Arc-Leader", leader)
+		w.Header().Set("X-Arc-Term", strconv.FormatUint(term, 10))
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error": map[string]string{
+				"code":    "not_leader",
+				"message": "this node is not the leader (term " + strconv.FormatUint(term, 10) + ", leader " + leaderOrUnknown(leader) + ")",
+			},
+			"leader": leader,
+			"term":   term,
+		})
+	}
+}
+
+func leaderOrUnknown(id string) string {
+	if id == "" {
+		return "unknown"
+	}
+	return id
+}
+
+func scopeAllows(have, need string) bool {
+	rank := map[string]int{engine.ScopeRead: 1, engine.ScopeWrite: 2, engine.ScopeAdmin: 3}
+	return rank[have] >= rank[need]
+}
+
+func (a *App) health(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "ts": a.eng.LastTs(), "time": time.Now().UTC()})
+}
+
+func (a *App) stats(w http.ResponseWriter, _ *http.Request) {
+	st := a.eng.Stats()
+	keys, _ := a.eng.KeyCount()
+	body := map[string]any{
+		"engine": map[string]any{
+			"mem_bytes": st.MemBytes, "immutable": st.Immutable,
+			"level_files": st.LevelFiles, "sst_files": st.SSTFiles, "last_ts": st.LastTs,
+			"compactions": st.Compactions, "compact_ms": st.CompactMs,
+			"cache": map[string]any{"hits": st.CacheHits, "misses": st.CacheMisses, "bytes": st.CacheBytes},
+		},
+		"collections": a.eng.Collections(),
+		"keys":        keys,
+		"requests":    map[string]uint64{"total": a.reqs.Load(), "reads": a.reads.Load(), "writes": a.writes.Load(), "errors": a.errs.Load()},
+	}
+	if sr, ok := a.eng.(shardReporter); ok {
+		body["shards"] = sr.ShardStats()
+	}
+	writeJSON(w, http.StatusOK, body)
+}
+
+// metrics 输出 Prometheus 文本格式，便于直接接入现有监控。
+func (a *App) metrics(w http.ResponseWriter, _ *http.Request) {
+	st := a.eng.Stats()
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+	var b strings.Builder
+	fmt.Fprintf(&b, "lidb_last_ts %d\n", st.LastTs)
+	fmt.Fprintf(&b, "lidb_memtable_bytes %d\n", st.MemBytes)
+	fmt.Fprintf(&b, "lidb_sst_files %d\n", st.SSTFiles)
+	for i, n := range st.LevelFiles {
+		fmt.Fprintf(&b, "lidb_level_files{level=\"%d\"} %d\n", i, n)
+	}
+	fmt.Fprintf(&b, "lidb_requests_total %d\n", a.reqs.Load())
+	fmt.Fprintf(&b, "lidb_reads_total %d\n", a.reads.Load())
+	fmt.Fprintf(&b, "lidb_writes_total %d\n", a.writes.Load())
+	fmt.Fprintf(&b, "lidb_errors_total %d\n", a.errs.Load())
+	fmt.Fprintf(&b, "lidb_block_cache_hits_total %d\n", st.CacheHits)
+	fmt.Fprintf(&b, "lidb_block_cache_misses_total %d\n", st.CacheMisses)
+	fmt.Fprintf(&b, "lidb_block_cache_bytes %d\n", st.CacheBytes)
+	fmt.Fprintf(&b, "lidb_compactions_total %d\n", st.Compactions)
+	fmt.Fprintf(&b, "lidb_compaction_millis_total %d\n", st.CompactMs)
+	a.latMu.Lock()
+	routes := make([]string, 0, len(a.lat))
+	for k := range a.lat {
+		routes = append(routes, k)
+	}
+	sort.Strings(routes)
+	for _, k := range routes {
+		rl := a.lat[k]
+		avg := float64(rl.total.Microseconds()) / float64(rl.count)
+		fmt.Fprintf(&b, "lidb_route_requests_total{route=%q} %d\n", k, rl.count)
+		fmt.Fprintf(&b, "lidb_route_latency_avg_microseconds{route=%q} %.1f\n", k, avg)
+		fmt.Fprintf(&b, "lidb_route_latency_max_microseconds{route=%q} %d\n", k, rl.max.Microseconds())
+	}
+	a.latMu.Unlock()
+	for _, c := range a.eng.Collections() {
+		fmt.Fprintf(&b, "lidb_collection_vectors{collection=%q} %d\n", c.Name, c.Count)
+	}
+	_, _ = io.WriteString(w, b.String())
+}
+
+func (a *App) listKeys(w http.ResponseWriter, _ *http.Request) {
+	n, err := a.eng.KeyCount()
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"count": n})
+}
+
+func (a *App) issueKey(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name  string `json:"name"`
+		Scope string `json:"scope"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
+		fail(w, fmt.Errorf("%w: bad json: %v", engine.ErrInvalid, err))
+		return
+	}
+	tok, err := a.eng.IssueKey(body.Name, body.Scope)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"key": tok, "scope": body.Scope, "name": body.Name})
+}
+
+func (a *App) putRecord(w http.ResponseWriter, r *http.Request) {
+	table, id := r.PathValue("table"), r.PathValue("id")
+	body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	ttl, err := queryInt(r, "ttl")
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	expect, err := expectOf(r)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	ts, err := a.eng.PutRecordEx(table, id, json.RawMessage(body), ttl, expect)
+	if err != nil {
+		a.errs.Add(1)
+		fail(w, err)
+		return
+	}
+	w.Header().Set("X-Arc-Ts", strconv.FormatUint(ts, 10))
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "table": table, "ts": ts})
+}
+
+func (a *App) getRecord(w http.ResponseWriter, r *http.Request) {
+	doc, ts, err := a.eng.GetRecord(r.PathValue("table"), r.PathValue("id"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("X-Arc-Ts", strconv.FormatUint(ts, 10))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(doc)
+}
+
+func (a *App) deleteRecord(w http.ResponseWriter, r *http.Request) {
+	expect, err := expectOf(r)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	ts, err := a.eng.DeleteRecordEx(r.PathValue("table"), r.PathValue("id"), expect)
+	if err != nil {
+		a.errs.Add(1)
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "ts": ts})
+}
+
+// queryInt 读取整型查询参数；缺省返回 0。
+func queryInt(r *http.Request, name string) (int64, error) {
+	v := r.URL.Query().Get(name)
+	if v == "" {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %s must be an integer", engine.ErrInvalid, name)
+	}
+	return n, nil
+}
+
+// expectOf 解析条件写的前置版本。三种写法等价：
+//   - ?if_ts=N（0 = 必须不存在）
+//   - If-Match: N（HTTP 语义，支持 * = 必须存在、未加引号的数字）
+//   - If-None-Match: * （必须不存在）
+//
+// 同时给出且不一致时直接报错：宁可让调用方改代码，也不猜他到底要哪个。
+func expectOf(r *http.Request) (*int64, error) {
+	q := r.URL.Query()
+	var fromQuery *int64
+	if v := q.Get("if_ts"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("%w: if_ts must be an integer", engine.ErrInvalid)
+		}
+		fromQuery = &n
+	}
+	var fromHeader *int64
+	if v := strings.Trim(strings.TrimSpace(r.Header.Get("If-Match")), `"`); v != "" {
+		n := int64(-1) // * → 必须存在
+		if v != "*" {
+			parsed, err := strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("%w: If-Match must be a version number or *", engine.ErrInvalid)
+			}
+			n = parsed
+		}
+		fromHeader = &n
+	}
+	if strings.TrimSpace(r.Header.Get("If-None-Match")) == "*" {
+		zero := int64(0)
+		fromHeader = &zero
+	}
+	if fromQuery != nil && fromHeader != nil && *fromQuery != *fromHeader {
+		return nil, fmt.Errorf("%w: if_ts and If-Match disagree", engine.ErrInvalid)
+	}
+	if fromQuery != nil {
+		return fromQuery, nil
+	}
+	return fromHeader, nil
+}
+
+// pageJSON 把一页结果写成统一形状：records + count + next（仅当还有下一页）。
+func pageJSON(w http.ResponseWriter, p engine.Page) {
+	body := map[string]any{"records": p.Records, "count": len(p.Records), "has_more": p.More}
+	if p.More && len(p.Records) > 0 {
+		body["next"] = p.Records[len(p.Records)-1].ID
+	}
+	writeJSON(w, http.StatusOK, body)
+}
+
+func (a *App) listRecords(w http.ResponseWriter, r *http.Request) {
+	limit := 100
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 1000 {
+			limit = n
+		}
+	}
+	table := r.PathValue("table")
+	q := r.URL.Query()
+	after := q.Get("after")
+
+	if order := q.Get("order"); order != "" {
+		field, dir, hasDir := strings.Cut(order, ":")
+		desc := hasDir && dir == "desc"
+		if hasDir && dir != "asc" && dir != "desc" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]string{
+				"code": "invalid_argument", "message": "order direction must be asc or desc"}})
+			return
+		}
+		if field == "id" {
+			// 没声明过同名字段的 "id" 表示按主键排序，省掉「为了按 id 排序先声明一个排序字段」。
+			declared, _ := a.eng.SortKeys(table)
+			isSortField := false
+			for _, f := range declared {
+				if f == field {
+					isSortField = true
+				}
+			}
+			if !isSortField {
+				var page engine.Page
+				var err error
+				if desc {
+					page, err = a.eng.ListPageDesc(table, q.Get("prefix"), after, limit)
+				} else {
+					page, err = a.eng.ListPage(table, q.Get("prefix"), after, limit)
+				}
+				if err != nil {
+					fail(w, err)
+					return
+				}
+				pageJSON(w, page)
+				return
+			}
+		}
+		var page engine.Page
+		var err error
+		if desc {
+			page, err = a.eng.QueryOrderedDesc(table, field, after, limit)
+		} else {
+			page, err = a.eng.QueryOrdered(table, field, after, limit)
+		}
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		pageJSON(w, page)
+		return
+	}
+	if field := q.Get("field"); field != "" {
+		page, err := a.eng.QueryFieldPage(table, field, q.Get("value"), after, limit)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		pageJSON(w, page)
+		return
+	}
+	page, err := a.eng.ListPage(table, q.Get("prefix"), after, limit)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	pageJSON(w, page)
+}
+
+// batchRequest 是 POST /v2/tables/{table}/batch 的入参。
+type batchRequest struct {
+	Ops []struct {
+		Put *struct {
+			ID  string          `json:"id"`
+			Doc json.RawMessage `json:"doc"`
+			TTL int64           `json:"ttl"`
+		} `json:"put"`
+		Delete *struct {
+			ID string `json:"id"`
+		} `json:"delete"`
+	} `json:"ops"`
+	If      []engine.Cond `json:"if"`
+	Idem    string        `json:"idem"`
+	IdemTTL int64         `json:"idem_ttl"`
+}
+
+func (a *App) batchRecords(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	var req batchRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		fail(w, fmt.Errorf("%w: malformed batch body: %v", engine.ErrInvalid, err))
+		return
+	}
+	ops := make([]engine.Op, 0, len(req.Ops))
+	for i, o := range req.Ops {
+		switch {
+		case o.Put != nil && o.Delete != nil:
+			fail(w, fmt.Errorf("%w: ops[%d] has both put and delete", engine.ErrInvalid, i))
+			return
+		case o.Put != nil:
+			ops = append(ops, engine.Op{ID: o.Put.ID, Doc: o.Put.Doc, TTL: o.Put.TTL})
+		case o.Delete != nil:
+			ops = append(ops, engine.Op{ID: o.Delete.ID, Del: true})
+		default:
+			fail(w, fmt.Errorf("%w: ops[%d] is empty", engine.ErrInvalid, i))
+			return
+		}
+	}
+	res, err := a.eng.Batch(r.PathValue("table"), ops, req.If, req.Idem, req.IdemTTL)
+	if err != nil {
+		a.errs.Add(1)
+		fail(w, err)
+		return
+	}
+	w.Header().Set("X-Arc-Ts", strconv.FormatUint(res.Ts, 10))
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (a *App) getSortKeys(w http.ResponseWriter, r *http.Request) {
+	fields, err := a.eng.SortKeys(r.PathValue("table"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if fields == nil {
+		fields = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"fields": fields})
+}
+
+func (a *App) setSortKeys(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Fields []string `json:"fields"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		fail(w, fmt.Errorf("%w: malformed body: %v", engine.ErrInvalid, err))
+		return
+	}
+	if err := a.eng.SetSortKeys(r.PathValue("table"), req.Fields); err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"fields": req.Fields})
+}
+
+// deleteRange 删除一段 id 前缀：DELETE /v2/tables/{t}/records?prefix=u-&limit=100。
+// 空前缀等于清空整表，必须显式带 all=1 —— 误删整表的代价太大，不做「省略即全删」的推断。
+func (a *App) deleteRange(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	prefix := q.Get("prefix")
+	table := r.PathValue("table")
+	if prefix == "" && q.Get("all") != "1" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]string{
+			"code": "invalid_argument", "message": "prefix is empty; pass all=1 explicitly to delete every record of the table"}})
+		return
+	}
+	limit, err := queryInt(r, "limit")
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	n, ts, err := a.eng.DeleteRange(table, prefix, int(limit))
+	if err != nil {
+		a.errs.Add(1)
+		fail(w, err)
+		return
+	}
+	w.Header().Set("X-Arc-Ts", strconv.FormatUint(ts, 10))
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": n, "ts": ts})
+}
+
+func (a *App) reindexTable(w http.ResponseWriter, r *http.Request) {
+	n, err := a.eng.ReindexTable(r.PathValue("table"))
+	if err != nil {
+		a.errs.Add(1)
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"table": r.PathValue("table"), "records": n})
+}
+
+// verifyIndex 校验（可选修复）一张表的二级索引与记录是否一致。
+// 只读路径（fix 缺省）也要求 admin：全表扫描是重操作，不该给普通读权限。
+func (a *App) verifyIndex(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	fix := q.Get("fix") == "1" || q.Get("fix") == "true"
+	limit := 0
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			fail(w, fmt.Errorf("%w: bad limit %q", engine.ErrInvalid, v))
+			return
+		}
+		limit = n
+	}
+	rep, err := a.eng.VerifyIndex(r.PathValue("table"), fix, limit)
+	if err != nil {
+		a.errs.Add(1)
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
+// compactVectors 重建集合的向量索引：清掉墓碑与碎片。管理操作，重建期间内存峰值约等于活数据量。
+func (a *App) compactVectors(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	n, err := a.eng.CompactVectors(name)
+	if err != nil {
+		a.errs.Add(1)
+		fail(w, err)
+		return
+	}
+	st, _ := a.eng.VectorStats(name)
+	writeJSON(w, http.StatusOK, map[string]any{"collection": name, "live": n, "stats": st})
+}
+
+// vectorStats 暴露段式索引的形态：段数、活跃条目、墓碑、段文件体积。
+func (a *App) vectorStats(w http.ResponseWriter, r *http.Request) {
+	st, err := a.eng.VectorStats(r.PathValue("name"))
+	if err != nil {
+		a.errs.Add(1)
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (a *App) createCollection(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name   string `json:"name"`
+		Dim    int    `json:"dim"`
+		Metric string `json:"metric"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
+		fail(w, fmt.Errorf("%w: bad json: %v", engine.ErrInvalid, err))
+		return
+	}
+	if err := a.eng.CreateCollection(body.Name, body.Dim, body.Metric, engine.Options{}); err != nil {
+		a.errs.Add(1)
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"name": body.Name, "dim": body.Dim, "metric": body.Metric})
+}
+
+func (a *App) listCollections(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"collections": a.eng.Collections()})
+}
+
+func (a *App) upsertVector(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Vector   []float32       `json:"vector"`
+		Metadata json.RawMessage `json:"metadata"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&body); err != nil {
+		fail(w, fmt.Errorf("%w: bad json: %v", engine.ErrInvalid, err))
+		return
+	}
+	ts, err := a.eng.UpsertVector(r.PathValue("name"), r.PathValue("id"), body.Vector, body.Metadata)
+	if err != nil {
+		a.errs.Add(1)
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": r.PathValue("id"), "ts": ts})
+}
+
+func (a *App) deleteVector(w http.ResponseWriter, r *http.Request) {
+	if err := a.eng.DeleteVector(r.PathValue("name"), r.PathValue("id")); err != nil {
+		a.errs.Add(1)
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (a *App) searchVectors(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Vector []float32 `json:"vector"`
+		K      int       `json:"k"`
+		Ef     int       `json:"ef"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&body); err != nil {
+		fail(w, fmt.Errorf("%w: bad json: %v", engine.ErrInvalid, err))
+		return
+	}
+	start := time.Now()
+	// 检索是最高频路径，不逐请求写日志：高并发下 log.Printf 会带来明显串行化开销，
+	// 耗时已通过响应体 took_ms 与 /v2/metrics 的路由延迟指标暴露。
+	hits, err := a.eng.SearchVectors(r.PathValue("name"), body.Vector, body.K, body.Ef)
+	if err != nil {
+		a.errs.Add(1)
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"hits": hits, "took_ms": float64(time.Since(start).Microseconds()) / 1000})
+}
+
+// exporter 由单库实现：分片模式下没有全局有序的 ts，变更流不成立，直接 501 而不是给错数据。
+type exporter interface {
+	Export(since uint64, after string, limit int) (engine.ExportResult, error)
+}
+
+type changeJSON struct {
+	Key   string `json:"key"`
+	Ts    uint64 `json:"ts"`
+	Del   bool   `json:"del,omitempty"`
+	Value []byte `json:"value,omitempty"` // encoding/json 自动 base64
+}
+
+// changes 输出增量变更流，供只读副本拉取。
+func (a *App) changes(w http.ResponseWriter, r *http.Request) {
+	ex, ok := a.eng.(exporter)
+	if !ok {
+		writeJSON(w, http.StatusNotImplemented, map[string]any{"error": map[string]string{
+			"code": "not_implemented", "message": "changes feed is only available in single-engine mode",
+		}})
+		return
+	}
+	q := r.URL.Query()
+	var since uint64
+	if v := q.Get("since"); v != "" {
+		n, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			fail(w, fmt.Errorf("%w: bad since", engine.ErrInvalid))
+			return
+		}
+		since = n
+	}
+	limit := 0
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			fail(w, fmt.Errorf("%w: bad limit", engine.ErrInvalid))
+			return
+		}
+		limit = n
+	}
+	page, err := ex.Export(since, q.Get("after"), limit)
+	if err != nil {
+		a.errs.Add(1)
+		fail(w, err)
+		return
+	}
+	out := make([]changeJSON, 0, len(page.Changes))
+	for _, c := range page.Changes {
+		out = append(out, changeJSON{Key: c.Key, Ts: c.Ts, Del: c.Del, Value: c.Value})
+	}
+	maxTs := since
+	if page.MaxTs > maxTs {
+		maxTs = page.MaxTs
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"changes":   out,
+		"count":     len(out),
+		"raw_count": page.RawCount,
+		"after":     page.After,
+		"max_ts":    maxTs,
+		"last_ts":   a.eng.LastTs(),
+	})
+}

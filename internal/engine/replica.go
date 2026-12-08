@@ -1,0 +1,178 @@
+package engine
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/caidiekeji/LIDB/internal/arc"
+)
+
+// 增量导出与副本应用：把「每键最新版本」的变更流交给只读副本，副本按自身引擎的写路径重放，
+// 这样副本的记录、字段索引、HNSW 都由同一套代码维护，不需要第二套索引逻辑。
+//
+// 语义边界：
+//   - 变更按 user key 升序，游标用 after（上一批最后一条 key）+ since（上一批最大 ts）双游标；
+//   - 墓碑也会导出，副本据此删除，否则删除永远传播不过去；
+//   - 鉴权键 #auth| 不复制：副本是只读节点，不应该持有可写的 admin 凭据；
+//   - 派生索引不复制：idx|（字段索引）、o|（排序索引）由写路径自己重建，重放只会制造重复；
+//   - TTL 元数据 x| 要复制（它是权威状态，不是派生）：副本收到后调 ApplyTTL 重建 x| 与 e| 两个键；
+//   - e|（到期索引）是 x| 的派生索引，由 ApplyTTL 重建，不走变更流；
+//   - 幂等键 #idem| 不复制：它是单个集群内的重试去重表，跨集群没有意义。
+
+// ExportResult 是一批导出的结果。Changes 已过滤掉内部键（#auth|、idx|），
+// 但 RawCount/After/MaxTs 描述的是过滤前的原始批次——副本靠它们判断「这一批是否装满」，
+// 否则一批全是被过滤的键时会误判成「已到末尾」而提前停下。
+type ExportResult struct {
+	Changes  []Change `json:"changes"`
+	RawCount int      `json:"raw_count"`
+	After    string   `json:"after"`
+	MaxTs    uint64   `json:"max_ts"`
+}
+
+// Change 是导出的单条变更。
+type Change struct {
+	Key   string `json:"key"`
+	Ts    uint64 `json:"ts"`
+	Del   bool   `json:"del"`
+	Value []byte `json:"value,omitempty"` // 原始字节（文档 JSON 或向量编码），HTTP 层做 base64
+}
+
+// Export 导出一批变更，最多 limit 条（limit<=0 取 500，上限 5000）。
+// 第二个返回值是本批原始变更（过滤前）里的最大 ts：副本靠它推进 checkpoint，
+// 否则「本批全是被跳过的 #auth|/idx| 键」时副本会停在原地反复重扫。
+func (e *Engine) Export(since uint64, after string, limit int) (ExportResult, error) {
+	if limit <= 0 {
+		limit = 500
+	}
+	if limit > 5000 {
+		limit = 5000
+	}
+	raw, err := e.db.NewSnapshot().Changes(since, after, limit)
+	if err != nil {
+		return ExportResult{}, err
+	}
+	res := ExportResult{RawCount: len(raw), Changes: make([]Change, 0, len(raw))}
+	if n := len(raw); n > 0 {
+		res.After = raw[n-1].Key
+	}
+	out := res.Changes
+	for _, c := range raw {
+		if c.Ts > res.MaxTs {
+			res.MaxTs = c.Ts
+		}
+		if strings.HasPrefix(c.Key, authPrefix) {
+			continue
+		}
+		// #merge| 是本地裁决水位，不是数据：副本各自维护，导出只会让对端互相污染。
+		if strings.HasPrefix(c.Key, mergePrefix) {
+			continue
+		}
+		if strings.HasPrefix(c.Key, idxPrefix) || strings.HasPrefix(c.Key, sortPrefix) ||
+			strings.HasPrefix(c.Key, expPrefix) || strings.HasPrefix(c.Key, idemPrefix) {
+			continue
+		}
+		out = append(out, Change{Key: c.Key, Ts: c.Ts, Del: c.Del, Value: c.Value})
+	}
+	res.Changes = out
+	return res, nil
+}
+
+// ApplyChange 把一条变更重放到本库。未知前缀直接忽略并返回 false，
+// 便于将来键空间扩展时旧副本不会因为不认识新键而整批失败。
+func (e *Engine) ApplyChange(key string, val []byte, del bool) (bool, error) {
+	switch {
+	case strings.HasPrefix(key, recPrefix):
+		table, id, ok := splitKey(key, recPrefix)
+		if !ok {
+			return false, fmt.Errorf("%w: bad record key %q", ErrInvalid, key)
+		}
+		if del {
+			if _, err := e.DeleteRecord(table, id); err != nil && !errors.Is(err, arc.ErrNotFound) {
+				return false, err
+			}
+			return true, nil
+		}
+		if _, err := e.PutRecord(table, id, json.RawMessage(val)); err != nil {
+			return false, err
+		}
+		return true, nil
+
+	case strings.HasPrefix(key, colPrefix):
+		if del {
+			// 没有删集合的接口：副本保留空集合，检索返回空结果，语义上等价于「无数据」。
+			return false, nil
+		}
+		name := strings.TrimPrefix(key, colPrefix)
+		var meta struct {
+			Dim    int    `json:"dim"`
+			Metric string `json:"metric"`
+		}
+		if err := json.Unmarshal(val, &meta); err != nil {
+			return false, fmt.Errorf("%w: bad collection meta: %v", ErrInvalid, err)
+		}
+		if err := e.CreateCollection(name, meta.Dim, meta.Metric, Options{}); err != nil {
+			return false, err
+		}
+		return true, nil
+
+	case strings.HasPrefix(key, ttlPrefix):
+		table, id, ok := splitKey(key, ttlPrefix)
+		if !ok {
+			return false, fmt.Errorf("%w: bad ttl key %q", ErrInvalid, key)
+		}
+		var deadline int64
+		if !del && len(val) == 8 {
+			deadline = int64(binary.BigEndian.Uint64(val))
+		}
+		if err := e.ApplyTTL(table, id, deadline); err != nil {
+			return false, err
+		}
+		return true, nil
+
+	case strings.HasPrefix(key, sortMeta):
+		if del {
+			return false, nil
+		}
+		var meta struct {
+			Fields []string `json:"fields"`
+		}
+		if err := json.Unmarshal(val, &meta); err != nil {
+			return false, fmt.Errorf("%w: bad sort meta: %v", ErrInvalid, err)
+		}
+		return true, e.SetSortKeys(strings.TrimPrefix(key, sortMeta), meta.Fields)
+
+	case strings.HasPrefix(key, vecPrefix):
+		coll, id, ok := splitKey(key, vecPrefix)
+		if !ok {
+			return false, fmt.Errorf("%w: bad vector key %q", ErrInvalid, key)
+		}
+		if del {
+			if err := e.DeleteVector(coll, id); err != nil && !errors.Is(err, arc.ErrNotFound) {
+				return false, err
+			}
+			return true, nil
+		}
+		vec, meta, err := decodeVector(val)
+		if err != nil {
+			return false, err
+		}
+		if _, err := e.UpsertVector(coll, id, vec, meta); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+// splitKey 把 "prefix|name|id" 拆成 (name, id)；id 里允许出现 '|'，所以只按第一个分隔符切。
+func splitKey(key, prefix string) (string, string, bool) {
+	rest := strings.TrimPrefix(key, prefix)
+	i := strings.IndexByte(rest, '|')
+	if i <= 0 || i == len(rest)-1 {
+		return "", "", false
+	}
+	return rest[:i], rest[i+1:], true
+}

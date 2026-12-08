@@ -1,0 +1,12 @@
+# 构建产物（二进制不进仓库，发行包在 GitHub Releases）
+/dist/
+/lidb
+/lidb.exe
+/lidbctl
+/lidbctl.exe
+/replica
+/replica.exe
+
+# 运行时数据
+/data/
+*.log

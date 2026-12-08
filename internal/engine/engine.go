@@ -1,0 +1,780 @@
+package engine
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/caidiekeji/LIDB/internal/arc"
+)
+
+// 键空间布局。所有键都以单字符类型前缀开头，避免不同对象互相踩踏。
+//
+//	d|<table>|<id>        文档记录，值为 JSON
+//	v|<collection>|<id>   向量记录，值为 dim|float32*dim|metadata
+//	#collections|<name>   集合元数据，值为 JSON
+//	#auth|<sha256>        API Key 摘要，值为 JSON
+const (
+	recPrefix   = "d|"
+	vecPrefix   = "v|"
+	colPrefix   = "#collections|"
+	authPrefix  = "#auth|"
+	indexSubdir = "idx"
+)
+
+// ErrConflict 表示集合已存在且参数不一致。
+var ErrConflict = errors.New("engine: conflict")
+
+// ErrInvalid 表示入参不合法。
+var ErrInvalid = errors.New("engine: invalid argument")
+
+// Record 是一条文档记录。
+type Record struct {
+	ID  string          `json:"id"`
+	Doc json.RawMessage `json:"doc"`
+	Ts  uint64          `json:"ts,omitempty"`
+}
+
+// VectorHit 是一条向量检索结果。
+type VectorHit struct {
+	ID       string          `json:"id"`
+	Distance float32         `json:"distance"`
+	Metadata json.RawMessage `json:"metadata,omitempty"`
+}
+
+// CollectionInfo 描述一个向量集合。
+type CollectionInfo struct {
+	Name     string `json:"name"`
+	Dim      int    `json:"dim"`
+	Metric   string `json:"metric"`
+	Count    int    `json:"count"`
+	Segments int    `json:"segments"` // 已封盘的段数（段式索引的诊断信息）
+}
+
+// Engine 是建立在自研 LSM 引擎之上的数据库实例：文档记录 + 向量集合。
+type Engine struct {
+	db  *arc.DB
+	dir string
+
+	mu   sync.RWMutex
+	cols map[string]*collection
+
+	// 声明式排序字段：写路径每次都要用，缓存在内存，改动时同步更新。
+	sortMu   sync.RWMutex
+	sortKeys map[string][]string
+
+	// nodeID 是集群模式下的本节点身份；为空表示单机（不写合并水位）。
+	nodeID string
+
+	// vecSegSize 是向量活跃段封盘阈值的默认值（来自引擎配置），集合级 Options 可覆盖。
+	vecSegSize int
+
+	closeOnce sync.Once
+	clock     func() time.Time // 测试注入；nil 表示用系统时间
+	stopCh    chan struct{}
+	sweepWG   sync.WaitGroup
+	sweepErr  atomic.Value // string，后台清理最近一次错误
+}
+
+type collection struct {
+	name   string
+	dim    int
+	metric string
+
+	mu sync.Mutex // 串行化同一集合的写入（记录与索引必须同序推进）
+	// vec 是段式向量索引：历史段只读 mmap，内存里只有活跃段与热点页。
+	// id 映射由它自己维护，引擎不再需要 byID/ids 两份并行结构。
+	vec *arc.VecStore
+}
+
+// Options 是引擎启动参数。
+type Options struct {
+	Dir            string
+	MemtableSize   int
+	SyncWrites     bool
+	L0Trigger      int
+	LevelSize      []int64
+	BlockCacheSize int64
+	M              int // HNSW 每层邻居上限
+	EfConstruction int
+	// CompactBytesPerSec 限制每个分片的压实写入速率（字节/秒），0 表示不限速。
+	CompactBytesPerSec int64
+	// TTLSweepInterval 是过期记录清理周期，<=0 表示关闭后台清理（仍可手动调 SweepExpired）。
+	TTLSweepInterval time.Duration
+	// Now 注入时钟，仅测试使用。
+	Now func() time.Time
+	// VecSegSize 是向量活跃段的封盘阈值（默认 20000）。测试用小值强制多段。
+	VecSegSize int
+	// NodeID 是集群模式下的节点身份：非空时本地写会记合并水位（见 merge.go）。
+	NodeID string
+}
+
+func (o Options) arcOptions() arc.Options {
+	if o.BlockCacheSize == 0 {
+		o.BlockCacheSize = 64 << 20
+	}
+	return arc.Options{
+		Dir:                o.Dir,
+		MemtableSize:       o.MemtableSize,
+		SyncWrites:         o.SyncWrites,
+		L0Trigger:          o.L0Trigger,
+		LevelSize:          o.LevelSize,
+		BlockCacheSize:     o.BlockCacheSize,
+		CompactBytesPerSec: o.CompactBytesPerSec,
+	}
+}
+
+// Open 打开数据库目录，装载记录与向量集合索引。
+func Open(opts Options) (*Engine, error) {
+	if opts.Dir == "" {
+		return nil, fmt.Errorf("%w: dir required", ErrInvalid)
+	}
+	if err := os.MkdirAll(filepath.Join(opts.Dir, indexSubdir), 0o755); err != nil {
+		return nil, err
+	}
+	db, err := arc.Open(opts.Dir, opts.arcOptions())
+	if err != nil {
+		return nil, err
+	}
+	e := &Engine{
+		nodeID:     opts.NodeID,
+		vecSegSize: opts.VecSegSize,
+		db:         db,
+		dir:        opts.Dir,
+		cols:       make(map[string]*collection),
+		sortKeys:   make(map[string][]string),
+		clock:      opts.Now,
+		stopCh:     make(chan struct{}),
+	}
+	if err := e.loadCollections(opts); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := e.loadSortKeys(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if opts.TTLSweepInterval > 0 {
+		e.sweepWG.Add(1)
+		go func() {
+			defer e.sweepWG.Done()
+			e.sweepLoop(opts.TTLSweepInterval)
+		}()
+	}
+	return e, nil
+}
+
+// Close 关闭引擎。可重复调用（测试与运维脚本会顺手关两次），第二次为空操作。
+func (e *Engine) Close() error {
+	e.closeOnce.Do(func() {
+		close(e.stopCh)
+	})
+	e.sweepWG.Wait()
+	e.mu.Lock()
+	cols := make([]*collection, 0, len(e.cols))
+	for _, c := range e.cols {
+		cols = append(cols, c)
+	}
+	e.mu.Unlock()
+	for _, c := range cols {
+		c.mu.Lock()
+		if err := e.saveIndex(c); err != nil {
+			c.mu.Unlock()
+			return err
+		}
+		c.mu.Unlock()
+	}
+	return e.db.Close()
+}
+
+func (e *Engine) LastTs() uint64   { return e.db.LastTs() }
+func (e *Engine) Stats() arc.Stats { return e.db.Stats() }
+func (e *Engine) Dir() string      { return e.dir }
+
+// WaitIdle 等后台刷盘与压实排空。写入返回只代表已进 WAL，要确认落盘或校验压实结果时用它。
+func (e *Engine) WaitIdle() error { return e.db.WaitIdle() }
+
+func key(prefix, name, id string) string { return prefix + name + "|" + id }
+
+// prefixEnd 返回前缀的上界（末字节进位），用于半开区间扫描。
+func prefixEnd(p string) string {
+	b := []byte(p)
+	for i := len(b) - 1; i >= 0; i-- {
+		if b[i] < 0xff {
+			b[i]++
+			return string(b[:i+1])
+		}
+	}
+	return ""
+}
+
+func validName(s string) bool {
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	for _, r := range s {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' || r == '.' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func validID(s string) bool {
+	if s == "" || len(s) > 512 {
+		return false
+	}
+	return !strings.ContainsAny(s, "|\n\r\x00")
+}
+
+// ---------- 文档记录 ----------
+
+// PutRecord 写入或覆盖一条 JSON 文档，返回提交版本号。
+// PutRecord 写入/覆盖一条文档（无 TTL、无前置条件）。
+// 走 PutRecordEx 的同一套事务路径：记录、字段索引、排序索引、TTL 元数据在同一个临界区里改。
+func (e *Engine) PutRecord(table, id string, doc json.RawMessage) (uint64, error) {
+	return e.PutRecordEx(table, id, doc, 0, nil)
+}
+
+// GetRecord 读取一条文档，返回内容与当前版本号（X-Arc-Ts / CAS 用）。
+// 已过期（TTL 到期）的记录视同不存在：读路径过滤，物理删除交给后台清理。
+func (e *Engine) GetRecord(table, id string) (json.RawMessage, uint64, error) {
+	if !validName(table) || !validID(id) {
+		return nil, 0, fmt.Errorf("%w: bad table or id", ErrInvalid)
+	}
+	v, ts, err := e.db.GetVersioned(recKey(table, id))
+	if err != nil {
+		return nil, 0, err
+	}
+	exp, err := e.expired(table, id)
+	if err != nil {
+		return nil, 0, err
+	}
+	if exp {
+		return nil, 0, arc.ErrNotFound
+	}
+	return json.RawMessage(v), ts, nil
+}
+
+// DeleteRecord 删除一条文档（写墓碑，旧版本在压实时淘汰），并清掉它的索引键。
+func (e *Engine) DeleteRecord(table, id string) (uint64, error) {
+	return e.DeleteRecordEx(table, id, nil)
+}
+
+// ListRecords 是 ListPage 的便捷版：只要这一页的记录，不要 More 标记。
+func (e *Engine) ListRecords(table, idPrefix string, limit int) ([]Record, error) {
+	p, err := e.ListPage(table, idPrefix, "", limit)
+	if err != nil {
+		return nil, err
+	}
+	return p.Records, nil
+}
+
+// ListPage 按 id 升序分页。prefix 限定 id 前缀，after 是上一页最后一条的 id（严格大于，游标）。
+// 返回的 Page.More 由引擎继续向后扫一条确认，不由调用方按条数猜。
+func (e *Engine) ListPage(table, idPrefix, after string, limit int) (Page, error) {
+	if !validName(table) {
+		return Page{}, fmt.Errorf("%w: bad table name", ErrInvalid)
+	}
+	limit = clampLimit(limit)
+	head := recPrefix + table + "|"
+	start := idPrefix
+	if after != "" {
+		if c := idAfter(after); c > start {
+			start = c
+		}
+	}
+	end := prefixEnd(head + idPrefix)
+	if end == "" {
+		end = prefixEnd(head)
+	}
+	if idPrefix == "" && after != "" {
+		end = prefixEnd(head)
+	}
+	return e.scanRecordPage(table, head, start, end, limit)
+}
+
+// scanRecordPage 扫记录区间并在读路径过滤过期项。
+func (e *Engine) scanRecordPage(table, head, start, end string, limit int) (Page, error) {
+	snap := e.db.NewSnapshot()
+	out := make([]Record, 0, limit)
+	from := head + start
+	if start == "" {
+		from = head
+	}
+	for {
+		need := limit - len(out) + 1
+		if need < 16 {
+			need = 16
+		}
+		kv, err := snap.Scan(from, end, need)
+		if err != nil {
+			return Page{}, err
+		}
+		if len(kv) == 0 {
+			break
+		}
+		for _, p := range kv {
+			id := strings.TrimPrefix(p.Key, head)
+			exp, err := e.expired(table, id)
+			if err != nil {
+				return Page{}, err
+			}
+			if exp {
+				continue
+			}
+			if len(out) == limit {
+				return Page{Records: out, More: true}, nil
+			}
+			out = append(out, Record{ID: id, Doc: json.RawMessage(p.Value)})
+		}
+		from = idAfter(kv[len(kv)-1].Key)
+		if len(kv) < need {
+			break
+		}
+	}
+	return Page{Records: out}, nil
+}
+
+// ---------- 向量集合 ----------
+
+func (e *Engine) colMetaPath(name string) string {
+	return filepath.Join(e.dir, indexSubdir, name+".meta")
+}
+
+// vecDir 是段式索引的目录：里面是 seg-*.vseg / *.tomb / ids.json。
+// 旧的 <name>.hnsw 单文件不再使用；升级后首次启动会按记录重建索引（见 restoreCollection）。
+func (e *Engine) vecDir(name string) string {
+	return filepath.Join(e.dir, indexSubdir, name+".vec")
+}
+
+type colMeta struct {
+	Dim      int    `json:"dim"`
+	Metric   string `json:"metric"`
+	Ts       uint64 `json:"ts"`       // 落盘时的引擎版本号
+	Nodes    int    `json:"nodes"`    // 活条目数
+	Segments int    `json:"segments"` // 已封盘的段数
+}
+
+// CreateCollection 创建向量集合；已存在且参数一致时幂等返回。
+func (e *Engine) CreateCollection(name string, dim int, metric string, opts Options) error {
+	if !validName(name) {
+		return fmt.Errorf("%w: bad collection name", ErrInvalid)
+	}
+	if dim <= 0 || dim > 4096 {
+		return fmt.Errorf("%w: dim must be in 1..4096", ErrInvalid)
+	}
+	if metric == "" {
+		metric = "l2"
+	}
+	if metric != "l2" && metric != "cosine" {
+		return fmt.Errorf("%w: metric must be l2 or cosine", ErrInvalid)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if c, ok := e.cols[name]; ok {
+		if c.dim != dim || c.metric != metric {
+			return fmt.Errorf("%w: collection %s exists with dim=%d metric=%s", ErrConflict, name, c.dim, c.metric)
+		}
+		return nil
+	}
+	meta, _ := json.Marshal(map[string]any{"dim": dim, "metric": metric})
+	if _, err := e.db.Put(colPrefix+name, meta); err != nil {
+		return err
+	}
+	vec, err := arc.OpenVecStore(arc.VecStoreOptions{
+		Dir: e.vecDir(name), Dim: dim, M: mOf(opts), EfConstruction: efOf(opts),
+		SegSize: e.segSizeOf(opts), Seed: 1,
+	})
+	if err != nil {
+		return err
+	}
+	e.cols[name] = &collection{name: name, dim: dim, metric: metric, vec: vec}
+	return nil
+}
+
+// segSizeOf 是活跃段封盘阈值：集合级 Options > 引擎配置 > 默认 20000。
+// 集合级优先是为了让单个集合能单独调小（比如实验性集合），引擎级是运维的默认值。
+func (e *Engine) segSizeOf(o Options) int {
+	if o.VecSegSize > 0 {
+		return o.VecSegSize
+	}
+	if e.vecSegSize > 0 {
+		return e.vecSegSize
+	}
+	return 20000
+}
+
+func mOf(o Options) int {
+	if o.M > 0 {
+		return o.M
+	}
+	return 16
+}
+
+func efOf(o Options) int {
+	if o.EfConstruction > 0 {
+		return o.EfConstruction
+	}
+	return 200
+}
+
+// Collections 列出全部集合。
+func (e *Engine) Collections() []CollectionInfo {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	out := make([]CollectionInfo, 0, len(e.cols))
+	for _, c := range e.cols {
+		info := CollectionInfo{Name: c.name, Dim: c.dim, Metric: c.metric}
+		if c.vec != nil {
+			info.Count = c.vec.Count()
+			info.Segments = c.vec.Segments()
+		}
+		out = append(out, info)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+func (e *Engine) collection(name string) (*collection, error) {
+	e.mu.RLock()
+	c, ok := e.cols[name]
+	e.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("%w: collection %s not found", ErrInvalid, name)
+	}
+	return c, nil
+}
+
+func encodeVector(vec []float32, meta json.RawMessage) []byte {
+	buf := make([]byte, 0, 8+len(vec)*4+len(meta))
+	buf = binary.AppendUvarint(buf, uint64(len(vec)))
+	for _, f := range vec {
+		buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(f))
+	}
+	if len(meta) > 0 {
+		buf = append(buf, meta...)
+	}
+	return buf
+}
+
+func decodeVector(b []byte) ([]float32, json.RawMessage, error) {
+	n, sz := binary.Uvarint(b)
+	if sz <= 0 || len(b) < sz+int(n)*4 {
+		return nil, nil, fmt.Errorf("engine: corrupt vector record")
+	}
+	b = b[sz:]
+	vec := make([]float32, n)
+	for i := range vec {
+		vec[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[i*4:]))
+	}
+	var meta json.RawMessage
+	rest := b[int(n)*4:]
+	if len(rest) > 0 {
+		meta = json.RawMessage(append([]byte(nil), rest...))
+	}
+	return vec, meta, nil
+}
+
+func normalize(vec []float32) []float32 {
+	var s float64
+	for _, f := range vec {
+		s += float64(f) * float64(f)
+	}
+	if s == 0 {
+		return vec
+	}
+	inv := float32(1 / math.Sqrt(s))
+	out := make([]float32, len(vec))
+	for i, f := range vec {
+		out[i] = f * inv
+	}
+	return out
+}
+
+// UpsertVector 写入向量：记录是真相，索引是可重建的派生结构。
+func (e *Engine) UpsertVector(collection, id string, vec []float32, meta json.RawMessage) (uint64, error) {
+	if !validID(id) {
+		return 0, fmt.Errorf("%w: bad vector id", ErrInvalid)
+	}
+	c, err := e.collection(collection)
+	if err != nil {
+		return 0, err
+	}
+	if len(vec) != c.dim {
+		return 0, fmt.Errorf("%w: vector dim %d != collection dim %d", ErrInvalid, len(vec), c.dim)
+	}
+	if len(meta) > 0 && !json.Valid(meta) {
+		return 0, fmt.Errorf("%w: metadata is not valid JSON", ErrInvalid)
+	}
+	stored := vec
+	if c.metric == "cosine" {
+		stored = normalize(vec)
+	}
+	ts, err := e.db.Put(key(vecPrefix, collection, id), encodeVector(stored, meta))
+	if err != nil {
+		return ts, err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// 段式索引自己处理「替换 = 旧节点打墓碑 + 新节点入活跃段」。
+	if err := c.vec.Upsert(id, stored); err != nil {
+		return ts, err
+	}
+	e.stampLocal(key(vecPrefix, collection, id), false)
+	return ts, nil
+}
+
+// DeleteVector 删除向量记录并给索引节点打墓碑。
+func (e *Engine) DeleteVector(collection, id string) error {
+	c, err := e.collection(collection)
+	if err != nil {
+		return err
+	}
+	if _, err := e.db.Get(key(vecPrefix, collection, id)); err != nil {
+		return err // 不存在的向量返回 not found，避免客户端误以为删除成功
+	}
+	if _, err := e.db.Delete(key(vecPrefix, collection, id)); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.vec.Delete(id)
+	e.stampLocal(key(vecPrefix, collection, id), true)
+	return nil
+}
+
+// SearchVectors 返回最近的 k 条向量；ef<=0 时取 k 的 4 倍（下限 64）。
+func (e *Engine) SearchVectors(collection string, q []float32, k, ef int) ([]VectorHit, error) {
+	c, err := e.collection(collection)
+	if err != nil {
+		return nil, err
+	}
+	if len(q) != c.dim {
+		return nil, fmt.Errorf("%w: query dim %d != collection dim %d", ErrInvalid, len(q), c.dim)
+	}
+	if k <= 0 || k > 1000 {
+		return nil, fmt.Errorf("%w: k must be in 1..1000, got %d", ErrInvalid, k)
+	}
+	if ef <= 0 {
+		ef = k * 4
+		if ef < 64 {
+			ef = 64
+		}
+	}
+	query := q
+	if c.metric == "cosine" {
+		query = normalize(q)
+	}
+	ids, dists, err := c.vec.Search(query, k, ef)
+	if err != nil {
+		return nil, err
+	}
+	hits := make([]VectorHit, 0, len(ids))
+	for i, rid := range ids {
+		if rid == "" {
+			continue
+		}
+		val, err := e.db.Get(key(vecPrefix, collection, rid))
+		if err != nil {
+			continue // 记录已删但索引还没压缩掉
+		}
+		_, meta, err := decodeVector(val)
+		if err != nil {
+			continue
+		}
+		hits = append(hits, VectorHit{ID: rid, Distance: dists[i], Metadata: meta})
+	}
+	return hits, nil
+}
+
+// CompactVectors 重建一个集合的向量索引：扔掉墓碑与碎片，返回压缩后的活条目数。
+// 这是管理操作：重建期间内存峰值约等于活数据量，所以不做自动触发。
+func (e *Engine) CompactVectors(collection string) (int, error) {
+	c, err := e.collection(collection)
+	if err != nil {
+		return 0, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.vec.Compact()
+}
+
+// VectorStats 返回集合的段式索引形态（段数、活跃条目、墓碑、段文件体积）。
+func (e *Engine) VectorStats(collection string) (arc.VecStoreStats, error) {
+	c, err := e.collection(collection)
+	if err != nil {
+		return arc.VecStoreStats{}, err
+	}
+	return c.vec.Stats(), nil
+}
+
+// ---------- 索引持久化 ----------
+
+// saveIndex 把段式索引与集合元数据落盘。
+// 段文件本身在封盘时就已写盘，这里只需要把活跃段封盘、写下 id 映射。
+func (e *Engine) saveIndex(c *collection) error {
+	if c.vec == nil {
+		return nil
+	}
+	if err := c.vec.Persist(); err != nil {
+		return err
+	}
+	st := c.vec.Stats()
+	meta, _ := json.Marshal(colMeta{Dim: c.dim, Metric: c.metric, Ts: e.db.LastTs(),
+		Nodes: st.Live, Segments: st.Segments})
+	tmp := e.colMetaPath(c.name) + ".tmp"
+	if err := os.WriteFile(tmp, meta, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, e.colMetaPath(c.name))
+}
+
+// loadCollections 依次恢复集合：元数据 → 记录扫描 → 索引（有效则复用，否则重建）。
+func (e *Engine) loadCollections(opts Options) error {
+	kv, err := e.db.NewSnapshot().Scan(colPrefix, prefixEnd(colPrefix), 0)
+	if err != nil {
+		return err
+	}
+	for _, p := range kv {
+		name := strings.TrimPrefix(p.Key, colPrefix)
+		var m struct {
+			Dim    int    `json:"dim"`
+			Metric string `json:"metric"`
+		}
+		if err := json.Unmarshal(p.Value, &m); err != nil || m.Dim <= 0 {
+			return fmt.Errorf("engine: corrupt collection meta for %s", name)
+		}
+		c, err := e.restoreCollection(name, m.Dim, m.Metric, opts)
+		if err != nil {
+			return err
+		}
+		e.cols[name] = c
+	}
+	return nil
+}
+
+func (e *Engine) restoreCollection(name string, dim int, metric string, opts Options) (*collection, error) {
+	prefix := vecPrefix + name + "|"
+	kv, err := e.db.NewSnapshot().Scan(prefix, prefixEnd(prefix), 0)
+	if err != nil {
+		return nil, err
+	}
+	c := &collection{name: name, dim: dim, metric: metric}
+
+	// 打开段式索引：段文件与 ids.json 都自洽时直接复用，否则按记录重建（下面的对齐逻辑）。
+	if raw, err := os.ReadFile(e.colMetaPath(name)); err == nil {
+		var meta colMeta
+		if json.Unmarshal(raw, &meta) == nil && (meta.Dim != dim || meta.Metric != metric) {
+			// 元数据与集合声明不一致：说明目录被换过，直接重建，不猜。
+			_ = os.RemoveAll(e.vecDir(name))
+		}
+	}
+	vec, err := arc.OpenVecStore(arc.VecStoreOptions{
+		Dir: e.vecDir(name), Dim: dim, M: mOf(opts), EfConstruction: efOf(opts),
+		SegSize: e.segSizeOf(opts), Seed: 1,
+	})
+	if err != nil {
+		return nil, err
+	}
+	c.vec = vec
+
+	// 双向对齐：记录里有、索引里没有的补插；索引里有、记录已删的删掉。
+	live := make(map[string]struct{}, len(kv))
+	for _, p := range kv {
+		rid := strings.TrimPrefix(p.Key, prefix)
+		live[rid] = struct{}{}
+		if vec.Has(rid) {
+			continue
+		}
+		v, _, err := decodeVector(p.Value)
+		if err != nil {
+			return nil, fmt.Errorf("engine: corrupt vector record %s/%s", name, rid)
+		}
+		if err := vec.Upsert(rid, v); err != nil {
+			return nil, err
+		}
+	}
+	for _, rid := range vec.IDs() {
+		if _, ok := live[rid]; ok {
+			continue
+		}
+		vec.Delete(rid)
+	}
+	return c, nil
+}
+
+// ---------- API Key ----------
+
+type keyMeta struct {
+	Name    string `json:"name"`
+	Scope   string `json:"scope"`
+	Created uint64 `json:"created"`
+}
+
+const (
+	ScopeAdmin = "admin"
+	ScopeWrite = "write"
+	ScopeRead  = "read"
+)
+
+func hashToken(tok string) string {
+	sum := sha256.Sum256([]byte(tok))
+	return hex.EncodeToString(sum[:])
+}
+
+// IssueKey 生成一个 API Key，库内只保存摘要。
+func (e *Engine) IssueKey(name, scope string) (string, error) {
+	if scope == "" {
+		scope = ScopeAdmin
+	}
+	if scope != ScopeAdmin && scope != ScopeWrite && scope != ScopeRead {
+		return "", fmt.Errorf("%w: bad scope", ErrInvalid)
+	}
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	tok := hex.EncodeToString(raw)
+	meta, _ := json.Marshal(keyMeta{Name: name, Scope: scope, Created: e.db.LastTs()})
+	if _, err := e.db.Put(authPrefix+hashToken(tok), meta); err != nil {
+		return "", err
+	}
+	return tok, nil
+}
+
+// Authorize 校验明文 Key，返回作用域。
+func (e *Engine) Authorize(tok string) (string, bool) {
+	if tok == "" {
+		return "", false
+	}
+	val, err := e.db.Get(authPrefix + hashToken(tok))
+	if err != nil {
+		return "", false
+	}
+	var m keyMeta
+	if json.Unmarshal(val, &m) != nil {
+		return "", false
+	}
+	return m.Scope, true
+}
+
+// KeyCount 返回已签发的 Key 数量。
+func (e *Engine) KeyCount() (int, error) {
+	kv, err := e.db.NewSnapshot().Scan(authPrefix, prefixEnd(authPrefix), 0)
+	return len(kv), err
+}

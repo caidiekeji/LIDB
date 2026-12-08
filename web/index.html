@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LIDB 管理台</title>
+  <link rel="stylesheet" href="assets/app.css">
+</head>
+<body>
+  <div class="shell">
+    <aside class="side">
+      <div class="brand">LIDB</div>
+      <nav class="nav" id="nav">
+        <a href="#/overview" data-route="overview">概览</a>
+        <a href="#/records" data-route="records">文档</a>
+        <a href="#/vectors" data-route="vectors">向量</a>
+        <a href="#/keys" data-route="keys">密钥</a>
+        <a href="#/api" data-route="api">接口</a>
+      </nav>
+      <p class="side-note muted">自研 LSM 引擎<br>+ HNSW 向量索引</p>
+    </aside>
+    <main class="content">
+      <div class="auth-bar" id="auth-bar"></div>
+      <div id="content"></div>
+    </main>
+  </div>
+  <script src="assets/app.js"></script>
+</body>
+</html>

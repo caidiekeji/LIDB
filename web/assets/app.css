@@ -1,0 +1,216 @@
+/* 决策指纹：D1=3 D2=2 D3=2 D4=1 · 任务=新建 · 证据=T0:品类惯例 · 性格=排版驱动监控台 · 规模=多页 · 锚点=对齐 */
+
+:root {
+  /* Primitive */
+  --prim-bg: #f7f8fa;
+  --prim-surface: #ffffff;
+  --prim-text: #1c2128;
+  --prim-muted: #5a6472;
+  --prim-border: #e3e8ee;
+  --prim-primary: #2563eb;
+  --prim-primary-text: #ffffff;
+  --prim-danger: #d12d2d;
+  --prim-ok: #1a7f4b;
+
+  /* Semantic */
+  --color-bg: var(--prim-bg);
+  --color-surface: var(--prim-surface);
+  --color-text: var(--prim-text);
+  --color-text-muted: var(--prim-muted);
+  --color-border: var(--prim-border);
+  --color-primary: var(--prim-primary);
+  --color-primary-text: var(--prim-primary-text);
+  --color-danger: var(--prim-danger);
+  --color-ok: var(--prim-ok);
+
+  /* Space */
+  --space-4: 4px;
+  --space-8: 8px;
+  --space-12: 12px;
+  --space-16: 16px;
+  --space-24: 24px;
+  --space-32: 32px;
+
+  /* Radius */
+  --radius-4: 4px;
+  --radius-8: 8px;
+
+  /* Type */
+  --font-12: 12px;
+  --font-13: 13px;
+  --font-15: 15px;
+  --font-18: 18px;
+  --font-24: 24px;
+
+  /* Z */
+  --z-base: 0;
+  --z-sticky: 500;
+
+  /* Motion */
+  --dur-150: 150ms;
+  --ease-standard: standard;
+}
+
+[data-theme="dark"] {
+  --prim-bg: #0f1317;
+  --prim-surface: #161b21;
+  --prim-text: #e6ebf0;
+  --prim-muted: #93a0ad;
+  --prim-border: #262e37;
+  --prim-primary: #4f8cf7;
+  --prim-primary-text: #0b1220;
+  --prim-danger: #f26060;
+  --prim-ok: #52c08a;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-size: var(--font-13);
+  line-height: 1.7;
+}
+
+a { color: var(--color-primary); text-decoration: none; }
+
+/* 布局：侧栏 + 内容，留白优先 */
+.shell { display: flex; min-height: 100vh; }
+
+.side {
+  width: 220px;
+  flex: 0 0 220px;
+  border-right: 1px solid var(--color-border);
+  padding: var(--space-24) var(--space-16);
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  z-index: var(--z-sticky);
+}
+
+.brand { font-size: var(--font-18); font-weight: 600; margin-bottom: var(--space-24); }
+
+.nav { display: flex; flex-direction: column; gap: var(--space-4); }
+.nav a {
+  color: var(--color-text-muted);
+  padding: var(--space-8) var(--space-12);
+  border-radius: var(--radius-4);
+}
+.nav a.active, .nav a:hover { color: var(--color-text); background: var(--color-surface); }
+
+.content { flex: 1; padding: var(--space-32) var(--space-32) var(--space-32) var(--space-32); max-width: 1080px; }
+
+.page-title { font-size: var(--font-24); font-weight: 600; margin: 0 0 var(--space-8); }
+.page-sub { color: var(--color-text-muted); margin: 0 0 var(--space-32); }
+
+/* 区块：少卡片，用间距与分隔线 */
+.section { margin-bottom: var(--space-32); }
+.section-head { margin: 0 0 var(--space-16); }
+.section-head h2 { font-size: var(--font-15); margin: 0 0 var(--space-4); }
+
+.row { display: flex; gap: var(--space-16); flex-wrap: wrap; align-items: center; }
+
+/* 表单 */
+.auth-bar input { max-width: 320px; }
+.side-note { margin: var(--space-24) 0 0; font-size: var(--font-12); line-height: 1.6; }
+
+label { display: block; font-size: var(--font-12); color: var(--color-text-muted); margin-bottom: var(--space-4); }
+input, textarea, select {
+  width: 100%;
+  padding: var(--space-8) var(--space-12);
+  background: var(--color-surface);
+  color: var(--color-text);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-4);
+  font-size: var(--font-13);
+  font-family: inherit;
+}
+textarea { resize: vertical; }
+.field { margin-bottom: var(--space-16); }
+
+button, .btn {
+  padding: var(--space-8) var(--space-16);
+  background: var(--color-primary);
+  color: var(--color-primary-text);
+  border: none;
+  border-radius: var(--radius-4);
+  font-size: var(--font-13);
+  cursor: pointer;
+}
+button.ghost {
+  background: transparent;
+  color: var(--color-primary);
+  border: 1px solid var(--color-border);
+}
+button.danger { background: transparent; color: var(--color-danger); border: 1px solid var(--color-border); }
+
+/* 表格：分隔线，无卡片 */
+table { width: 100%; border-collapse: collapse; }
+th, td {
+  text-align: left;
+  padding: var(--space-8) var(--space-12);
+  border-bottom: 1px solid var(--color-border);
+  vertical-align: top;
+}
+th { color: var(--color-text-muted); font-weight: 500; font-size: var(--font-12); }
+
+.muted { color: var(--color-text-muted); }
+.stat-num { font-size: var(--font-24); }
+.input-narrow { max-width: 200px; }
+.mono { font-family: ui-monospace, monospace; font-size: var(--font-12); }
+.pill { display: inline-block; padding: var(--space-4) var(--space-8); border: 1px solid var(--color-border); border-radius: 999px; font-size: var(--font-12); }
+.mt-16 { margin-top: var(--space-16); }
+.mt-24 { margin-top: var(--space-24); }
+
+/* 登录态横幅 */
+.auth-bar {
+  display: flex;
+  gap: var(--space-12);
+  align-items: center;
+  padding-bottom: var(--space-16);
+  margin-bottom: var(--space-24);
+  border-bottom: 1px solid var(--color-border);
+}
+.auth-bar label { margin-bottom: 0; }
+
+@media (max-width: 1023px) {
+  .shell { flex-direction: column; }
+  .side { width: auto; height: auto; position: static; border-right: none; border-bottom: 1px solid var(--color-border); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; animation: none !important; }
+}
+
+/* 提示条 */
+.notice {
+  margin-bottom: var(--space-24);
+  padding: var(--space-8) var(--space-12);
+  border-left: 2px solid var(--color-primary);
+  color: var(--color-text);
+}
+.notice.error { border-left-color: var(--color-danger); color: var(--color-danger); }
+.notice.ok { border-left-color: var(--color-ok); }
+
+/* 键值列表：靠间距与分隔线，不用卡片 */
+.kv-row {
+  display: flex;
+  gap: var(--space-16);
+  padding: var(--space-8) 0;
+  border-bottom: 1px solid var(--color-border);
+}
+.kv-key { flex: 0 0 160px; color: var(--color-text-muted); }
+.kv-val { flex: 1; word-break: break-all; }
+
+pre {
+  margin: 0;
+  padding: var(--space-12);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-4);
+  overflow-x: auto;
+  line-height: 1.6;
+}
+select { width: auto; }

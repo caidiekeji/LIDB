@@ -1,0 +1,444 @@
+# LIDB 使用指南（Linux / Windows / macOS）
+
+一个二进制、一个数据目录、一个 HTTP 端口。没有外部依赖，不需要装驱动，也不需要数据库客户端。
+
+- Linux / macOS：单个可执行文件，前台或 systemd 常驻；
+- Windows：`lidb.exe`，前台窗口或注册成服务；
+- 数据目录可以随手拷走（冷备），但**同一个目录同一时刻只允许一个进程打开**。
+
+---
+
+## 1. 一分钟跑起来
+
+### Linux / macOS
+
+```bash
+tar -xzf lidb-0.9.0-linux-amd64.tar.gz
+cd lidb-0.9.0-linux-amd64
+./lidb -addr :9712 -dir ./data -web ./web
+```
+
+### Windows（PowerShell）
+
+```powershell
+Expand-Archive lidb-0.9.0-windows-amd64.zip -DestinationPath .
+cd lidb-0.9.0-windows-amd64
+.\lidb.exe -addr :9712 -dir .\data -web .\web
+```
+
+首次启动，日志里会打印一把 **admin Key**，只显示这一次：
+
+```
+bootstrap API key (shown once): 08f821eb1bb34fcaa98e937d0af44e38
+```
+
+浏览器打开 <http://localhost:9712>，把 Key 粘进顶部输入框即可用管理台（概览 / 文档 / 向量 / 密钥 / 接口）。
+
+> Key 存在数据目录里（只存摘要），**丢了不会重新打印**。所以第一次启动就把日志留好；
+> 真丢了就用 `lidbctl` 之外的办法没戏——直接把 `data` 目录里的鉴权键删掉会连数据一起失去意义，
+> 正确做法是提前把 Key 存进密钥管理或环境变量。
+
+### 写入与查询
+
+Linux / macOS：
+
+```bash
+export KEY=<bootstrap key>
+
+curl -X PUT localhost:9712/v2/tables/docs/records/d1 \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"title":"hello","tag":"rag"}'
+
+curl "localhost:9712/v2/tables/docs/records?field=tag&value=rag" \
+  -H "Authorization: Bearer $KEY"
+```
+
+Windows PowerShell（`curl` 是 `Invoke-WebRequest` 的别名，参数完全不同，用下面这种写法）：
+
+```powershell
+$KEY = "<bootstrap key>"
+$h = @{ Authorization = "Bearer $KEY"; "Content-Type" = "application/json" }
+
+Invoke-RestMethod -Method Put -Uri http://localhost:9712/v2/tables/docs/records/d1 `
+  -Headers $h -Body '{"title":"hello","tag":"rag"}'
+
+Invoke-RestMethod -Uri "http://localhost:9712/v2/tables/docs/records?field=tag&value=rag" `
+  -Headers $h
+```
+
+Windows 的 `curl.exe`（Win10 1803+ 自带）可以直接用 bash 那两条命令，把 `localhost:9712` 换成
+`http://localhost:9712`、`$KEY` 换成 PowerShell 变量 `$env:KEY` 即可。老系统没有 `curl.exe` 时，
+用上面的 `Invoke-RestMethod` 写法。
+
+### 原子批写
+
+`POST /v2/tables/{table}/batch` 的每条操作必须写明是 `put` 还是 `delete`
+（两个都给、或都不给都会被 400 拒绝，这是故意的：不猜你的意图）。
+
+```json
+{
+  "ops": [
+    {"put": {"id": "o1", "doc": {"amount": 100}}},
+    {"put": {"id": "o2", "doc": {"amount": 60}, "ttl": 3600}},
+    {"delete": {"id": "o3"}}
+  ],
+  "if": [{"id": "o1", "ts": 0}],
+  "idem": "retry-token-1"
+}
+```
+
+PowerShell 里拼这个 body 要够深度，否则嵌套被拍平成字符串：
+
+```powershell
+$body = @{
+  ops  = @(
+    @{ put = @{ id = "o1"; doc = @{ amount = 100 } } }
+    @{ put = @{ id = "o2"; doc = @{ amount = 60 }; ttl = 3600 } }
+  )
+  idem = "retry-token-1"
+} | ConvertTo-Json -Depth 6 -Compress
+
+Invoke-RestMethod -Method Post -Uri http://localhost:9712/v2/tables/orders/batch `
+  -Headers $h -Body $body
+```
+
+---
+
+## 2. 启动参数
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `-addr` | `:9712` | 唯一对外端口：管理台 + JSON API + SQL 通道都在上面 |
+| `-dir` | `data/lidb` | 数据目录（旧版本用 `data/arcdb`，升级时用 `-dir` 指过去即可） |（Windows 写 `.\data` 或 `D:\LIDB\data`） |
+| `-web` | `web` | 管理台静态目录；传空串 `""` 只开接口 |
+| `-shards` | `1` | 分片数；目录里已有分片清单时以清单为准 |
+| `-block-cache-mb` | `64` | 每片块缓存 |
+| `-compact-mbps` | `0` | 每片压实限速（MiB/s），0 不限 |
+| `-ttl-sweep` | `30s` | 过期记录清理周期，0 关闭 |
+| `-vec-seg-size` | `20000` | 向量索引每段条数，越小越省内存、检索多归并几段 |
+| `-node` | 空 | 集群节点 ID；空 = 单机（不选举、不加写栅栏） |
+| `-peers` | 空 | 其它节点 `id=url`，逗号分隔 |
+| `-cluster-token` | 空 | 集群端点共享密钥，配了 `-peers` 就必须给 |
+| `-election-timeout` | `2s` | 多久没心跳开始竞选 |
+| `-heartbeat-interval` | `300ms` | 主发心跳的间隔 |
+| `-sql` | 开 | 在主端口上开 `POST /v2/sql` |
+| `-migrate` | — | 把旧名系统表搬成 `__lidb_schema` 后退出（不监听端口，用于更名前的老目录） |
+| `-version` | — | 打印版本与平台后退出 |
+
+**端口固定 9712**：管理台、JSON API、SQL 通道都走它。1024 以上的端口不需要 root。
+真要改，只改 `-addr` 一处，再同步 systemd / `sc.exe`、防火墙、调用方 base URL。
+
+环境变量同名可用：`ADDR`、`LIDB_DIR`、`LIDB_WEB`、`LIDB_SHARDS`、`LIDB_NODE`、`LIDB_PEERS`、
+`LIDB_CLUSTER_TOKEN`、`LIDB_SQL`、
+`LIDB_FSYNC=1`（每次提交都 fsync）。
+
+`LIDB_FSYNC=1` 是唯一需要认真考虑的开关：默认是组提交的异步 fsync（掉电可能丢最后几十毫秒），
+打开后每次提交都落盘，写入吞吐会明显下降。**钱相关的数据打开它。**
+
+---
+
+### 跑 SQL（自家通道，不需要任何驱动）
+
+SQL 落在自研引擎上：表 = 文档表，列 = JSON 顶层字段，主键是 `id`。对外只有一条通道——
+`POST /v2/sql`，鉴权用同一把 API Key（read / write / admin）。
+
+```bash
+# 交互式终端：\dt 列表、\d users 看结构、\q 退出
+./lidbctl sql -addr http://127.0.0.1:9712 -key $KEY
+
+# 一条语句（给脚本/CI 用）
+./lidbctl sql -key $KEY -c "SELECT id, name FROM users ORDER BY id"
+
+# 整段脚本走管道，按分号切开逐条执行，出错即停
+echo "CREATE TABLE t (id TEXT PRIMARY KEY, n INT); INSERT INTO t VALUES ('a',1);" | ./lidbctl sql -key $KEY
+```
+
+```powershell
+# Windows 一样
+.\lidbctl.exe sql -key $KEY -c "SHOW TABLES"
+```
+
+任何能发 HTTP 的语言都能直接跑，不用装驱动：
+
+```bash
+curl -s -X POST http://127.0.0.1:9712/v2/sql \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"sql":"SELECT COUNT(*) FROM users"}'
+# {"columns":["count"],"rows":[[3]],"tag":"SELECT 1","affected":0}
+```
+
+能用的语句：`CREATE TABLE`（`PRIMARY KEY`、`int/float/bool/text/json`）、`DROP TABLE`、
+`CREATE [UNIQUE] INDEX`（单列）、`INSERT`、`UPDATE`、`DELETE`、`SELECT`（`WHERE` / `ORDER BY` / `LIMIT` /
+`OFFSET` / `DISTINCT` / `GROUP BY` / `COUNT·SUM·AVG·MIN·MAX` / `LIKE` / `IN` / `BETWEEN` / `IS [NOT] NULL`）、
+`SHOW TABLES`、`DESCRIBE t`。参数化用 `$1…$n`，值放 `params` 数组。
+
+不支持的会直接报错，不会静默返回错结果：`JOIN`、`HAVING`、子查询、窗口函数、`COUNT(DISTINCT …)`、多列索引；
+`UPDATE` / `DELETE` 不带 `WHERE` 也会被拒绝。
+
+**三件必须知道的事**：
+
+1. 一次请求一条语句、一个事务——跨请求事务不支持；要多语句原子性用文档批写 `/v2/tables/{t}/batch`；
+2. 通道没有 TLS，Key 是明文过网的：对外请放内网、加反向代理或套隧道；
+3. `ORDER BY` 的 NULL 恒排最后；DDL 在事务里隐式提交且不回滚；跨表事务不是全局原子。
+
+---
+
+## 3. 从旧版（ARCDB）升级
+
+0.10.2 起系统表从 `__arcdb_schema` 改名 `__lidb_schema`。老目录直接启也能读（读路径兜底），
+但建议先跑一次迁移把它搬正，之后就不依赖兜底逻辑：
+
+```bash
+./lidb -migrate -dir /var/lib/lidb      # 幂等：第二次跑会显示 0/1
+```
+
+迁移只改系统表的名字，不动记录；跑完正常起服务，`lidbctl sql -key K -c "SHOW TABLES"` 能看到原来的表。
+
+---
+
+## 3. 常驻运行
+
+### Linux：systemd
+
+```ini
+# /etc/systemd/system/lidb.service
+[Unit]
+Description=LIDB
+After=network.target
+
+[Service]
+Type=simple
+User=LIDB
+ExecStart=/opt/lidb/lidb -addr 127.0.0.1:9712 -dir /var/lib/lidb -web /opt/lidb/web
+Restart=on-failure
+RestartSec=3
+# 正常停止会走优雅停机：先关监听、再把 WAL 刷完
+KillSignal=SIGTERM
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload && sudo systemctl enable --now LIDB
+journalctl -u LIDB -f          # 看日志（含首次启动的 bootstrap key）
+```
+
+### Windows：注册成服务
+
+两种办法，选一个：
+
+1. **sc.exe（系统自带）** —— `sc` 不能直接拉起普通控制台程序，需要一层包装：
+
+   ```powershell
+   sc.exe create LIDB binPath= "C:\LIDB\lidb.exe -addr :9712 -dir C:\LIDB\data -web C:\LIDB\web" start= auto
+   sc.exe start LIDB
+   sc.exe query LIDB
+   ```
+
+   注意 `binPath=` 后面必须有一个空格。这样起的进程在停止时是被强制终止的，
+   重启后靠 WAL 恢复（LIDB 的崩溃恢复就是走这条路，数据不会坏，但最后几十毫秒的未刷盘写会丢）。
+
+2. **NSSM**（推荐，能发 Ctrl+C，走优雅停机）：
+
+   ```powershell
+   nssm install LIDB C:\LIDB\lidb.exe
+   nssm set LIDB AppParameters "-addr :9712 -dir C:\LIDB\data -web C:\LIDB\web"
+   nssm set LIDB AppDirectory C:\LIDB
+   nssm set LIDB Start SERVICE_AUTO_START
+   nssm start LIDB
+   ```
+
+   在 NSSM 的 `Shutdown` 页把 `Ctrl+C` 勾上，停服务时就会优雅停机。
+
+### 前台调试
+
+```bash
+./lidb -addr 127.0.0.1:8081 -dir /tmp/lidb-test -web ""   # Linux
+.\lidb.exe -addr 127.0.0.1:8081 -dir .\tmp-test -web ""     # Windows
+```
+
+`-web ""` 只开接口，适合自动化测试。`Ctrl+C` 停止（两个平台都一样）。
+
+---
+
+## 4. 数据放在哪、怎么备份
+
+```
+data/
+├── MANIFEST          当前 SST 文件清单（每次刷盘/压实后原子替换）
+├── wal/              预写日志（崩溃恢复靠它）
+├── *.sst             不可变数据文件
+└── idx/<collection>.vec/
+    ├── seg-000000.vseg   已封盘的向量段（只读）
+    ├── seg-000000.tomb   该段的删除标记
+    └── ids.json          段内 id → 全局 id 映射
+```
+
+分片模式则是 `data/shard-00/`、`data/shard-01/`…，每个分片一套上面的结构，
+外加一个 `SHARDS` 清单（N 的唯一真相）。
+
+**冷备**：停服务 → 整目录拷走 → 起服务。Windows 用 `robocopy` 或直接复制文件夹都行。
+
+```bash
+# Linux：停机备份 + 打时间戳
+systemctl stop LIDB && tar -czf lidb-$(date +%F).tar.gz -C /var/lib LIDB && systemctl start LIDB
+```
+
+```powershell
+# Windows
+Stop-Service LIDB
+Compress-Archive -Path C:\LIDB\data -DestinationPath C:\backup\lidb-$(Get-Date -Format yyyyMMdd).zip
+Start-Service LIDB
+```
+
+**不要热备**。现在没有在线快照（这是已知缺口，写在 COMPARISON.md 里），拷正在写的 WAL 只会得到坏备份。
+
+**升级**：停服务 → 换新二进制 → 起服务。数据格式向后兼容；反过来的降级不保证。
+
+---
+
+## 5. 分片与集群
+
+### 分片（单机多核提速）
+
+```bash
+./lidb -addr :9712 -dir ./data -shards 4
+```
+
+之后改分片数不需要重灌（服务必须先停）：
+
+```bash
+./lidbctl reshard -dir ./data -shards 8     # 4 → 8，逐片核对条数
+./lidb -addr :9712 -dir ./data             # 不传 -shards，自动跟随清单
+```
+
+`lidbctl` 另外两个子命令（都要停服务）：
+
+```bash
+./lidbctl tables  -dir ./data                       # 每张表多少条、各类键数量
+./lidbctl verify  -dir ./data -table orders         # 只读比对记录与索引
+./lidbctl verify  -dir ./data -table orders -fix    # 顺手修掉
+```
+
+### 集群（自动选主）
+
+三台机器，各自一条命令，`-peers` 里排除自己：
+
+```bash
+# n1
+./lidb -addr :9712 -dir /data/n1 -node n1 -cluster-token s3cret \
+  -peers "n2=http://10.0.0.2:9712,n3=http://10.0.0.3:9712" -web ""
+```
+
+```powershell
+# Windows 节点
+.\lidb.exe -addr :9712 -dir D:\n1 -node n1 -cluster-token s3cret `
+  -peers "n2=http://10.0.0.2:9712,n3=http://10.0.0.3:9712" -web ""
+```
+
+看谁在主：
+
+```bash
+curl -H 'X-Arc-Cluster-Token: s3cret' localhost:9712/v2/cluster/status
+```
+
+只有主能写，写从节点会得到 `409 not_leader` 与响应头 `X-Arc-Leader`。
+数据复制走 `/v2/changes` 拉取或 `/v2/merge` 推送两条旁路（不是日志复制），
+冲突按 `(ts, origin)` LWW 合并。**「哪个节点是主」不保证永远一致，写之前要么问状态、要么按 409 改道。**
+
+### 只读副本
+
+```bash
+./replica -upstream http://10.0.0.1:9712 -key <read key> -dir /data/replica -interval 2s
+./replica -upstream http://10.0.0.1:9712 -key <read key> -dir /data/replica -once   # 一次性追平
+```
+
+---
+
+## 6. 两个平台的差异（必须知道的）
+
+| 项 | Linux / macOS | Windows |
+|---|---|---|
+| 向量段文件读取 | `mmap`，页可被内核回收 | **一次性读入 Go 堆**（`mmap_other.go` 的退化实现） |
+| 段式索引省内存的效果 | 成立：堆不随段数据增长 | **不成立**：段数据在堆上，等于回到「全内存」 |
+| 停止信号 | `SIGINT` / `SIGTERM`，走优雅停机 | 前台 `Ctrl+C` 走优雅停机；`sc stop` 是强杀（靠 WAL 恢复，见下） |
+| 删除正在使用的文件 | 允许（unlink 后句柄仍有效） | 不允许；代码里统一「先 close 再 remove」 |
+| 路径 | `/var/lib/lidb` | `D:\LIDB\data`，建议**不要**放 OneDrive/网络盘 |
+| 防火墙 | `ufw allow 9712` | 首次启动会弹「允许访问」；只本机用就绑 `127.0.0.1:9712` |
+| 杀毒软件 | — | 实时扫描会拖慢写入，建议把数据目录加入排除项 |
+
+如果你在 Windows 上跑**大向量集合**（几十万条以上），段式存储省内存的好处拿不到，
+此时应该靠 `-shards` 分摊、或者把向量服务放在 Linux 上。这条是平台限制，不是配置问题。
+
+### 强杀之后的向量索引：会重建，不会累积
+
+Windows 的 `sc stop` 等价于 `TerminateProcess`，进程不会走 `Close`，段索引目录里可能是
+「段文件已落盘、`ids.json` 还是旧的」这种半截状态。`ids.json` 是段内全局号到业务 id 的
+唯一映射，对不上就没法用，所以启动时遇到这种情况会**丢弃全部段文件**，再按 LSM 里的向量
+记录重建索引（`ids.json` 完整则直接 mmap 复用，不重建）。
+
+这个行为在 0.9.0 里是修过的：早期版本只丢映射、留着段，结果是每次强杀重启都多留几段，
+段数只增不减、检索越来越慢。现在重启多少次段数都稳定，只是第一次启动要多花一次重建的时间
+（重建是顺序扫一遍该集合的向量记录，几十万条量级在秒级）。
+
+同一份数据、同一个脚本（30 条向量、段大小 12、连续强杀重启三次）的对照结果：
+
+| 版本 | 重启 1 次 | 2 次 | 3 次 |
+|---|---|---|---|
+| 修复前 | 4 段 | 6 段 | 8 段 |
+| 修复后 | 2 段 | 2 段 | 2 段 |
+
+### 实测过的组合
+
+| 平台 | 包 | 验证内容 |
+|---|---|---|
+| linux/amd64 | `lidb-0.9.0-linux-amd64.tar.gz` | 单测 + `-race` + e2e 113 项、分片、集群选主、副本同步 |
+| windows/amd64 | `lidb-0.9.0-windows-amd64.zip` | 真机 19 项全链路：写读 / CAS / 批写幂等 / 索引校验 / TTL / 向量多段检索 / compact / 强杀恢复 / 冷备换目录启动 |
+| linux/arm64、windows/arm64、darwin/amd64、darwin/arm64 | 同名包 | 仅交叉编译通过（纯 Go 无 cgo），未做真机验证 |
+
+需要上 ARM 或 macOS 生产环境时，先按这个顺序自检一遍再上：起服务 →
+`POST /v2/tables/t/put` → `GET /v2/tables/t/keys` → `GET /v2/healthz`，三处通即基本可用。
+
+---
+
+## 7. 常见问题
+
+**端口被占用**：`listen tcp :9712: bind: ...` —— 换 `-addr :8081`，或找出占用者
+（Linux `ss -lntp | grep 9712`；Windows `Get-NetTCPConnection -LocalPort 9712`）。
+
+**`bind: permission denied`（Linux）**：1024 以下端口需要 root 或 `setcap`，直接用 9712 就好。
+
+**401 unauthorized**：Key 不对或没带 `Authorization: Bearer`。Key 只在首次启动打印一次。
+
+**409 not_leader**：这是集群模式，你打到了从节点。看响应头 `X-Arc-Leader`，或直接读主。
+
+**`sharded mode: N shards` 和预期不符**：目录里有 `SHARDS` 清单，以清单为准；要改就停服务跑 `lidbctl reshard`。
+
+**重启后数据像是回退了**：检查是不是两个进程同时打开了同一个目录（LSM 单进程独占），
+或者备份的是正在写的目录。
+
+**Windows 上删不掉数据目录**：确认 LIDB 已退出（`Get-Process LIDB`），段文件是先 close 再 remove 的，
+只要有句柄残留就是进程没退干净。
+
+---
+
+## 8. 从源码构建
+
+```bash
+go build ./...                                   # 本机
+./scripts/release.sh                             # 六个平台交叉编译到 dist/（纯 Go，无需 cgo）
+VERSION=1.0.0 ./scripts/release.sh               # 指定版本号
+```
+
+在 Windows 上构建：
+
+```powershell
+go build -o lidb.exe .\cmd\LIDB
+go build -o lidbctl.exe .\cmd\lidbctl
+go build -o replica.exe .\cmd\replica
+```
+
+要求 Go **1.26+**（`go.mod` 里写的是 `go 1.26.0`）。`LIDB` / `lidbctl` / `replica` 三个二进制
+**零第三方依赖**：`go.mod` 里没有任何 `require`，`go list -deps ./cmd/lidb` 里没有外部模块。

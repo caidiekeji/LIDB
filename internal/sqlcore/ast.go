@@ -1,0 +1,184 @@
+package sqlcore
+
+// 语法树。保持最小：只有这个子集真正支持的东西才有节点。
+type (
+	// Stmt 是任何一条语句：DDL / DML / SELECT / 事务控制。
+	Stmt interface{ stmt() }
+
+	CreateTableStmt struct {
+		Name    string
+		IfNotEx map[string]ColDef // 按列名索引，保持声明顺序用 Cols
+		Cols    []ColDef
+		Primary string
+	}
+	DropTableStmt struct {
+		Name     string
+		IfExists bool
+	}
+	CreateIndexStmt struct {
+		Name  string
+		Table string
+		Cols  []string
+	}
+	InsertStmt struct {
+		Table string
+		Cols  []string // 为空表示按表结构全部列
+		Rows  [][]Expr
+	}
+	UpdateStmt struct {
+		Table string
+		Sets  []Assign
+		Where Expr
+	}
+	DeleteStmt struct {
+		Table string
+		Where Expr
+	}
+	SelectStmt struct {
+		Distinct bool
+		Items    []SelectItem
+		Table    string
+		Where    Expr
+		GroupBy  []string
+		OrderBy  []OrderKey
+		Limit    int // -1 表示未指定
+		Offset   int
+	}
+	BeginStmt    struct{}
+	CommitStmt   struct{}
+	RollbackStmt struct{}
+
+	// 下面几条不改变数据：SET/SHOW/DISCARD 这类客户端初始化语句一律返回成功，
+	// 报「不支持」只会让调用方在上手第一步就卡住。
+	SetStmt  struct{ Text string } // SET / RESET，整条原文留着，日志里好查
+	ShowStmt struct{ Name string }
+	// DescribeStmt 对应 DESCRIBE t / DESC t / SHOW COLUMNS FROM t：看表结构。
+	DescribeStmt struct{ Table string }
+	NoopStmt     struct{ Tag string }
+)
+
+type ColDef struct {
+	Name string
+	Type string // 归一化后的类型名：int / float / text / bool / json
+}
+
+type Assign struct {
+	Col  string
+	Expr Expr
+}
+
+type SelectItem struct {
+	Expr  Expr
+	Alias string
+	Star  bool // SELECT *
+}
+
+type OrderKey struct {
+	Col  string
+	Desc bool
+}
+
+func (*CreateTableStmt) stmt() {}
+func (*DropTableStmt) stmt()   {}
+func (*CreateIndexStmt) stmt() {}
+func (*InsertStmt) stmt()      {}
+func (*UpdateStmt) stmt()      {}
+func (*DeleteStmt) stmt()      {}
+func (*SelectStmt) stmt()      {}
+func (*BeginStmt) stmt()       {}
+func (*CommitStmt) stmt()      {}
+func (*RollbackStmt) stmt()    {}
+func (*SetStmt) stmt()         {}
+func (*ShowStmt) stmt()        {}
+func (*DescribeStmt) stmt()    {}
+func (*NoopStmt) stmt()        {}
+
+// 表达式
+type (
+	Expr interface{ expr() }
+
+	LitExpr   struct{ V Value }
+	ParamExpr struct{ N int } // $n 用 1 起编号；? 由解析器按出现顺序编号
+	ColExpr   struct{ Name string }
+	UnaryExpr struct {
+		Op string // "-" 或 "NOT"
+		X  Expr
+	}
+	BinaryExpr struct {
+		Op   string // = <> < <= > >= + - * / % AND OR LIKE
+		L, R Expr
+	}
+	InExpr struct {
+		X    Expr
+		List []Expr
+		Not  bool
+	}
+	BetweenExpr struct {
+		X, Lo, Hi Expr
+		Not       bool
+	}
+	IsNullExpr struct {
+		X   Expr
+		Not bool
+	}
+	FuncExpr struct {
+		Name   string // count / sum / avg / min / max，或 Scalar 为真时的内置标量函数
+		Arg    Expr   // COUNT(*) 时为 nil
+		Star   bool
+		Scalar bool // 标量函数（version/now/current_schema 等）
+	}
+)
+
+func (*LitExpr) expr()     {}
+func (*ParamExpr) expr()   {}
+func (*ColExpr) expr()     {}
+func (*UnaryExpr) expr()   {}
+func (*BinaryExpr) expr()  {}
+func (*InExpr) expr()      {}
+func (*BetweenExpr) expr() {}
+func (*IsNullExpr) expr()  {}
+func (*FuncExpr) expr()    {}
+
+// AggName 判断函数名是否是聚合函数，解析阶段用它校验位置是否合法。
+func AggName(name string) bool {
+	switch name {
+	case "count", "sum", "avg", "min", "max":
+		return true
+	}
+	return false
+}
+
+// ScalarFuncs 是内置标量函数白名单。客户端（psql、ORM、监控探针）连接后会调这几个，
+// 只实现真能如实回答的，其余一律报「不支持」，不返回编造的值。
+var ScalarFuncs = map[string]bool{
+	"version":          true,
+	"now":              true,
+	"current_schema":   true,
+	"current_database": true,
+}
+
+// HasAgg 递归判断表达式里是否含聚合函数（标量函数不算）。
+func HasAgg(e Expr) bool {
+	switch x := e.(type) {
+	case *FuncExpr:
+		return !x.Scalar
+	case *UnaryExpr:
+		return HasAgg(x.X)
+	case *BinaryExpr:
+		return HasAgg(x.L) || HasAgg(x.R)
+	case *InExpr:
+		if HasAgg(x.X) {
+			return true
+		}
+		for _, it := range x.List {
+			if HasAgg(it) {
+				return true
+			}
+		}
+	case *BetweenExpr:
+		return HasAgg(x.X) || HasAgg(x.Lo) || HasAgg(x.Hi)
+	case *IsNullExpr:
+		return HasAgg(x.X)
+	}
+	return false
+}
