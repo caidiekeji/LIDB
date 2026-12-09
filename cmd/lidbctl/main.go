@@ -77,6 +77,8 @@ func main() {
 		os.Exit(runSnapshotVerify(args))
 	case "check":
 		os.Exit(runCheck(args))
+	case "witness":
+		os.Exit(runWitness(args))
 	case "version", "-version", "--version":
 		fmt.Printf("LIDB ctl %s %s/%s (%s)\n", version(), runtime.GOOS, runtime.GOARCH, runtime.Version())
 	case "-h", "--help", "help":
@@ -104,6 +106,7 @@ func usage() {
   lidbctl promote -dir DIR                把曾从属别处的目录提升为主库（先确认老主已停）
   lidbctl snapshot-verify -from SNAP              实证「这份备份真能恢复」：还原到临时目录、打开、核对序号
   lidbctl check -dir DIR [-enc-key-file F]        结构体检：层内不重叠、SST 可读、清单与层结构一致
+  lidbctl witness -addr :9777 -token T [-state F] 租约仲裁者（独立进程，自动故障切换的第三票）
 `)
 	os.Exit(2)
 }

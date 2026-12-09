@@ -951,6 +951,70 @@ curl -H 'X-Arc-Repl-Token: <repl secret>' localhost:9712/v2/repl/status
 `head_ts` 也是它）；同时从库把 409 当瞬时错位重试，**持续超过 30s** 才判定为真的领先并退出。
 读快照与快照边界不变，仍是内存表+SST 都有的边界。判定依据见 `DECISIONS.md` ADR-055。
 
+### 自动故障切换（`-witness` / `-auto-promote`，0.23.0 起）
+
+人工 `lidbctl promote` 的问题不是难，而是**RTO 等于人的反应时间**。0.23.0 起把这件事交给租约仲裁：
+多一个只回答「谁是主库」的独立进程，主库必须持租约才能接受写，从库在满足三个条件时自己接班。
+
+```bash
+# 第三票：独立进程，不碰数据路径（宕机只会让主库转只读，不会丢数据）
+./lidbctl witness -addr 127.0.0.1:9777 -token "$(cat witness.token)" -state witness.state
+
+# 主库：拿不到租约就拒绝启动
+./lidb -addr 0.0.0.0:9712 -dir data ... -witness http://127.0.0.1:9777 -witness-token "$(cat witness.token)"
+
+# 从库：自动接班（-backup-root 是必需的：提升后它就是主库，没有备份根就出不了快照，
+# 旧主也就没法重新 bootstrap）
+./lidb -addr 127.0.0.1:9713 -dir replica ... -replica-of http://127.0.0.1:9712 \
+       -backup-root /data/replica-snapshots \
+       -witness http://127.0.0.1:9777 -witness-token "$(cat witness.token)" -auto-promote
+```
+
+| 参数 | 谁用 | 含义 |
+| --- | --- | --- |
+| `-witness` / `-witness-token` | 主库、从库 | 仲裁者地址与密钥；主库缺它就没有写闸 |
+| `-witness-ttl` | 主库 | 租约有效期（默认 10s，2s~60s）。续租频率是 TTL/4 |
+| `-failover-after` | 从库 | 主库连续不可达多久才考虑接班（默认 30s） |
+| `-max-data-loss` | 从库 | 距最近一次成功同步超过这个时间就**拒绝**接班（默认 0 = `failover-after + 2×ttl + 5s`） |
+| `-backup-root` | 从库 | `-auto-promote` 时必填：提升后要能立刻 `lidbctl snapshot`，否则无法引导新从库 |
+| `-force-primary` | 主库 | 忽略 `lease.lost` 标记（仅当你确定没有别的主库在跑或跑过） |
+
+从库接班要同时满足四条，缺任何一条都保持只读——「不确定」时唯一的正确答案是不写：
+
+1. 主库 `/v2/health` 连续失败 ≥ `-failover-after`；
+2. **追平**：每个分片的本地水位等于主库水位（主库确认过的写我全都收到了）；
+3. **未知窗口**：距最近一次成功同步 ≤ `-max-data-loss`（这段里主库可能写过，而我永远补不回来）；
+4. **拿到租约**（证明没有别人在当主）。
+
+第 2 条不看时间、只看水位；第 3 条看的是「最后一次成功对话」而不是「最后一条记录」——
+否则主库一空闲，从库的「数据年龄」就一路变老，主库这时死掉反而被自己的判据拒绝，
+演练里正是这么卡住的（ADR-057）。启动时会校验 `-failover-after + -witness-ttl ≤ -max-data-loss`，
+不满足直接拒绝启动，避免配出一个永远无法接班的组合。
+
+实战演练（本机三进程，默认 30s/10s）：
+
+```bash
+# 1) 仲裁者 + 主库 + 从库（见上），确认从库 lag 0
+curl -s -H "X-Arc-Repl-Token: $TOK" http://127.0.0.1:9712/v2/repl/status
+
+# 2) 杀主库，观察从库自己接班（约 30s + 一个探活周期）
+kill -9 <主库 pid>; tail -f replica.log     # 期望：failover: PROMOTED — this instance now accepts writes
+
+# 3) 旧主库不能悄悄回来：直接起会拒绝监听
+#    refusing to become primary: ... lease is held by another node (holder ...)
+
+# 4) 旧主库降级为从库：以新主为源
+./lidbctl snapshot -addr http://127.0.0.1:9792 -key <admin key> -label after-failover
+./lidbctl restore  -from snapshots/snap-after-failover -to /data/old-primary-new
+./lidb -addr 127.0.0.1:9712 -dir /data/old-primary-new -replica-of http://127.0.0.1:9792 ... -auto-promote
+```
+
+主库这边是反向的 fencing：续租失败但租约还没到点，只记日志继续续；
+到点仍续不上就立刻转只读并在数据目录写 `lease.lost`。这个目录之后重启会拒绝当主库
+（除非仲裁者确认「上一个持有者仍是自己」，即自我之后没人拿过租约），
+因为旧主要回来当主，两边各有一批对方没有的写，事后无法判定谁对。恢复方式只有一个：
+以当前主库为源重新 bootstrap（`lidbctl snapshot` + `lidbctl restore`），然后带 `-replica-of` 起。
+
 ### 只读副本（旁路逻辑复制，0.19 及以前的做法）
 
 ```bash

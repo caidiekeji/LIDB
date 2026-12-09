@@ -27,6 +27,7 @@ import (
 	"github.com/caidiekeji/LIDB/internal/engine"
 	"github.com/caidiekeji/LIDB/internal/repl"
 	"github.com/caidiekeji/LIDB/internal/shard"
+	"github.com/caidiekeji/LIDB/internal/witness"
 	"github.com/caidiekeji/LIDB/internal/sqlcore"
 )
 
@@ -72,6 +73,14 @@ func main() {
 	replicaOf := flag.String("replica-of", envOr("LIDB_REPLICA_OF", ""), "primary URL; this instance becomes a read-only replica that follows it")
 	replicaID := flag.String("replica-id", envOr("LIDB_REPLICA_ID", hostnameOr("replica")), "identity of this replica (used for its replication slot)")
 	promote := flag.Bool("promote", false, "offline: clear the replica marker so this dir can serve as a primary (stop the old primary first!)")
+	witnessURL := flag.String("witness", envOr("LIDB_WITNESS", ""), "arbitration service URL (lidbctl witness); with it, this instance must hold a lease to accept writes")
+	witnessToken := flag.String("witness-token", os.Getenv("LIDB_WITNESS_TOKEN"), "shared secret for -witness")
+	witnessTTL := flag.Duration("witness-ttl", 10*time.Second, "lease validity; a primary that cannot renew before it expires stops accepting writes")
+	witnessHolder := flag.String("witness-holder", envOr("LIDB_WITNESS_HOLDER", ""), "name of this instance in the lease (default: hostname/addr; must be unique per node)")
+	autoPromote := flag.Bool("auto-promote", envBool("LIDB_AUTO_PROMOTE", false), "replica: promote itself to primary when the upstream stays unreachable and it can win the lease")
+	failoverAfter := flag.Duration("failover-after", 30*time.Second, "replica: how long the upstream must stay unreachable before -auto-promote acts")
+	maxDataLoss := flag.Duration("max-data-loss", 0, "replica: refuse -auto-promote if the replica has not confirmed a sync with the primary for this long (0 = auto: failover-after + 2*witness-ttl + 5s)")
+	forcePrimary := flag.Bool("force-primary", false, "ignore a lease.lost marker (only when you are certain no other primary runs)")
 	allowNoRepl := flag.Bool("allow-no-replication", envBool("LIDB_ALLOW_NO_REPLICATION", false),
 		"cluster mode has election but NOT data replication; without this flag -peers refuses to start")
 	electionTO := flag.Duration("election-timeout", 2*time.Second, "leader heartbeat timeout before starting an election")
@@ -173,6 +182,74 @@ func main() {
 			log.Fatalf("audit key: %v", err)
 		}
 		auditKey = k
+	}
+
+	// 租约仲裁（0.23.0）：主库必须持租约才接受写；从库在 -auto-promote 下靠租约提升。
+	// 组合不合法的都当场拒绝，不做「先跑起来再说」。
+	if *autoPromote && (*replicaOf == "" || *witnessURL == "") {
+		log.Fatalf("-auto-promote needs both -replica-of and -witness: without the second vote a replica " +
+			"cannot tell 「the primary died」 from 「the network split」, and promoting on a split means two writers")
+	}
+	if *autoPromote && *backupRoot == "" {
+		log.Fatalf("-auto-promote needs -backup-root: a replica that promotes becomes the primary, and without a " +
+			"backup root it cannot serve a snapshot — then no new replica can be bootstrapped and you are back to a " +
+			"single node with no way out (this is exactly what a drill hit)")
+	}
+	if *witnessURL != "" && *nodeID != "" {
+		log.Fatalf("-witness and -node are two different topologies (lease arbitration vs election); pick one")
+	}
+	var leaseCfg failoverCfg
+	if *witnessURL != "" {
+		holder := *witnessHolder
+		if holder == "" {
+			holder = hostnameOr("lidb") + "/" + *addr
+		}
+		leaseCfg = failoverCfg{
+			dir: *dir, upstream: *replicaOf, witnessURL: *witnessURL, witnessToken: *witnessToken,
+			holder: holder, ttl: *witnessTTL, after: *failoverAfter, maxDataLoss: *maxDataLoss,
+		}
+		if *witnessTTL < 2*time.Second || *witnessTTL > 60*time.Second {
+			log.Fatalf("-witness-ttl must be 2s..60s (a short lease causes needless step-downs, a long one widens the stale-primary window)")
+		}
+		if *autoPromote {
+			// 未知窗口必须盖得住「主库失联→才发现→租约过期→我拿到租约」这一整段，
+			// 否则算出来的配置是自己的死结：每次都先把窗口走超，再以「数据不新鲜」拒绝接班。
+			if leaseCfg.maxDataLoss <= 0 {
+				leaseCfg.maxDataLoss = *failoverAfter + 2**witnessTTL + 5*time.Second
+			}
+			if *failoverAfter+*witnessTTL > leaseCfg.maxDataLoss {
+				log.Fatalf("-failover-after (%s) + -witness-ttl (%s) exceeds -max-data-loss (%s): "+
+					"the replica could never legally promote (by the time it wins the lease the data would already look stale). "+
+					"Raise -max-data-loss or lower the two timers",
+					*failoverAfter, *witnessTTL, leaseCfg.maxDataLoss)
+			}
+			log.Printf("auto-promote: max data-loss window %s (failover-after %s + 2×ttl %s + 5s)",
+				leaseCfg.maxDataLoss, *failoverAfter, *witnessTTL)
+		}
+		if *replicaOf == "" {
+			// 上次丢过租约的目录，重启不许悄悄回来当主库：可能已经有别的节点提升并写过。
+			// 唯一安全的例外是仲裁者确认「自我之后没有别人拿过租约」。
+			if _, statErr := os.Stat(filepath.Join(*dir, leaseLostMark)); statErr == nil {
+				if !*forcePrimary {
+					if err := leaseResumeSafe(leaseCfg); err != nil {
+						log.Fatalf("refusing to start as primary: %s exists (%v)\n"+
+							"This node lost its lease earlier, so another node may have been promoted and accepted writes.\n"+
+							"Re-bootstrap it as a replica (lidbctl snapshot on the current primary + lidbctl restore here),\n"+
+							"or restart with -force-primary if you are certain no other primary is (or was) running.\n",
+							filepath.Join(*dir, leaseLostMark), err)
+					}
+					log.Printf("lease.lost marker present but the arbiter confirms no one else took the lease; resuming as primary")
+					_ = os.Remove(filepath.Join(*dir, leaseLostMark))
+				} else {
+					log.Printf("-force-primary: ignoring %s", leaseLostMark)
+					_ = os.Remove(filepath.Join(*dir, leaseLostMark))
+				}
+			}
+			if *replSync > 0 {
+				log.Printf("note: -repl-sync %d with -witness: after a failover the promoted node has no registered replica "+
+					"until the old primary rejoins, so writes there are asynchronous until it does", *replSync)
+			}
+		}
 	}
 
 	// 从库标记：一个曾经跟随别人的目录，不允许悄悄变成主库。
@@ -508,17 +585,30 @@ If you accept the data loss and only want automatic leader election, restart wit
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	if *witnessURL != "" && *replicaOf == "" {
+		leaseGuard(ctx, store, leaseCfg, &witness.Keeper{C: leaseCfg.client(), Logf: log.Printf})
+	}
 	if *replicaOf != "" {
 		if *nodeID != "" {
 			log.Fatalf("-replica-of and -node cannot be combined: election and physical replication are two different topologies, " +
 				"and running both means two writers on one dataset")
 		}
+		watch := &replWatch{}
+		replicaCtx, cancelReplica := context.WithCancel(ctx)
 		go func() {
-			if err := runReplica(ctx, store, *replicaOf, *replToken, *replicaID, *replicaPoll); err != nil {
+			if err := runReplica(replicaCtx, store, *replicaOf, *replToken, *replicaID, *replicaPoll, watch); err != nil {
 				// 追不上就退出：从库带着旧数据继续对外服务，比不服务危险得多。
+				if replicaCtx.Err() != nil {
+					return // 自提升主动取消的，不是故障
+				}
 				log.Fatalf("replica stopped: %v", err)
 			}
 		}()
+		if *autoPromote {
+			go runFailover(ctx, store, watch, leaseCfg, cancelReplica)
+			log.Printf("auto-promote: watching %s (promote after %s down, must be caught up and synced within %s, lease %q)",
+				*replicaOf, *failoverAfter, leaseCfg.maxDataLoss, leaseCfg.holder)
+		}
 		log.Printf("replica mode: following %s as %s (local writes disabled)", *replicaOf, *replicaID)
 	}
 	defer stop()

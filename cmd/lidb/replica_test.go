@@ -63,7 +63,7 @@ func TestReplicaCatchUpAndResume(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- runReplica(ctx, replica, srv.URL, "tok", "r1", 20*time.Millisecond) }()
+	go func() { done <- runReplica(ctx, replica, srv.URL, "tok", "r1", 20*time.Millisecond, nil) }()
 
 	// 主库继续写，从库必须跟上。
 	for i := 12; i < 30; i++ {
@@ -83,7 +83,7 @@ func TestReplicaCatchUpAndResume(t *testing.T) {
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	defer cancel2()
 	done2 := make(chan error, 1)
-	go func() { done2 <- runReplica(ctx2, replica, srv.URL, "tok", "r1", 20*time.Millisecond) }()
+	go func() { done2 <- runReplica(ctx2, replica, srv.URL, "tok", "r1", 20*time.Millisecond, nil) }()
 	waitFor(t, 5*time.Second, func() bool { return replica.LastTs() == 40 })
 	assertSameAll(t, primary, replica, 40)
 	cancel2()
@@ -115,7 +115,7 @@ func TestReplicaRefusesEmptyBootstrap(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer empty.Close()
-	err = runReplica(context.Background(), empty, srv.URL, "tok", "r1", 20*time.Millisecond)
+	err = runReplica(context.Background(), empty, srv.URL, "tok", "r1", 20*time.Millisecond, nil)
 	if err == nil {
 		t.Fatal("runReplica accepted an empty replica instead of demanding a bootstrap")
 	}
@@ -153,7 +153,7 @@ func TestReplicaRefusesAhead(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ahead.Close()
-	err = runReplica(context.Background(), ahead, srv.URL, "tok", "r1", 20*time.Millisecond)
+	err = runReplica(context.Background(), ahead, srv.URL, "tok", "r1", 20*time.Millisecond, nil)
 	if err == nil || !contains(err.Error(), "AHEAD") {
 		t.Fatalf("want an AHEAD refusal, got %v", err)
 	}
@@ -194,7 +194,7 @@ func TestReplicaReportsGapNotAhead(t *testing.T) {
 	}
 	defer lag.Close()
 
-	err = runReplica(context.Background(), lag, srv.URL, "tok", "r1", 20*time.Millisecond)
+	err = runReplica(context.Background(), lag, srv.URL, "tok", "r1", 20*time.Millisecond, nil)
 	if err == nil {
 		t.Fatal("runReplica accepted a replica that cannot catch up")
 	}

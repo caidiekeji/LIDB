@@ -67,7 +67,7 @@ var replAheadGrace = 30 * time.Second
 
 // runReplica 持续把主库的 WAL 拉到本地。任何「追不上」的状态都直接退出进程，
 // 不降级成「只写本地」——从库一旦开始接受本地写，它就不再是从库了。
-func runReplica(ctx context.Context, store api2.Store, upstream, token, id string, interval time.Duration) error {
+func runReplica(ctx context.Context, store api2.Store, upstream, token, id string, interval time.Duration, watch *replWatch) error {
 	tgt, ok := asReplTarget(store)
 	if !ok {
 		return fmt.Errorf("replica: this store does not support replication")
@@ -118,6 +118,7 @@ func runReplica(ctx context.Context, store api2.Store, upstream, token, id strin
 							"refusing to continue (this replica belonged to another primary, or was written locally): %s",
 							i, after, ae.primaryTs, waited.Round(time.Second), ae.msg)
 					}
+					watch.failed(err)
 					log.Printf("replica: shard %d local ts=%d > primary head ts=%d, treating as transient (retrying)", i, after, ae.primaryTs)
 					time.Sleep(200 * time.Millisecond)
 					continue
@@ -126,6 +127,7 @@ func runReplica(ctx context.Context, store api2.Store, upstream, token, id strin
 				if isFatalReplErr(err) {
 					return err
 				}
+				watch.failed(err)
 				log.Printf("replica: shard %d fetch: %v (will retry)", i, err)
 				time.Sleep(time.Second)
 				continue
@@ -139,6 +141,9 @@ func runReplica(ctx context.Context, store api2.Store, upstream, token, id strin
 				log.Printf("replica: shard %d applied %d record(s) up to ts=%d (primary head %d)",
 					i, len(recs), tgt.ReplHead(i), head)
 			}
+			// 无论有没有新记录，这次拉取都证明「主库此刻还在、且它自报的水位就是 head」。
+			// 故障切换的 RPO 闸门靠这两个数（见 replWatch.fresh），所以空拉也要记。
+			watch.ok(i, tgt.ReplHead(i), head)
 		}
 		if !moved {
 			select {
