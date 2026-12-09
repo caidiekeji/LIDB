@@ -111,6 +111,7 @@ go run ./tools/loadgen -url http://127.0.0.1:9712 -token $KEY -n 3000 -dim 64 -q
 | 列表页 `ORDER BY id DESC LIMIT 20`（12 万行） | **2.0 ms**（原先 6,053 ms）：主键逆序区间扫，不再全表扫 + 排序 |
 | 列表页 `WHERE id LIKE 'p:1:%' ORDER BY id LIMIT 20`（12 万行） | **1.9 ms**（原先 419 ms）：`LIKE` 固定前缀下推成引擎 `idPrefix` |
 | 列表页 `ORDER BY <非主键列> DESC LIMIT 20`（12 万行） | **437 ms**（原先 10,192 ms）：排序键只算一次，不再每次比较都整行反序列化 |
+| 多行 `INSERT`（100 行/条） | 半同步下 **一次提交一次 ack**（原先逐行提交，每行等一次往返）；一条语句整条原子，不再写一半 |
 
 ## HTTP 接口（`Authorization: Bearer <key>`）
 

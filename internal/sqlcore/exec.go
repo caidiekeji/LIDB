@@ -532,53 +532,125 @@ func (s *Session) insert(x *InsertStmt, args []Value) (*Result, error) {
 			return nil, &ErrNoColumn{Name: c, Table: x.Table}
 		}
 	}
-	var affected int64
-	for _, exprs := range x.Rows {
-		if len(exprs) != len(cols) {
-			return nil, fmt.Errorf("sql: INSERT has %d columns but %d values", len(cols), len(exprs))
-		}
-		vals := make(map[string]Value, len(cols))
-		for i, e := range exprs {
-			v, err := eval(e, nil, args)
+
+	// 事务内保持逐行写入：同一语句里后面的行必须能看到前面的行（自引用插入、
+	// 以及「同一事务里重复插同一条要当场报错」都依赖 overlay 里已有的写）。
+	if s.tx != nil {
+		var affected int64
+		for _, exprs := range x.Rows {
+			id, doc, err := s.buildInsertRow(x, sc, cols, exprs, args)
 			if err != nil {
 				return nil, err
 			}
-			cv, err := Coerce(v, mustType(sc, cols[i]))
-			if err != nil {
-				return nil, fmt.Errorf("sql: column %q: %v", cols[i], err)
+			if _, err := s.write(x.Table, id, doc, 0); err != nil {
+				if errors.Is(err, ErrConflict) {
+					return nil, fmt.Errorf("sql: duplicate key value violates unique constraint %q", sc.Primary)
+				}
+				return nil, err
 			}
-			vals[cols[i]] = cv
+			affected++
 		}
-		// 没写的列如果有 DEFAULT，就按默认值补上（不是留 NULL）
-		if err := s.applyDefaults(sc, vals, args); err != nil {
-			return nil, err
-		}
-		id, doc, err := s.buildRow(sc, vals)
+		return &Result{Tag: fmt.Sprintf("INSERT 0 %d", affected), Affected: affected}, nil
+	}
+
+	// 全部行先算好、校验完，再一次批量提交。
+	//
+	// 为什么不是逐行 s.write：非事务下每行都是一次独立提交，半同步时每行等一次
+	// 「提交→从库应用→确认」往返，实测一条 100 行的 INSERT 只有 20 行/秒（异步
+	// 1212 行/秒）。合成一批后一次提交、一次 ack，回到千行/秒量级。
+	// 顺带把语义改对了：一条 INSERT 要么整条生效、要么整条不生效，不会写一半。
+	ops := make([]WriteOp, 0, len(x.Rows))
+	seen := make(map[string]struct{}, len(x.Rows))
+	for _, exprs := range x.Rows {
+		id, doc, err := s.buildInsertRow(x, sc, cols, exprs, args)
 		if err != nil {
 			return nil, err
 		}
-		if err := s.validateConstraints(sc, vals, ""); err != nil {
-			return nil, err
-		}
-		if err := s.checkForeignKeys(sc, vals); err != nil {
-			return nil, err
-		}
-		// 先在会话视图里查一次：事务内重复插入同一条也必须当场报错，
-		// 不能等到 COMMIT 靠引擎的前置条件才发现。
-		if _, err := s.get(x.Table, id); err == nil {
+		// 同一批里两行同主键：引擎的批内冲突检查看不到（它们还没落盘），必须自己拦。
+		if _, dup := seen[id]; dup {
 			return nil, fmt.Errorf("sql: duplicate key value violates unique constraint %q", sc.Primary)
-		} else if !errors.Is(err, ErrNotFound) {
-			return nil, err
 		}
-		if _, err := s.write(x.Table, id, doc, 0); err != nil {
+		seen[id] = struct{}{}
+		ops = append(ops, WriteOp{ID: id, Doc: doc, ExpectTs: 0}) // 0 = 必须不存在
+	}
+	if len(ops) == 1 {
+		if _, err := s.write(x.Table, ops[0].ID, ops[0].Doc, 0); err != nil {
 			if errors.Is(err, ErrConflict) {
 				return nil, fmt.Errorf("sql: duplicate key value violates unique constraint %q", sc.Primary)
 			}
 			return nil, err
 		}
-		affected++
+		return &Result{Tag: "INSERT 0 1", Affected: 1}, nil
+	}
+	return s.insertBatch(x.Table, sc, ops)
+}
+
+// insertChunk 是引擎单批的上限（engine.MaxBatchOps）。超过就分批发，并在错误里
+// 如实报告「已经提交了多少行」——分批之间不原子，不能让调用方以为整条语句回滚了。
+const insertChunk = 1000
+
+// insertBatch 一次提交多行；单条语句超过 insertChunk 时按批切分。
+func (s *Session) insertBatch(table string, sc *Schema, ops []WriteOp) (*Result, error) {
+	var affected int64
+	for i := 0; i < len(ops); i += insertChunk {
+		end := i + insertChunk
+		if end > len(ops) {
+			end = len(ops)
+		}
+		n, err := s.db.store.Batch(table, ops[i:end])
+		if err != nil {
+			if errors.Is(err, ErrConflict) {
+				return nil, fmt.Errorf("sql: duplicate key value violates unique constraint %q"+
+					" (this statement is split into batches of %d rows; %d row(s) before the failing batch are already committed)",
+					sc.Primary, insertChunk, affected)
+			}
+			return nil, err
+		}
+		affected += int64(n)
 	}
 	return &Result{Tag: fmt.Sprintf("INSERT 0 %d", affected), Affected: affected}, nil
+}
+
+// buildInsertRow 把一行 VALUES 变成 (主键, 文档)，并跑完那条行要过的所有校验：
+// 列值/DEFAULT、类型、NOT NULL/UNIQUE/CHECK、外键、以及「主键是否已存在」。
+func (s *Session) buildInsertRow(x *InsertStmt, sc *Schema, cols []string, exprs []Expr, args []Value) (string, json.RawMessage, error) {
+	if len(exprs) != len(cols) {
+		return "", nil, fmt.Errorf("sql: INSERT has %d columns but %d values", len(cols), len(exprs))
+	}
+	vals := make(map[string]Value, len(cols))
+	for i, e := range exprs {
+		v, err := eval(e, nil, args)
+		if err != nil {
+			return "", nil, err
+		}
+		cv, err := Coerce(v, mustType(sc, cols[i]))
+		if err != nil {
+			return "", nil, fmt.Errorf("sql: column %q: %v", cols[i], err)
+		}
+		vals[cols[i]] = cv
+	}
+	// 没写的列如果有 DEFAULT，就按默认值补上（不是留 NULL）
+	if err := s.applyDefaults(sc, vals, args); err != nil {
+		return "", nil, err
+	}
+	id, doc, err := s.buildRow(sc, vals)
+	if err != nil {
+		return "", nil, err
+	}
+	if err := s.validateConstraints(sc, vals, ""); err != nil {
+		return "", nil, err
+	}
+	if err := s.checkForeignKeys(sc, vals); err != nil {
+		return "", nil, err
+	}
+	// 先在会话视图里查一次：事务内重复插入同一条也必须当场报错，
+	// 不能等到 COMMIT 靠引擎的前置条件才发现。
+	if _, err := s.get(x.Table, id); err == nil {
+		return "", nil, fmt.Errorf("sql: duplicate key value violates unique constraint %q", sc.Primary)
+	} else if !errors.Is(err, ErrNotFound) {
+		return "", nil, err
+	}
+	return id, doc, nil
 }
 
 // applyDefaults 给 INSERT 里没出现的列补 DEFAULT 值；显式写入的列（哪怕写 NULL）不动。

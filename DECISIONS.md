@@ -1325,3 +1325,32 @@ EXPLAIN 现在输出 `PrefixScan t ON id prefix="p:1:" — 引擎按主键顺序
 `>=`、DESC+下界、非主键条件、无 LIMIT、count）结果逐行一致；
 `TestPkPrefixListDoesNotScanWholeTable` 断言 `LIMIT 5` 时触碰行数 ≤10；
 `SELECT ... ORDER BY id DESC LIMIT 3 OFFSET 2` 实测回 `b99997,b99996,b99995`（OFFSET 语义正确）。
+
+## ADR-060：多行 INSERT 一次原子批提交（0.23.2）
+
+**背景**：0.23.0 开半同步后实测，`INSERT ... VALUES (...),(...)` 一条 100 行只有 **20 行/秒**
+（异步模式 1212 行/秒，差 60 倍）。根因不在复制，在写路径：`insert` 循环里逐行 `s.write()`，
+每行都是一次独立提交，半同步下每行都要等一次「提交→从库应用→确认」往返。
+
+**修法**：非事务场景下先把所有行算好、校验完（类型/DEFAULT/NOT NULL/UNIQUE/CHECK/外键/主键是否已存在/
+批内重复），收集成 `[]WriteOp`，然后一次 `store.Batch` → 引擎 `mutate` 的单个 arc 事务。
+一次提交、一次 ack。
+
+**语义变化（这是变好，但要说清楚）**：以前第 3 行冲突时前 2 行已经落盘（一条语句写一半，
+PG 里不会这样）；现在整条语句要么全生效、要么全不生效。批内两行同主键由 SQL 层自己拦
+（引擎的批内检查看不到还没落盘的键），报 `duplicate key value violates unique constraint`。
+
+**引擎单批上限 `MaxBatchOps=1000`**：超过 1000 行按 1000 切批。批与批之间不原子——
+中途失败时错误里**明确写出「已经提交了多少行」**，不让调用方以为整条语句回滚了。
+要严格控制原子性的场景，请自己拆成 ≤1000 行的多条语句。
+
+**事务内保持逐行写**：事务里后面的行必须能看到前面的行（自引用插入、以及「同一事务里重复插同一条
+要当场报错」依赖 overlay 里已有的写），所以 `s.tx != nil` 时仍走原来的逐行路径。
+
+**新增断言**（`internal/sqlcore/insert_batch_test.go`）：
+- `TestMultiRowInsertIsOneBatch`：50 行 INSERT 只发生 1 次 Batch、0 次单行 Put；
+- `TestMultiRowInsertIsAtomicOnConflict`：批里第 3 行撞已有主键 → 整批 0 行；
+- `TestMultiRowInsertRejectsDuplicateInsideBatch`：批内两行同主键 → 报错且 0 行；
+- `TestMultiRowInsertValidatesBeforeCommit`：校验失败不落半行；
+- `TestMultiRowInsertInTxSeesEarlierRows`：事务内两行写入后本事务可见 2 行，再插同一条当场报错，
+  ROLLBACK 后 0 行。
