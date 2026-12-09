@@ -466,7 +466,7 @@
         $all('#t-list [data-t]').forEach(function (b) {
           b.onclick = function () { showTable(b.getAttribute('data-t')); };
         });
-        if (select) showTable(select);
+        showTable(select || tableState.name || names[0]);
       } catch (e) {
         list.innerHTML = '<p class="empty pad12">' + esc(e.message) + '</p>';
       }

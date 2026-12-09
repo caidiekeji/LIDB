@@ -74,6 +74,7 @@
 }
 
 [data-theme="dark"] {
+  color-scheme: dark;
   --prim-bg: #0d1014;
   --prim-surface: #14181d;
   --prim-surface-2: #191e24;
