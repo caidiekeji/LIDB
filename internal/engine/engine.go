@@ -279,7 +279,31 @@ func (e *Engine) Close() error {
 
 func (e *Engine) LastTs() uint64   { return e.db.LastTs() }
 func (e *Engine) Stats() arc.Stats { return e.db.Stats() }
-func (e *Engine) Dir() string      { return e.dir }
+
+// SnapshotTo 把整库导出一份在线一致副本（不停写，见 arc.DB.SnapshotTo）。
+// 目录必须为空：备份覆盖别人的目录是最难查的事故之一。
+func (e *Engine) SnapshotTo(dst string) (arc.SnapshotManifest, error) {
+	info, err := e.db.SnapshotTo(dst)
+	if err != nil {
+		return arc.SnapshotManifest{}, err
+	}
+	m := arc.SnapshotManifest{
+		Format:    1,
+		CreatedAt: time.Now().UTC(),
+		Shards:    1,
+		// 用 arc 给的边界，不能用 e.db.LastTs()：那是写完之后的时钟，
+		// 复制过程中还在往前走，拿它当标签会标出一个副本里并不存在的点。
+		ShardTs: []uint64{info.Ts},
+		Files:   info.SSTFiles,
+		Bytes:   info.Bytes,
+		Dir:     dst,
+	}
+	if err := arc.WriteSnapshotManifest(dst, m); err != nil {
+		return m, err
+	}
+	return m, nil
+}
+func (e *Engine) Dir() string { return e.dir }
 
 // WaitIdle 等后台刷盘与压实排空。写入返回只代表已进 WAL，要确认落盘或校验压实结果时用它。
 func (e *Engine) WaitIdle() error { return e.db.WaitIdle() }

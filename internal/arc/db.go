@@ -122,6 +122,11 @@ type DB struct {
 	// 避免磁盘持续故障时把 CPU 全烧在「重试-失败」上。
 	immRetryAt time.Time
 	flushFails uint64
+	// immTs 是当前 imm 里最后一条提交的序号；lastFlushedTs 是最近一次成功刷盘的序号。
+	// 快照要用它来给副本贴「到了哪个点」的标签：写入口在换表时（持 writeMu + mu）取，
+	// 这是唯一没有并发写插入的瞬间；刷盘成功后落成 lastFlushedTs。
+	immTs         uint64
+	lastFlushedTs uint64
 	// retainWAL 是「SST 已写出、但 MANIFEST 还没落盘」期间不能删的 WAL。
 	// 这些 WAL 里的记录上层认为已提交，删早了崩溃就丢数据。
 	retainWAL []*wal
@@ -706,12 +711,20 @@ func pick(v []byte, del bool) ([]byte, error) {
 func (d *DB) flush(force bool) error {
 	d.flushMu.Lock()
 	defer d.flushMu.Unlock()
-
 	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+	return d.flushLocked(force)
+}
+
+// flushLocked 是 flush 的本体，**要求调用方已持 writeMu**（flushMu 由 flush 持）。
+//
+// 拆出来是为了快照：它需要在「停写的一段窗口」里把内存表清空并拿到确定的边界，
+// 否则边界永远追不上写入口（等价于和写速度赛跑）。锁序与 flush 一致
+// （flushMu → writeMu → mu），所以后台刷盘与快照不会互相等死。
+func (d *DB) flushLocked(force bool) error {
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
-		d.writeMu.Unlock()
 		return nil
 	}
 	// 已有不可变表：这是「上次写 SST 失败后的重试」路径。
@@ -719,21 +732,22 @@ func (d *DB) flush(force bool) error {
 	if d.imm != nil {
 		if !force && time.Now().Before(d.immRetryAt) {
 			d.mu.Unlock()
-			d.writeMu.Unlock()
 			return ErrBackpressure
 		}
 		imm := d.imm
+		ts := d.immTs
 		d.mu.Unlock()
-		d.writeMu.Unlock()
-		return d.flushImm(imm)
+		return d.flushImm(imm, ts)
 	}
 	if !force && d.mem.size() < d.opts.MemtableSize {
 		d.mu.Unlock()
-		d.writeMu.Unlock()
 		return nil
 	}
 	imm := d.mem
 	d.imm = imm
+	// 换表这一瞬持着 writeMu + mu：没有写在这一刻并发提交，所以 man.LastTs
+	// 正好是「进 imm 的最后一条」的序号。刷盘成功后它就是这份数据的边界。
+	d.immTs = d.man.LastTs
 	d.mem = newMemtable()
 	oldWal := d.wal
 	num := d.nextFile.Add(1)
@@ -743,21 +757,19 @@ func (d *DB) flush(force bool) error {
 		d.mem = imm
 		d.imm = nil
 		d.mu.Unlock()
-		d.writeMu.Unlock()
 		return err
 	}
 	d.wal = newWal
 	// 旧 WAL 不能立刻删：它的记录还没进任何被 MANIFEST 引用的 SST。
 	d.retainWAL = append(d.retainWAL, oldWal)
+	ts := d.immTs
 	d.mu.Unlock()
-	d.writeMu.Unlock()
-
-	return d.flushImm(imm)
+	return d.flushImm(imm, ts)
 }
 
-// flushImm 把一张不可变内存表写成 SSTable 并提交元数据。
+// flushImm 把一张不可变内存表写成 SSTable 并提交元数据。ts 是这张表里最后一条提交的序号。
 // 失败时保持 d.imm 不变，调用方（后台重试 / WaitIdle）可以再来一次。
-func (d *DB) flushImm(imm *memtable) error {
+func (d *DB) flushImm(imm *memtable, ts uint64) error {
 	if d.failSSTWrite != nil {
 		if err := d.failSSTWrite(); err != nil {
 			d.noteFatal(err)
@@ -782,6 +794,9 @@ func (d *DB) flushImm(imm *memtable) error {
 		// 元数据已落盘，旧 WAL 里的记录都在 L0 里了，这时才能删。
 		stale = d.retainWAL
 		d.retainWAL = nil
+		if ts > d.lastFlushedTs {
+			d.lastFlushedTs = ts
+		}
 		d.bgErr = nil
 		d.flushFails = 0
 		d.immRetryAt = time.Time{}

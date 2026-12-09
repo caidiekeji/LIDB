@@ -8,6 +8,8 @@
 //	lidbctl reshard -dir data/lidb -shards 4
 //	lidbctl verify  -dir data/lidb -table orders [-fix]
 //	lidbctl tables  -dir data/lidb        # 列出所有表与各类键的数量
+//	lidbctl snapshot -addr http://127.0.0.1:9712 -key KEY   # 在线一致快照
+//	lidbctl restore -from SNAP -to NEWDIR                   # 还原并验证
 //	lidbctl sql -addr http://127.0.0.1:9712 -key KEY -c "SELECT 1"
 //
 // 注意：命令必须在 lidb 停止时对同一个目录执行（LSM 单进程独占）。
@@ -65,6 +67,12 @@ func main() {
 		os.Exit(runKey(args))
 	case "audit":
 		os.Exit(runAudit(args))
+	case "snapshot":
+		os.Exit(runSnapshot(args))
+	case "restore":
+		os.Exit(runRestore(args))
+	case "snapshot-verify":
+		os.Exit(runSnapshotVerify(args))
 	case "version", "-version", "--version":
 		fmt.Printf("LIDB ctl %s %s/%s (%s)\n", version(), runtime.GOOS, runtime.GOARCH, runtime.Version())
 	case "-h", "--help", "help":
@@ -86,6 +94,10 @@ func usage() {
   lidbctl user ls|add|passwd|scope|rm    账户管理（需要 admin 凭据）
   lidbctl key ls|add|rm|prune             API Key 管理：列指纹、按最小权限签发、吊销
   lidbctl audit [-limit N]                最近的审计事件（登录、DDL、账户与 Key 变更）
+  lidbctl snapshot -addr URL -key KEY [-label L]   在线导出一致快照（服务不停；写到服务端 -backup-root）
+  lidbctl snapshot -dir DIR -to EMPTYDIR          离线导出（服务已停）
+  lidbctl restore -from SNAP -to DIR              还原并打开验证（目标必须为空）
+  lidbctl snapshot-verify -from SNAP              实证「这份备份真能恢复」：还原到临时目录、打开、核对序号
 `)
 	os.Exit(2)
 }

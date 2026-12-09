@@ -89,14 +89,18 @@ func (a *App) clusterStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	st := a.coord.Status()
 	_, mergeable := a.eng.(merger)
+	// replication 是这台机器上最容易被误读的字段，所以给死值：目前没有任何推送方，
+	// 故障切换丢主上全部已确认写入。运维看 status 就能知道这不是 HA。
 	writeJSON(w, http.StatusOK, map[string]any{
-		"cluster": st,
-		"leader":  st.Leader,
-		"term":    st.Term,
-		"role":    st.Role,
-		"node":    st.Node,
-		"merge":   mergeable,
-		"last_ts": a.eng.LastTs(),
+		"cluster":     st,
+		"replication": "none",
+		"ha_safe":     false,
+		"leader":      st.Leader,
+		"term":        st.Term,
+		"role":        st.Role,
+		"node":        st.Node,
+		"merge":       mergeable,
+		"last_ts":     a.eng.LastTs(),
 	})
 }
 

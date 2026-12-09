@@ -685,7 +685,56 @@ Compress-Archive -Path C:\LIDB\data -DestinationPath C:\backup\lidb-$(Get-Date -
 Start-Service LIDB
 ```
 
-**不要热备**。现在没有在线快照（这是已知缺口，写在 COMPARISON.md 里），拷正在写的 WAL 只会得到坏备份。
+### 在线快照（0.21.0 起，服务不停）
+
+冷备要停服务，电商/论坛这类业务停不起。0.21.0 起服务端可以直接导出**一致快照**：
+
+```bash
+# 服务端开放备份入口（不配这个参数，/v2/admin/snapshot 根本不注册）
+./lidb -addr :9712 -dir ./data -enc-key-file ./enc.key -backup-root /var/backups/lidb
+
+# 客户端触发（admin key；label 只能是 [A-Za-z0-9][A-Za-z0-9._-]{0,63}，不能给路径）
+curl -X POST -H "Authorization: Bearer $ADMIN_KEY" \
+     -H 'Content-Type: application/json' -d '{"label":"nightly-20261210"}' \
+     http://127.0.0.1:9712/v2/admin/snapshot
+# → {"snapshot":{"dir":"/var/backups/lidb/snap-nightly-20261210","shards":1,
+#               "shard_ts":[505690],"files":18,"bytes":34403137,"elapsed_ms":169}}
+
+# 或者用 ctl（不用记 header）
+./lidbctl snapshot -addr http://127.0.0.1:9712 -key $ADMIN_KEY -label nightly-20261210
+```
+
+快照目录里是什么：`MANIFEST` + 被它引用的那批 `*.sst` + `snapshot.json`（说明文件：分片数、
+每片提交序号、文件数、字节数）。**没有 WAL**——WAL 里是快照点之后的写，带进去就不一致了。
+
+一致性口径（这是运维必须知道的边界）：
+
+- 单库：快照对应**一个确定的时间点**，边界等于「最后一条已全部落进 SST 的写入」的序号，
+  即 `snapshot.json` 里的 `shard_ts[0]`。恢复出来的库 `last_ts` 与它完全相等。
+- 分片：每片各自一个时间点，片与片之间差一次拷贝的时长。LIDB 里跨分片原子提交是被**拒绝**的
+  （见 DECISIONS ADR-042），不存在「A 片已提交、B 片未提交」的中间态，所以这个差值不影响任何一笔业务。
+- 快照期间**读写照常**（只挡 `lidbctl reshard` 与关库），代价是拷一份数据的时间与磁盘 IO。
+- 加密库的快照仍是密文（`MANIFEST` 也是加密的），**恢复时必须给同一把 `-enc-key-file`**。
+
+### 恢复演练（这条命令本身就是验收）
+
+```bash
+# 把快照还原到空目录、打开、逐片核对提交序号，最后打印表清单与记录数
+./lidbctl snapshot-verify -from /var/backups/lidb/snap-nightly-20261210 -enc-key-file ./enc.key
+
+# 真要恢复：停服务 → 还原 → 起服务
+systemctl stop LIDB
+./lidbctl restore -from /var/backups/lidb/snap-nightly-20261210 -to /var/lib/lidb/data.new -enc-key-file ./enc.key
+mv /var/lib/lidb/data /var/lib/lidb/data.broken && mv /var/lib/lidb/data.new /var/lib/lidb/data
+systemctl start LIDB
+```
+
+还原会做三件事：只拷 `MANIFEST`/`*.sst`（不把别人的杂物带进数据目录）、检查 `MANIFEST` 存在
+（缺了报 `ErrSnapshotIncomplete`，不会给你一份空库）、再打开一次并逐片核对序号（对不上报错）。
+
+**备份策略（RPO）**：快照是「按时刻」的，RPO 等于两次快照的间隔。业务侧要更小 RPO 就用
+`/v2/changes` 增量拉到一个从库（见 §5）。不要用「拷正在写的目录」当备份——那会拷到
+一半旧一半新的 SST，恢复起来是坏库。
 
 **升级**：停服务 → 换新二进制 → 起服务。数据格式向后兼容；反过来的降级不保证。
 
@@ -716,18 +765,31 @@ Start-Service LIDB
 
 ### 集群（自动选主）
 
-三台机器，各自一条命令，`-peers` 里排除自己：
+> **先读这一段再看命令。** 集群模式目前只有选主，**没有数据复制**：`-peers` 之间不传 WAL、不传 SST。
+> 实测三节点（leader 上写 50 条全部返回 200，`kill -9` leader，新主当选后
+> `SELECT COUNT(*) FROM orders` 报 `table does not exist`）——**故障切换丢掉主上全部已确认写入**。
+>
+> 所以 0.21.0 起带 `-peers` 启动会**直接拒绝**，除非显式加 `-allow-no-replication` 表示
+> 「我知道这不是 HA，只要自动选主」。`/v2/cluster/status` 也会固定回报
+> `"replication":"none"`、`"ha_safe":false`。
+>
+> 要让数据真的不丢，用 **单机主库 + `replica` 从库**（见下一节），或等日志复制落地。
+> 把 `-peers` 当 HA 用是这里唯一会**静默**丢数据的地方，因此做成启动即拦。
+
+三台机器，各自一条命令，`-peers` 里排除自己（`-allow-no-replication` 为上述显式确认）：
 
 ```bash
 # n1
 ./lidb -addr :9712 -dir /data/n1 -node n1 -cluster-token s3cret \
-  -peers "n2=http://10.0.0.2:9712,n3=http://10.0.0.3:9712" -web ""
+  -peers "n2=http://10.0.0.2:9712,n3=http://10.0.0.3:9712" -web "" \
+  -allow-no-replication
 ```
 
 ```powershell
 # Windows 节点
 .\lidb.exe -addr :9712 -dir D:\n1 -node n1 -cluster-token s3cret `
-  -peers "n2=http://10.0.0.2:9712,n3=http://10.0.0.3:9712" -web ""
+  -peers "n2=http://10.0.0.2:9712,n3=http://10.0.0.3:9712" -web "" `
+  -allow-no-replication
 ```
 
 看谁在主：

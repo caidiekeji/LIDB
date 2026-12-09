@@ -90,6 +90,12 @@ type Store interface {
 	VectorStats(collection string) (arc.VecStoreStats, error)
 }
 
+// snapshotter 由存储实现提供「在线一致快照」：不停写导出一份可恢复的副本。
+// 单库与分片库都实现；分片库的代价是拷贝期间写被挡住（跨片事务的可见性窗口）。
+type snapshotter interface {
+	SnapshotTo(dst string) (shard.SnapshotManifest, error)
+}
+
 // shardReporter 由分片实现额外提供，用于在 /v2/stats 里暴露分片明细。
 type shardReporter interface {
 	ShardStats() []shard.ShardStats
@@ -118,6 +124,10 @@ type App struct {
 	// rl 非空时开启令牌桶限流（per-key + 全局）；rls 是被拒请求计数。
 	rl  *limiter
 	rls atomic.Uint64
+
+	// backupRoot 非空时开放 POST /v2/admin/snapshot，快照只能写进这个根目录下的子目录。
+	// 参数不许客户端给绝对路径：那等于把「任意写盘」开成 HTTP 接口。
+	backupRoot string
 
 	// guard 非空时拦截「一把抹掉整张表」的语句（无 WHERE 的 UPDATE/DELETE、DROP TABLE…）。
 	guard *GuardConfig
@@ -187,6 +197,10 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("GET /v2/audit/anchor", a.auth(engine.ScopeAdmin, a.verifyAnchor))
 	mux.HandleFunc("POST /v2/audit/anchor", a.auth(engine.ScopeAdmin, a.fence(a.anchorNow)))
 	mux.HandleFunc("GET /v2/locks", a.auth(engine.ScopeAdmin, a.listLocks))
+	if a.backupRoot != "" {
+		// 集群模式下只有主能出快照：从节点可能是落后的，让它出备份等于用备份掩盖滞后。
+		mux.HandleFunc("POST /v2/admin/snapshot", a.auth(engine.ScopeAdmin, a.fence(a.snapshotNow)))
+	}
 
 	mux.HandleFunc("PUT /v2/tables/{table}/records/{id}", a.auth(engine.ScopeWrite, a.fence(a.putRecord)))
 	mux.HandleFunc("GET /v2/tables/{table}/records/{id}", a.auth(engine.ScopeRead, a.getRecord))

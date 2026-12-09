@@ -62,6 +62,8 @@ func main() {
 	nodeID := flag.String("node", envOr("LIDB_NODE", ""), "cluster node id (empty = standalone, no election)")
 	peersFlag := flag.String("peers", envOr("LIDB_PEERS", ""), `other nodes as id=url pairs, comma separated (e.g. "n2=http://10.0.0.2:8081,n3=http://10.0.0.3:8081")`)
 	clusterTok := flag.String("cluster-token", envOr("LIDB_CLUSTER_TOKEN", ""), "shared secret for cluster endpoints (vote/heartbeat/status)")
+	allowNoRepl := flag.Bool("allow-no-replication", envBool("LIDB_ALLOW_NO_REPLICATION", false),
+		"cluster mode has election but NOT data replication; without this flag -peers refuses to start")
 	electionTO := flag.Duration("election-timeout", 2*time.Second, "leader heartbeat timeout before starting an election")
 	heartbeatIv := flag.Duration("heartbeat-interval", 300*time.Millisecond, "leader heartbeat interval")
 	sqlOn := flag.Bool("sql", envBool("LIDB_SQL", true), "serve POST /v2/sql on the main port (default on)")
@@ -70,6 +72,7 @@ func main() {
 	passwdUser := flag.String("passwd", "", "offline: set the password of this account (reads the new password from stdin or LIDB_PASSWORD) and exit")
 	tlsCert := flag.String("tls-cert", envOr("LIDB_TLS_CERT", ""), "PEM certificate file; with -tls-key the listener serves HTTPS only")
 	tlsKey := flag.String("tls-key", envOr("LIDB_TLS_KEY", ""), "PEM private key file; must be given together with -tls-cert")
+	backupRoot := flag.String("backup-root", envOr("LIDB_BACKUP_ROOT", ""), "directory that online snapshots are written under (empty = POST /v2/admin/snapshot not served)")
 	metricsPublic := flag.Bool("metrics-public", envBool("LIDB_METRICS_PUBLIC", false), "serve /v2/metrics without an API key (default off: metrics need a read key)")
 	encKeyFile := flag.String("enc-key-file", envOr("LIDB_ENC_KEY_FILE", ""), "32-byte (or 64-hex) key file; encrypts SST/WAL/vector segments at rest")
 	auditKeyFile := flag.String("audit-key-file", envOr("LIDB_AUDIT_KEY_FILE", ""), "HMAC key for the tamper-evident audit chain (32 bytes / 64 hex, keep it outside the data dir)")
@@ -230,6 +233,19 @@ func main() {
 		if len(peers) > 0 && *clusterTok == "" {
 			log.Fatalf("-cluster-token is required when -peers is set")
 		}
+		// 硬闸门：多节点模式目前只有选主，没有日志复制。
+		//
+		// 实测（三节点 9740-9742，leader 上写 50 条全部 200 确认，
+		// kill -9 掉 leader，新主当选后 SELECT COUNT(*) 报 table does not exist）：
+		// 故障切换会丢掉主上**全部已确认写入**。把它当 HA 用就是静默丢数据，
+		// 这比起不来严重得多，所以默认拒绝启动，要用人必须显式承认。
+		if len(peers) > 0 && !*allowNoRepl {
+			log.Fatalf(`refusing to start: -peers takes part in election but does NOT replicate data.
+Failover to another node LOSES EVERY WRITE the old leader had acknowledged (measured: 50/50 rows gone).
+What this mode is actually good for: a hot standby that starts empty, manual switchover, no data guarantee.
+For a real standby run a single-node primary plus a replica over /v2/changes (docs/USAGE.md → 备份与恢复).
+If you accept the data loss and only want automatic leader election, restart with -allow-no-replication.`)
+		}
 		coord, err = cluster.New(cluster.Config{
 			NodeID:            *nodeID,
 			Peers:             peers,
@@ -249,6 +265,11 @@ func main() {
 		coord.Start()
 		defer coord.Stop()
 		log.Printf("cluster mode: node %s, %d peers, election timeout %s", *nodeID, len(peers), *electionTO)
+		if len(peers) > 0 {
+			log.Printf("WARNING: cluster mode has NO data replication (replication=none). " +
+				"A failover loses every write the previous leader acknowledged. " +
+				"This node is allowed to run only because -allow-no-replication was given.")
+		}
 	}
 
 	// SQL 通道与 HTTP 共用同一份数据。引擎和分片都实现了 DocStore，这里按能力断言，
@@ -307,7 +328,7 @@ func main() {
 		log.Printf("audit mirror: %s", *auditMirror)
 	}
 
-	app := api2.New(store).WithCluster(coord).WithMetricsPublic(*metricsPublic)
+	app := api2.New(store).WithCluster(coord).WithMetricsPublic(*metricsPublic).WithBackupRoot(*backupRoot)
 	if *ratePerSec > 0 {
 		burst := *rateBurst
 		if burst <= 0 {
