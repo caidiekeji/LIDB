@@ -48,6 +48,7 @@ func (a *App) clusterVote(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Term      uint64 `json:"term"`
 		Candidate string `json:"candidate"`
+		PreVote   bool   `json:"pre_vote"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
 		fail(w, fmt.Errorf("%w: bad vote body: %v", engine.ErrInvalid, err))
@@ -57,7 +58,7 @@ func (a *App) clusterVote(w http.ResponseWriter, r *http.Request) {
 		fail(w, fmt.Errorf("%w: candidate required", engine.ErrInvalid))
 		return
 	}
-	granted, term := a.coord.HandleVote(req.Term, req.Candidate)
+	granted, term := a.coord.HandleVote(req.Term, req.Candidate, req.PreVote)
 	writeJSON(w, http.StatusOK, map[string]any{"granted": granted, "term": term, "voter": a.coord.Node()})
 }
 

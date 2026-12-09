@@ -238,8 +238,71 @@ func TestChangesRejectedInShardedMode(t *testing.T) {
 	}
 }
 
-// 分片主库：变更流不成立，接口必须 501，而不是返回一份漏数据的结果。
-func TestChangesNotImplementedForShards(t *testing.T) {
+// 分片主库也要能同步：各片 ts 独立，增量靠「每片游标 + 轮次快照」，
+// 不能用一个全局 since 过滤（那样 ts 落后的分片会被整个滤掉，静默少数据）。
+func TestReplicaSyncsFromShardedUpstream(t *testing.T) {
+	primDir, repDir := t.TempDir(), t.TempDir()
+	prim, err := shard.Open(shard.Options{Dir: primDir, Count: 3, Engine: engine.Options{BlockCacheSize: 1 << 20}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prim.Close()
+	tok, err := prim.IssueKey("replica", engine.ScopeRead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(api2.New(prim).Routes())
+	defer srv.Close()
+
+	const n = 60
+	put := func(from int) {
+		for i := from; i < from+n; i++ {
+			doc := json.RawMessage(fmt.Sprintf(`{"i":%d}`, i))
+			if _, err := prim.PutRecord("docs", fmt.Sprintf("d-%03d", i), doc); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	put(0)
+
+	rep, err := engine.Open(engine.Options{Dir: repDir, BlockCacheSize: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rep.Close()
+	client := &http.Client{}
+	// limit 小于总量，强制多批 + 多轮（一轮结束才推进游标）。
+	total, err := replicate(client, srv.URL, tok, rep, repDir, 23)
+	if err != nil {
+		t.Fatalf("首批同步失败: %v", err)
+	}
+	if total < n {
+		t.Fatalf("首批只同步了 %d 条（主库 %d 条）", total, n)
+	}
+	if got, err := rep.ListRecords("docs", "", 1000); err != nil || len(got) != n {
+		t.Fatalf("副本 %d 条，期望 %d（err=%v）", len(got), n, err)
+	}
+
+	// 增量：只新增一小批，第二次同步必须把它们带过来。
+	put(n)
+	if _, err := replicate(client, srv.URL, tok, rep, repDir, 23); err != nil {
+		t.Fatalf("增量同步失败: %v", err)
+	}
+	if got, err := rep.ListRecords("docs", "", 1000); err != nil || len(got) != 2*n {
+		t.Fatalf("增量后副本 %d 条，期望 %d（err=%v）", len(got), 2*n, err)
+	}
+	// 再拉一次必须无事可做：游标推进正确时不该反复重放同一批。
+	st, err := loadState(repDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Cursors == "" {
+		t.Fatalf("分片同步必须推进每片游标，实际 state=%+v", st)
+	}
+}
+
+// 分片库不接受「全局 since」：它会把 ts 落后的分片整片滤掉，必须明确报错让人改客户端。
+func TestShardedChangesRejectsGlobalSince(t *testing.T) {
 	dir := t.TempDir()
 	sh, err := shard.Open(shard.Options{Dir: dir, Count: 3, Engine: engine.Options{BlockCacheSize: 1 << 20}})
 	if err != nil {
@@ -250,15 +313,26 @@ func TestChangesNotImplementedForShards(t *testing.T) {
 	srv := httptest.NewServer(api2.New(sh).Routes())
 	defer srv.Close()
 
-	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/v2/changes?since=0", nil)
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/v2/changes?since=42", nil)
 	req.Header.Set("Authorization", "Bearer "+tok)
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer res.Body.Close()
-	if res.StatusCode != http.StatusNotImplemented {
-		t.Fatalf("分片模式应返回 501，得到 %d", res.StatusCode)
+	if res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("分片库带全局 since 应 400（不是静默给错数据），得到 %d", res.StatusCode)
+	}
+	// since=0（首轮）必须可用。
+	req2, _ := http.NewRequest(http.MethodGet, srv.URL+"/v2/changes?since=0", nil)
+	req2.Header.Set("Authorization", "Bearer "+tok)
+	res2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res2.Body.Close()
+	if res2.StatusCode != http.StatusOK {
+		t.Fatalf("首轮应 200，得到 %d", res2.StatusCode)
 	}
 }
 

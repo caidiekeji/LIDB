@@ -33,13 +33,14 @@ func newCluster(t *testing.T, n int) []*testNode {
 			var req struct {
 				Term      uint64 `json:"term"`
 				Candidate string `json:"candidate"`
+				PreVote   bool   `json:"pre_vote"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			if r.Header.Get("X-Arc-Cluster-Token") != token {
 				w.WriteHeader(401)
 				return
 			}
-			granted, term := node.c.HandleVote(req.Term, req.Candidate)
+			granted, term := node.c.HandleVote(req.Term, req.Candidate, req.PreVote)
 			_ = json.NewEncoder(w).Encode(map[string]any{"granted": granted, "term": term})
 		})
 		mux.HandleFunc("POST /v2/cluster/heartbeat", func(w http.ResponseWriter, r *http.Request) {
@@ -212,7 +213,7 @@ func TestOldLeaderStepsDownOnHigherTerm(t *testing.T) {
 	old := leaders(nodes)[0]
 	term := old.c.Term()
 
-	granted, cur := old.c.HandleVote(term+5, "someone-else")
+	granted, cur := old.c.HandleVote(term+5, "someone-else", false)
 	if !granted || cur != term+5 {
 		t.Fatalf("更高任期应被接受: granted=%v term=%d", granted, cur)
 	}
@@ -223,7 +224,7 @@ func TestOldLeaderStepsDownOnHigherTerm(t *testing.T) {
 		t.Fatal("StepDowns 计数应增加")
 	}
 	// 同一任期内再次投票给不同候选人要被拒绝
-	if granted, _ := old.c.HandleVote(term+5, "third-party"); granted {
+	if granted, _ := old.c.HandleVote(term+5, "third-party", false); granted {
 		t.Fatal("同一任期已投过票，不能改投")
 	}
 	// 更低任期的心跳要被拒绝
@@ -275,5 +276,62 @@ func TestConfigValidation(t *testing.T) {
 	c.cfg.Token = "secret"
 	if !c.CheckToken("secret") || c.CheckToken("secre") || c.CheckToken("") {
 		t.Fatal("CheckToken 判定错误")
+	}
+}
+
+// 主与多数派失联后必须自己下台。
+//
+// 「role=leader」只是自我声明，不是别人的认可。一个被网络隔离的主如果无限期
+// 自认为主，就会在多数派已经选出新主之后继续接受写入——两边同时写，事后无法合并。
+// 判据只能是「最近一次拿到多数派 ack 是什么时候」，超过租约就下台。
+func TestLeaderResignsWithoutQuorum(t *testing.T) {
+	nodes := newCluster(t, 3)
+	waitFor(t, 5*time.Second, "首个主", func() bool { return len(leaders(nodes)) == 1 })
+	lead := leaders(nodes)[0]
+
+	// 让另外两个节点彻底不可达（等价于主被网络隔离）。
+	for _, n := range nodes {
+		if n != lead {
+			n.c.Stop()
+			n.srv.Close()
+		}
+	}
+
+	// lease = 2×ElectionTimeout(400ms) = 800ms，留足观察窗口。
+	waitFor(t, 5*time.Second, "失联的主自己下台", func() bool { return !lead.c.IsLeader() })
+	st := lead.c.Status()
+	if st.LeaseLost == 0 {
+		t.Fatalf("应记录 lease_lost，实际 status=%+v", st)
+	}
+	if st.LeaseErr == "" {
+		t.Fatalf("应记录下台原因，实际 %+v", st)
+	}
+}
+
+// 孤立节点不能靠「不停 term++」在恢复联系后把健康的主踢下去。
+// 预投票拿不到多数就止步：term 不变、不写盘。
+func TestIsolatedNodeDoesNotInflateTerm(t *testing.T) {
+	dir := t.TempDir()
+	// 两个 peer 指向不可达地址：这个节点永远拿不到多数派。
+	c, err := New(Config{
+		NodeID:            "lonely",
+		Peers:             map[string]string{"a": "http://127.0.0.1:1", "b": "http://127.0.0.1:2"},
+		Token:             "t",
+		ElectionTimeout:   60 * time.Millisecond,
+		HeartbeatInterval: 20 * time.Millisecond,
+		StatePath:         filepath.Join(dir, "lonely.raft.state"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Start()
+	defer c.Stop()
+
+	time.Sleep(600 * time.Millisecond) // 10 个选举超时
+	if c.IsLeader() {
+		t.Fatal("拿不到多数派却自认主")
+	}
+	if term := c.Term(); term > 1 {
+		t.Fatalf("孤立节点把 term 涨到 %d；预投票应拦住（term 不该超过 1）", term)
 	}
 }

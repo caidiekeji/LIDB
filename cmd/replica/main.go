@@ -38,12 +38,20 @@ type page struct {
 	After    string   `json:"after"`
 	MaxTs    uint64   `json:"max_ts"`
 	LastTs   uint64   `json:"last_ts"`
+	// 分片库用这两个字段做增量：Cursors 是「每片已同步到的 ts」，Round 是本轮
+	// 开始时刻每片的 ts 快照。单库模式下它们为空串。
+	Cursors string `json:"cursors"`
+	Round   string `json:"round"`
+	Sharded bool   `json:"sharded"`
 }
 
 // state 是副本 checkpoint：ts 表示「ts<=ts 的变更都已应用」，after 是上一批最后一条 key。
+// 分片库没有全局 ts，用 Cursors（每片水位）与 Round（本轮开始时的各片 ts）代替 Ts。
 type state struct {
-	Ts    uint64 `json:"ts"`
-	After string `json:"after"`
+	Ts      uint64 `json:"ts"`
+	After   string `json:"after"`
+	Cursors string `json:"cursors,omitempty"`
+	Round   string `json:"round,omitempty"`
 }
 
 func statePath(dir string) string { return filepath.Join(dir, "_replica.state") }
@@ -89,6 +97,12 @@ func pullOnce(client *http.Client, base, key string, eng *engine.Engine, dir str
 	if st.After != "" {
 		q.Set("after", st.After)
 	}
+	if st.Cursors != "" {
+		q.Set("cursors", st.Cursors)
+	}
+	if st.Round != "" {
+		q.Set("round", st.Round)
+	}
 	req, err := http.NewRequest(http.MethodGet, base+"/v2/changes?"+q.Encode(), nil)
 	if err != nil {
 		return 0, false, err
@@ -126,7 +140,16 @@ func pullOnce(client *http.Client, base, key string, eng *engine.Engine, dir str
 	if p.MaxTs > next.Ts {
 		next.Ts = p.MaxTs
 	}
-	if p.RawCount < limit {
+	if p.Sharded {
+		// 分片库：本轮用 round 做 ts 过滤的基准，游标靠 after 推进。
+		next.Round = p.Round
+		if p.RawCount < limit {
+			// 一轮扫完：本轮见过所有键的最新版本，每片水位可以推进到 round。
+			next.Cursors = p.Round
+			next.Round = ""
+			next.After = ""
+		}
+	} else if p.RawCount < limit {
 		// 本批没装满说明已到末尾：下一趟从新的 ts 起、游标清零，
 		// 否则「ts 更新但键更小」的记录会被 after 游标挡掉。
 		next.After = ""

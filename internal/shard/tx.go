@@ -3,6 +3,7 @@ package shard
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -15,7 +16,8 @@ import (
 // 单分片内的批写是引擎自己的事务，天然原子；跨分片没有共享的写锁、也没有全局提交序号，
 // 所以这里用「协调记录 + 幂等重放」：
 //
-//  1. 把整个批按分片分组，写成一条协调记录 #tx|<id>（含表名、每片要执行的 ops）；
+//  1. 把整个批写成一条协调记录 #tx|<id>（含表名与 ops，**不写分片号**——
+//     分片数会因为 Reshard 变，按旧编号重放会把数据写进「读路径不会去查」的分片）；
 //  2. 逐片执行，每片带自己的幂等 token（txid#片号），重复执行不会重复生效；
 //  3. 全部成功后写一条幂等结果 #txidem|<客户端 token>，再删协调记录。
 //
@@ -36,8 +38,12 @@ const (
 	txInternalTTL = 30 * 24 * 3600
 )
 
+// txGroup 是协调记录里的一组操作。
+//
+// Shard 只用于读旧记录（0.20.0 及之前写下的那些），重放时一律按**当前**路由重算：
+// 分片数改过之后，旧编号指向的分片已经不是这个 key 该去的地方了。
 type txGroup struct {
-	Shard int         `json:"shard"`
+	Shard int         `json:"shard,omitempty"`
 	Ops   []engine.Op `json:"ops"`
 }
 
@@ -105,7 +111,12 @@ func (s *Shards) batchCrossShard(table string, groups []txGroup, token string) (
 		return engine.BatchResult{Ts: ts, Applied: applied, Idempotent: true}, nil
 	}
 	id := txIDFromToken(token)
-	rec := txRecord{ID: id, Table: table, Token: token, Groups: groups, Created: time.Now().Unix()}
+	// 协调记录只存 ops，不存分片号：重放时按当前分片数重新路由（见 applyTxRecord）。
+	var all []engine.Op
+	for _, g := range groups {
+		all = append(all, g.Ops...)
+	}
+	rec := txRecord{ID: id, Table: table, Token: token, Groups: []txGroup{{Ops: all}}, Created: time.Now().Unix()}
 	raw, err := json.Marshal(rec)
 	if err != nil {
 		return engine.BatchResult{}, err
@@ -130,15 +141,37 @@ func (s *Shards) batchCrossShard(table string, groups []txGroup, token string) (
 	return engine.BatchResult{Ts: ts, Applied: applied}, nil
 }
 
-// applyTxRecord 逐片重放；每片的幂等 token 是 txid#片号，重复执行不会重复生效。
+// applyTxRecord 重放协调记录：把记录里的 ops 按**当前**分片数重新路由后逐片执行。
+//
+// 为什么不能直接用记录里的片号：Reshard 会改 len(s.engines)，同一个 key 的路由结果变了。
+// 按旧编号落盘，数据会写进一个新布局下不会被读到的分片——GetRecord 查不到，
+// 而 pending 已经清零、/v2/ready 也是绿的，属于最难查的静默错位。
+//
+// 幂等 token 仍是 txid#片号：同一布局下重复重放不会重复生效；布局变了以后
+// 同一个 key 会按新布局重写一遍（doc 相同，最终状态一致，只是多一个版本）。
 func (s *Shards) applyTxRecord(rec txRecord) (uint64, int, error) {
 	var maxTs uint64
 	applied := 0
+	// 先把所有组摊平：旧记录按片分过组，重放要按新布局重新分。
+	var all []engine.Op
 	for _, g := range rec.Groups {
-		if g.Shard < 0 || g.Shard >= len(s.engines) {
-			return maxTs, applied, fmt.Errorf("%w: tx %s refers to shard %d out of range", engine.ErrInvalid, rec.ID, g.Shard)
+		all = append(all, g.Ops...)
+	}
+	if len(all) == 0 {
+		return 0, 0, nil
+	}
+	buckets := make(map[int][]engine.Op, len(s.engines))
+	order := make([]int, 0, len(s.engines))
+	for _, op := range all {
+		i := s.shardIndex(rec.Table, op.ID)
+		if _, ok := buckets[i]; !ok {
+			order = append(order, i)
 		}
-		res, err := s.engines[g.Shard].Batch(rec.Table, g.Ops, nil, rec.ID+"#"+strconv.Itoa(g.Shard), txInternalTTL)
+		buckets[i] = append(buckets[i], op)
+	}
+	sort.Ints(order)
+	for _, i := range order {
+		res, err := s.engines[i].Batch(rec.Table, buckets[i], nil, rec.ID+"#"+strconv.Itoa(i), txInternalTTL)
 		if err != nil {
 			return maxTs, applied, err
 		}

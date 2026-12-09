@@ -17,6 +17,12 @@ var ErrNotFound = errors.New("arc: key not found")
 // ErrBackpressure 表示引擎当前不接受新的写：要么后台刷盘一直失败（bgErr），
 // 要么内存表已经超过硬上限还没刷下去。调用方应当把请求挡回（HTTP 503 + Retry-After），
 // 而不是排队等着——排队只会把内存吃光。
+// ErrWALSyncFailed 表示 WAL fsync 失败：这一批写入已进内存表（对读可见）但没有
+// 确认落盘。失败的 fsync 之后文件状态不可知，所以引擎进只读，直到重启。
+// 这是**二义性**：调用方拿到错误，数据却可能已生效——必须让调用方知道，而不是
+// 让它以为「写失败了」而去写别的值。
+var ErrWALSyncFailed = errors.New("arc: wal fsync failed (writes are visible but not durable; engine is read-only until restart)")
+
 var ErrBackpressure = errors.New("arc: write backpressure (flush failing or memtable over hard limit)")
 
 // ErrFlushPending 表示一张不可变内存表正在等刷盘，此刻不能开始新的刷盘。
@@ -100,6 +106,11 @@ type DB struct {
 	bgCh   chan struct{}
 	stopCh chan struct{}
 	bgWG   sync.WaitGroup
+	// syncErr 是「WAL fsync 失败」：数据已进内存表（对读可见），但没有确认落盘。
+	// 一次 fsync 失败之后文件状态不可知，继续写会把「已确认成功」的范围搅乱，
+	// 所以直接进只读，直到重启（重启靠 WAL 回放决定真相）。
+	syncErr   error
+	syncFails uint64
 	// bgErr 是「致命到必须拒绝写」的后台错误：刷盘写不出 SST、MANIFEST 落不了盘。
 	// 参照 RocksDB 的 Background Error Handling：这类错误默认把库切成只读，
 	// 拒绝后续写，而不是继续收写然后假装刷盘成功。
@@ -412,7 +423,16 @@ func (d *DB) write(ops []op) (uint64, error) {
 	// 落盘放在放开 writeMu 之后：这期间别的写者可以继续追加，
 	// 它们的请求会被同一次 fsync 顺带覆盖（组提交）。
 	if err := w.syncAt(target); err != nil {
-		return ts, err
+		// 这一条已经 apply 到内存表（对读可见），但没确认落盘——调用方拿到错误时
+		// 库里的状态是「可能生效、也可能重启后消失」。这种二义性只能靠停写消除：
+		// 继续接受写入会让「哪些提交真的落了盘」彻底无法界定。
+		d.mu.Lock()
+		d.syncFails++
+		if d.syncErr == nil {
+			d.syncErr = err
+		}
+		d.mu.Unlock()
+		return ts, fmt.Errorf("%w: %v (this commit is visible to readers but not confirmed durable; the engine now rejects writes until restart)", ErrWALSyncFailed, err)
 	}
 
 	d.afterCommit(size)
@@ -424,6 +444,9 @@ func (d *DB) write(ops []op) (uint64, error) {
 //     然后在重启时一次性丢给 WAL 回放（RocksDB 同样把这类错误升级成只读）；
 //   - 内存表超过 4 倍阈值：后台已经跟不上，必须真背压，而不是无限吃内存。
 func (d *DB) admitWriteLocked() error {
+	if d.syncErr != nil {
+		return fmt.Errorf("%w: %v", ErrWALSyncFailed, d.syncErr)
+	}
 	if d.bgErr != nil {
 		return fmt.Errorf("%w: %v", ErrBackpressure, d.bgErr)
 	}
@@ -514,6 +537,9 @@ func (d *DB) Ready() error {
 	defer d.mu.RUnlock()
 	if d.closed {
 		return errors.New("arc: db closed")
+	}
+	if d.syncErr != nil {
+		return fmt.Errorf("%w: %v", ErrWALSyncFailed, d.syncErr)
 	}
 	return d.bgErr
 }
@@ -1161,6 +1187,7 @@ func (d *DB) writeOutputGC(it iterator, target int64, background bool, gc *gcPla
 		last    string
 		cur     string // 当前 user key（用于按 key 计保留版本数）
 		seen    int    // 当前 key 已输出的版本数
+		oldSeen int    // 当前 key 已输出的「ts < Cut」版本数（配额只算历史版本）
 		dead    bool   // 当前 key 已判定整体消失（底层过窗墓碑）
 		dropped int64
 	)
@@ -1195,7 +1222,7 @@ func (d *DB) writeOutputGC(it iterator, target int64, background bool, gc *gcPla
 		e := it.entry()
 		if gc != nil {
 			if e.k.user != cur {
-				cur, seen, dead = e.k.user, 0, false
+				cur, seen, oldSeen, dead = e.k.user, 0, 0, false
 			}
 			drop := false
 			switch {
@@ -1205,12 +1232,24 @@ func (d *DB) writeOutputGC(it iterator, target int64, background bool, gc *gcPla
 			case e.k.ts < gc.Cut:
 				keep := gc.Keep
 				if gc.Bottom {
-					// 最底层：该 key 在整个库里只剩这一份，保留 1 个版本即可，
+					// 最底层：该 key 在整个库里只剩这一份，按最小配额处理，
 					// 否则下一代压实还得再搬一遍这些注定要被丢的旧版本。
 					keep = 1
 				}
-				if seen >= keep {
+				// 配额只数「ts < Cut 的版本」，且最新那一版已经占了 1 个位。
+				// 关键：配额至少为 1——第一个 ts < Cut 的版本是「历史上界版本」，
+				// EarliestTs(= Cut) 处的读要的是「ts <= Cut 的最新一版」，就是它。
+				// 原来用 seen（含 ts >= Cut 的版本）做配额，热点键在窗口内改够 Keep 次
+				// 之后边界版本就被挤掉，ts == EarliestTs 的读变成 key not found——
+				// 那是错答案，不是 history_unavailable。
+				quota := keep - 1
+				if quota < 1 {
+					quota = 1
+				}
+				if oldSeen >= quota {
 					drop = true
+				} else {
+					oldSeen++
 				}
 			case gc.Bottom && e.del && e.k.ts <= gc.Cut:
 				// 墓碑要多留一格：ts == Cut 的那一个还能被读到（EarliestTs 之内的历史保证可读），

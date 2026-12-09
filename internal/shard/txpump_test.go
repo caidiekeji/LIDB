@@ -111,3 +111,68 @@ func TestTxPumpReplaysWithoutRestart(t *testing.T) {
 		t.Fatalf("协调记录应已清理: n=%d err=%v", len(kv), err)
 	}
 }
+
+// 协调记录里不能存分片号：Reshard 之后按旧编号重放会把数据写进「读路径不会
+// 去查」的分片——pending 清零、/v2/ready 变绿，但 GetRecord 查不到。
+func TestTxReplayFollowsCurrentRoutingAfterReshard(t *testing.T) {
+	dir := t.TempDir()
+	s := openTest(t, dir, 2)
+	defer s.Close()
+
+	// 找一个在 2 片与 3 片布局下路由结果不同的 id。
+	id := ""
+	for i := 0; i < 500 && id == ""; i++ {
+		cand := fmt.Sprintf("move-%03d", i)
+		if shardIndexFor(2, "t", cand) != shardIndexFor(3, "t", cand) {
+			id = cand
+		}
+	}
+	if id == "" {
+		t.Fatal("找不到路由会变的 id（用例前提）")
+	}
+	oldShard := shardIndexFor(2, "t", id)
+
+	// 一条「旧布局」下写下的协调记录：只补写这一条，正文还没落盘。
+	rec := txRecord{ID: "rec-move", Table: "t", Token: "tok-move", Groups: []txGroup{
+		{Shard: oldShard, Ops: []engine.Op{{ID: id, Doc: json.RawMessage(`{"v":"moved"}`)}}},
+	}}
+
+	// 先改分片数（此时没有 pending，允许），再重放。
+	if _, err := s.Reshard(3); err != nil {
+		t.Fatalf("reshard: %v", err)
+	}
+	if len(s.engines) != 3 {
+		t.Fatalf("分片数 = %d，期望 3", len(s.engines))
+	}
+	if _, _, err := s.applyTxRecord(rec); err != nil {
+		t.Fatalf("重放: %v", err)
+	}
+
+	v, _, err := s.GetRecord("t", id)
+	if err != nil {
+		t.Fatalf("重放后 GetRecord 查不到（写进了旧分片）: %v", err)
+	}
+	if string(v) != `{"v":"moved"}` {
+		t.Fatalf("读到 %s", v)
+	}
+	// 再钉一次落点：必须在新布局下该去的那个分片里。
+	if got, _, err := s.engines[shardIndexFor(3, "t", id)].GetRecord("t", id); err != nil {
+		t.Fatalf("数据不在新路由算出的分片上: %v", err)
+	} else if string(got) != `{"v":"moved"}` {
+		t.Fatalf("新路由分片上的值 = %s", got)
+	}
+}
+
+// 有未补完的跨片事务时不许改分片数：一半老布局、一半新布局写出来的库无法自证正确。
+func TestReshardRefusesWhileTxPending(t *testing.T) {
+	s := openTest(t, t.TempDir(), 2)
+	defer s.Close()
+	s.setPending(1)
+	defer s.setPending(0)
+	if _, err := s.Reshard(3); !errors.Is(err, engine.ErrConflict) {
+		t.Fatalf("pending>0 时 Reshard 应报 ErrConflict，实际 %v", err)
+	}
+	if len(s.engines) != 2 {
+		t.Fatalf("被拒绝的分片数不该变，实际 %d", len(s.engines))
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -287,6 +288,10 @@ func fail(w http.ResponseWriter, err error) {
 		code, kind = http.StatusForbidden, "forbidden"
 	case errors.Is(err, sqlcore.ErrForbidden):
 		code, kind = http.StatusForbidden, "forbidden"
+	case errors.Is(err, arc.ErrWALSyncFailed):
+		// 数据和落盘已经二义了：再重试也不会变好，必须让人来查盘。
+		// 用 503 + 明确的 code，运维看 code 就知道要重启而不是重试。
+		code, kind = http.StatusServiceUnavailable, "wal_sync_failed"
 	case errors.Is(err, arc.ErrBackpressure):
 		// 引擎明确表示「现在不收写」：503 + Retry-After，让调用方退避重试，
 		// 而不是当成 500 业务错误、更不是当成成功。
@@ -383,6 +388,7 @@ func (a *App) stats(w http.ResponseWriter, _ *http.Request) {
 			"level_files": st.LevelFiles, "sst_files": st.SSTFiles, "last_ts": st.LastTs,
 			"compactions": st.Compactions, "compact_ms": st.CompactMs,
 			"bg_error": st.BgErr, "flush_fails": st.FlushFails,
+			"wal_error": st.SyncErr, "wal_sync_fails": st.SyncFails,
 			"compact_error": st.CompactErr, "retained_wal": st.RetainWAL,
 			"earliest_ts": st.EarliestTs,
 			"cache":       map[string]any{"hits": st.CacheHits, "misses": st.CacheMisses, "bytes": st.CacheBytes},
@@ -425,10 +431,21 @@ func (a *App) metrics(w http.ResponseWriter, _ *http.Request) {
 	fmt.Fprintf(&b, "lidb_compactions_total %d\n", st.Compactions)
 	fmt.Fprintf(&b, "lidb_earliest_ts %d\n", st.EarliestTs)
 	fmt.Fprintf(&b, "lidb_bg_error %d\n", boolNum(st.BgErr != ""))
+	fmt.Fprintf(&b, "lidb_wal_sync_fails_total %d\n", st.SyncFails)
+	fmt.Fprintf(&b, "lidb_wal_error %d\n", boolNum(st.SyncErr != ""))
 	fmt.Fprintf(&b, "lidb_flush_fails_total %d\n", st.FlushFails)
 	fmt.Fprintf(&b, "lidb_retained_wal %d\n", st.RetainWAL)
 	fmt.Fprintf(&b, "lidb_tx_pending %d\n", st.TxPending)
 	fmt.Fprintf(&b, "lidb_compaction_millis_total %d\n", st.CompactMs)
+	if a.coord != nil {
+		cs := a.coord.Status()
+		fmt.Fprintf(&b, "lidb_is_leader %d\n", boolNum(cs.Role == cluster.RoleLeader))
+		fmt.Fprintf(&b, "lidb_term %d\n", cs.Term)
+		fmt.Fprintf(&b, "lidb_lease_lost_total %d\n", cs.LeaseLost)
+		if !cs.LastQuorum.IsZero() {
+			fmt.Fprintf(&b, "lidb_last_quorum_unix %d\n", cs.LastQuorum.Unix())
+		}
+	}
 	a.latMu.Lock()
 	routes := make([]string, 0, len(a.lat))
 	for k := range a.lat {
@@ -975,9 +992,18 @@ func (a *App) searchVectors(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"hits": hits, "took_ms": float64(time.Since(start).Microseconds()) / 1000})
 }
 
-// exporter 由单库实现：分片模式下没有全局有序的 ts，变更流不成立，直接 501 而不是给错数据。
+// exporter 由单库实现：全局 ts 有序，直接按 (since, after) 吐变更。
 type exporter interface {
 	Export(since uint64, after string, limit int) (engine.ExportResult, error)
+}
+
+// shardExporter 由分片库实现：各片 ts 独立，增量靠「每片游标 + 轮次快照」，
+// 不能用一个全局 since 过滤（会把 ts 落后的分片整个滤掉）。
+//
+// cursors[i] 是第 i 片已同步到的 ts；round[i] 是本轮开始时刻第 i 片的 LastTs，
+// 由服务端在 after=="" 时快照、客户端原样回传。
+type shardExporter interface {
+	Export(after string, limit int, cursors, round []uint64) (engine.ExportResult, []uint64, error)
 }
 
 type changeJSON struct {
@@ -987,16 +1013,123 @@ type changeJSON struct {
 	Value []byte `json:"value,omitempty"` // encoding/json 自动 base64
 }
 
+// parseCursorList 解析 "0:100,1:50" 形式的按片游标，返回定长数组（缺项补 0）。
+// 也接受逗号分隔的纯数字列表（片号即下标）。
+func parseCursorList(raw string) ([]uint64, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var out []uint64
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if i := strings.IndexByte(part, ':'); i >= 0 {
+			idx, err1 := strconv.Atoi(strings.TrimSpace(part[:i]))
+			val, err2 := strconv.ParseUint(strings.TrimSpace(part[i+1:]), 10, 64)
+			if err1 != nil || err2 != nil || idx < 0 {
+				return nil, fmt.Errorf("%w: bad cursor item %q", engine.ErrInvalid, part)
+			}
+			for len(out) <= idx {
+				out = append(out, 0)
+			}
+			out[idx] = val
+			continue
+		}
+		val, err := strconv.ParseUint(part, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("%w: bad cursor item %q", engine.ErrInvalid, part)
+		}
+		out = append(out, val)
+	}
+	return out, nil
+}
+
+func formatCursorList(xs []uint64) string {
+	parts := make([]string, 0, len(xs))
+	for i, v := range xs {
+		parts = append(parts, strconv.Itoa(i)+":"+strconv.FormatUint(v, 10))
+	}
+	return strings.Join(parts, ",")
+}
+
+// changesSharded 输出分片库的增量变更流。
+//
+// 语义与单库不同，必须让客户端看得见：ts 不是全局的，所以响应里给 round（本轮各片
+// 的 ts 快照），客户端一轮结束（raw_count < limit）后把 cursors 推进成 round。
+func (a *App) changesSharded(w http.ResponseWriter, q url.Values, sx shardExporter) {
+	var since uint64
+	if v := q.Get("since"); v != "" {
+		n, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			fail(w, fmt.Errorf("%w: bad since", engine.ErrInvalid))
+			return
+		}
+		since = n
+	}
+	limit := 0
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			fail(w, fmt.Errorf("%w: bad limit", engine.ErrInvalid))
+			return
+		}
+		limit = n
+	}
+	cursors, err := parseCursorList(q.Get("cursors"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	round, err := parseCursorList(q.Get("round"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	if len(cursors) == 0 && since > 0 {
+		// 老客户端把 max_ts 当下一次 since：分片库里这个值没有全局意义，
+		// 直接当成「每片都至少到这个 ts」会漏数据，所以只能拒绝。
+		fail(w, fmt.Errorf("%w: a sharded database has no global ts; use cursors/round from the previous response instead of since",
+			engine.ErrInvalid))
+		return
+	}
+	page, next, err := sx.Export(q.Get("after"), limit, cursors, round)
+	if err != nil {
+		a.errs.Add(1)
+		fail(w, err)
+		return
+	}
+	out := make([]changeJSON, 0, len(page.Changes))
+	for _, c := range page.Changes {
+		out = append(out, changeJSON{Key: c.Key, Ts: c.Ts, Del: c.Del, Value: c.Value})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"changes":   out,
+		"count":     len(out),
+		"raw_count": page.RawCount,
+		"after":     page.After,
+		"cursors":   formatCursorList(cursors),
+		"round":     formatCursorList(next),
+		"sharded":   true,
+		"last_ts":   a.eng.LastTs(),
+	})
+}
+
 // changes 输出增量变更流，供只读副本拉取。
 func (a *App) changes(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	if sx, ok := a.eng.(shardExporter); ok {
+		a.changesSharded(w, q, sx)
+		return
+	}
 	ex, ok := a.eng.(exporter)
 	if !ok {
 		writeJSON(w, http.StatusNotImplemented, map[string]any{"error": map[string]string{
-			"code": "not_implemented", "message": "changes feed is only available in single-engine mode",
+			"code": "not_implemented", "message": "changes feed is only available in single-engine or sharded mode",
 		}})
 		return
 	}
-	q := r.URL.Query()
 	var since uint64
 	if v := q.Get("since"); v != "" {
 		n, err := strconv.ParseUint(v, 10, 64)

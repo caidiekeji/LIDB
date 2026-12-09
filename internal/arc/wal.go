@@ -3,9 +3,11 @@ package arc
 import (
 	"bufio"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -13,7 +15,11 @@ import (
 )
 
 // wal 是追加写的预写日志：每条记录是 [crc32(4)][len(4)][payload]。
-// 恢复时遇到长度越界或校验失败即视为尾部残写，截断到最后一个完整记录。
+//
+// 恢复时遇到长度越界或校验失败要分两种情况：**尾部残写**（掉电时最后一条没写完）
+// 截断即可；**中段损坏**（坏点之后还能解出完整且校验通过的记录）说明已提交的
+// 记录被截掉过——直接截断等于静默丢掉已提交数据，必须拒绝启动。
+// 判据见 hasIntactRecordAfter。
 //
 // 加密模式下文件变成 wal-%06d.enc，头部 16 字节是 ["ARCSWAL1"][keyID]，
 // payload 换成 GCM 密文（len 记的是密文长度，CRC 也覆盖密文）。
@@ -41,6 +47,8 @@ type wal struct {
 	// writeHook 仅用于测试：注入「写了一半就报错」，验证半写残条会被截断而不是
 	// 留在文件里污染后续记录。生产路径为 nil，只多一次 nil 判断。
 	writeHook func([]byte) (int, error)
+	// syncHook 仅用于测试：替换 f.Sync，注入 fsync 失败。生产路径为 nil。
+	syncHook func() error
 }
 
 type syncWaiter struct {
@@ -251,7 +259,11 @@ func (w *wal) syncLoop() {
 		w.mu.Lock()
 		var err error
 		if !w.closed {
-			err = w.f.Sync()
+			syncFn := w.f.Sync
+			if w.syncHook != nil {
+				syncFn = w.syncHook
+			}
+			err = syncFn()
 			if err == nil {
 				w.synced = w.off // fsync 覆盖调用时刻已写入的全部字节
 				w.syncs++
@@ -320,14 +332,17 @@ func replayWAL(path string, mem *memtable, c *cipherBox) (lastTs uint64, err err
 			return 0, fmt.Errorf("%w: %s", ErrEncryptionRequired, path)
 		}
 	}
+	bad := "" // 尾部停止的原因：short=长度越界（掉电半写），crc/decode=记录内容坏了
 	for off+8 <= len(data) {
 		want := binary.LittleEndian.Uint32(data[off : off+4])
 		n := int(binary.LittleEndian.Uint32(data[off+4 : off+8]))
 		if n <= 0 || off+8+n > len(data) {
+			bad = "short"
 			break
 		}
 		payload := data[off+8 : off+8+n]
 		if crc32.ChecksumIEEE(payload) != want {
+			bad = "crc"
 			break
 		}
 		if encrypted {
@@ -340,6 +355,7 @@ func replayWAL(path string, mem *memtable, c *cipherBox) (lastTs uint64, err err
 		}
 		ts, ops, err := decodeBatch(payload)
 		if err != nil {
+			bad = "decode"
 			break
 		}
 		for _, o := range ops {
@@ -352,11 +368,66 @@ func replayWAL(path string, mem *memtable, c *cipherBox) (lastTs uint64, err err
 		good = off
 	}
 	if good != len(data) {
+		// 坏了，但要先判断是「尾部残写」还是「中段损坏」。
+		// 中段损坏时截断会把后面那些已经 fsync 过、上层认为成功的提交一起删掉，
+		// 而且没有任何日志——之后所有「数据怎么少了」都查不出来。
+		if pos, ok := hasIntactRecordAfter(data, good, c, fileID); ok {
+			return lastTs, fmt.Errorf("%w: %s: 偏移 %d 处的记录损坏，但它之后偏移 %d 处仍有完整记录；"+
+				"这是中段损坏，不是尾部残写。拒绝自动截断（会丢掉已提交数据）。"+
+				"请备份该目录后人工确认：截掉 [%d,%d) 这段坏区再启动，或从备份/副本恢复",
+				ErrWALCorrupt, path, good, pos, good, pos)
+		}
+		if bad == "crc" || bad == "decode" {
+			// 长度合法但内容坏了 = 已经写完整的一条记录被损坏（位翻转/坏扇区）。
+			// 它不是「没写完的尾巴」，丢掉的是可能已经 fsync 过、上层认为成功的提交，
+			// 所以要留痕：出问题时能对上「某一刻少了一条」。
+			logf("arc: %s: 尾部记录校验失败（丢弃 %d 字节），该条提交可能已丢失", path, len(data)-good)
+		}
 		if err := os.Truncate(path, int64(good)); err != nil {
 			return lastTs, err
 		}
 	}
 	return lastTs, nil
+}
+
+// logf 是诊断输出口。默认写标准库日志；测试可替换成收集器。
+var logf = log.Printf
+
+// ErrWALCorrupt 表示 WAL 在中段损坏：坏记录之后还有完整记录，
+// 截断会丢已提交数据，所以拒绝启动。
+var ErrWALCorrupt = errors.New("arc: wal corrupted in the middle")
+
+// hasIntactRecordAfter 判断 data[from:] 里是否存在一条「长度合法 + CRC 通过 +
+// 能解出合法批次」的完整记录。存在就意味着 from 处的损坏在中段。
+//
+// 逐字节滑动而不是按记录边界跳：损坏可能落在长度字段上，按记录头跳会直接跳飞。
+// 只有长度合法时才做 CRC（翻一个字节时绝大多数位置的长度字段都越界），
+// 所以一次真实损坏的扫描开销是 O(文件长度)，不是 O(长度 × payload)。
+func hasIntactRecordAfter(data []byte, from int, c *cipherBox, fileID uint64) (int, bool) {
+	for pos := from; pos+8 <= len(data); pos++ {
+		want := binary.LittleEndian.Uint32(data[pos : pos+4])
+		n := int(binary.LittleEndian.Uint32(data[pos+4 : pos+8]))
+		if n <= 0 || pos+8+n > len(data) {
+			continue
+		}
+		payload := data[pos+8 : pos+8+n]
+		if crc32.ChecksumIEEE(payload) != want {
+			continue
+		}
+		if c != nil {
+			// 加密 WAL 的 CRC 覆盖密文，解出来才能验批次结构。
+			plain, err := c.open(payload, encAAD(fileID, int64(pos)))
+			if err != nil {
+				continue
+			}
+			payload = plain
+		}
+		if _, _, err := decodeBatch(payload); err != nil {
+			continue
+		}
+		return pos, true
+	}
+	return 0, false
 }
 
 func decodeBatch(payload []byte) (uint64, []op, error) {

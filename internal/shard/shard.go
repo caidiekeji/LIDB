@@ -312,6 +312,69 @@ func (s *Shards) LockKeys() (map[string]uint64, error) { return s.engines[0].Loc
 func (s *Shards) PruneLocks() int { return s.engines[0].PruneLocks() }
 
 // LastTs 取各分片的最大提交号：集群视角只需要单调上界。
+// Export 输出增量变更流，供只读副本拉取（分片库同样可用）。
+//
+// 分片库没有「全局有序 ts」：每片的提交序号各自独立，用同一个 since 过滤会把
+// ts 落后的分片里的变更全滤掉。所以增量靠两个数组，都按片号索引：
+//
+//   - cursors[i]：第 i 片「上一轮已经确认同步到」的 ts；
+//   - round[i]：本轮开始时刻第 i 片的 LastTs（服务端在本轮第一次请求时快照，客户端原样回传）。
+//
+// 一轮 = after 从空扫到末尾。轮次结束（raw_count < limit）时，本轮见过了所有键的
+// 最新版本，于是 cursors 可以整体推进到 round。轮次中途不推进 ts，只用 after 翻页，
+// 这样「ts 更大但 key 更小」的更新不会因为游标已经越过它而漏掉。
+//
+// 只在单库模式下无意义地传 since 的调用方（例如旧的 replica）会得到 since=0 的全量轮。
+func (s *Shards) Export(after string, limit int, cursors, round []uint64) (engine.ExportResult, []uint64, error) {
+	if err := s.awaitTx(); err != nil {
+		return engine.ExportResult{}, round, err
+	}
+	s.barrier.RLock()
+	defer s.barrier.RUnlock()
+	if limit <= 0 {
+		limit = 500
+	}
+	if limit > 5000 {
+		limit = 5000
+	}
+	pick := func(xs []uint64, i int) uint64 {
+		if i < len(xs) {
+			return xs[i]
+		}
+		return 0
+	}
+	// 本轮开始：快照各片 LastTs。之后所有过滤都用这份快照，不能边扫边变。
+	next := make([]uint64, len(s.engines))
+	for i := range s.engines {
+		if after == "" && len(round) == len(s.engines) && round[i] > 0 {
+			next[i] = round[i]
+		} else if after == "" {
+			next[i] = s.engines[i].LastTs()
+		} else if i < len(round) {
+			next[i] = round[i]
+		}
+	}
+	var all []engine.Change
+	for i, e := range s.engines {
+		res, err := e.Export(pick(cursors, i), after, limit)
+		if err != nil {
+			return engine.ExportResult{}, next, err
+		}
+		all = append(all, res.Changes...)
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].Key < all[j].Key })
+	// RawCount 必须是「合并后、截断前」的条数：副本靠 raw_count < limit 判断一轮结束。
+	rawCount := len(all)
+	if len(all) > limit {
+		all = all[:limit]
+	}
+	out := engine.ExportResult{RawCount: rawCount, Changes: all}
+	if len(all) > 0 {
+		out.After = all[len(all)-1].Key
+	}
+	return out, next, nil
+}
+
 func (s *Shards) LastTs() uint64 {
 	s.barrier.RLock()
 	defer s.barrier.RUnlock()

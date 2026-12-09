@@ -53,6 +53,10 @@ type Config struct {
 	ElectionTimeout time.Duration
 	// HeartbeatInterval 是主发心跳的间隔。默认 300ms。
 	HeartbeatInterval time.Duration
+	// LeaseTimeout 是「多久拿不到多数派 ack 就必须下台」。默认 2×ElectionTimeout。
+	// 判据是「别人的认可」，不是本节点自己的 role：一个被网络隔离的主
+	// 自认为主毫无意义，多数派那边早就选出新主了。
+	LeaseTimeout time.Duration
 	// Client 可选，测试里可以注入带超时的 client。
 	Client *http.Client
 	// Now 可选，测试里注入假时钟（当前实现只用它做超时判断，接口保持简单）。
@@ -73,6 +77,11 @@ type Status struct {
 	LastHeartbeat time.Time `json:"last_heartbeat"`
 	Elections     uint64    `json:"elections"`
 	StepDowns     uint64    `json:"step_downs"`
+	// LastQuorum 是最近一次确认多数派在线的时刻；LeaseLost 是因失联下台的次数。
+	// 主节点如果一直「自认为主」，这两个字段是唯一能从外部看出问题的证据。
+	LastQuorum time.Time `json:"last_quorum"`
+	LeaseLost  uint64    `json:"lease_lost"`
+	LeaseErr   string    `json:"lease_error,omitempty"`
 }
 
 // Coordinator 维持本节点的任期、投票与主身份。
@@ -92,9 +101,23 @@ type Coordinator struct {
 	// 每个 tick 重抽会让「超时」退化成「timeout + 多次取最小值」，
 	// 两个同时启动的节点几乎必然在同一刻超时，双节点集群永远选不出主。
 	electJitter time.Duration
-	elections   uint64
-	stepDowns   uint64
-	electing    bool
+	// electionDeadline 是「下一次可以发起竞选的时刻」。
+	// 不能复用 lastHeartbeat 来算：lastHeartbeat 的语义是「最近一次收到主的心跳」，
+	// 预投票的接受条件要看它（真的没主的消息才该换人）；而竞选计时是另一回事。
+	// 早先两者共用一个字段，导致一个刚超时的节点把自己算成「刚收到心跳」，
+	// 于是拒绝别人的预投票——残存两个节点互相拒绝，主崩了再也选不出新主。
+	electionDeadline time.Time
+	elections        uint64
+	stepDowns        uint64
+	electing         bool
+	// lastQuorumAt 是「最近一次拿到多数派 ack」的时刻。主靠它自证：
+	// 超过租约还没拿到多数派（比如与全部同伴失联），必须自己下台。
+	// 只看「我是不是 role=leader」是不够的——role 是自我声明，不是别人的认可。
+	lastQuorumAt time.Time
+	// leaseLost 统计因失去多数派而下台的次数（与「看到更高任期下台」分开计）。
+	leaseLost uint64
+	// leaseErr 记录最近一次失去多数派的原因/时刻，供 status 展示。
+	leaseErr string
 	// statePath 为空表示单节点（无 peers）：不需要投票，也就不需要落盘。
 	statePath string
 	// stateErr 是最近一次选举状态落盘失败的原因。投票被拒时运维要知道
@@ -171,7 +194,7 @@ func New(cfg Config) (*Coordinator, error) {
 	}
 	c.role = RoleFollower
 	c.lastHeartbeat = c.now()
-	c.electJitter = c.newJitter()
+	c.resetElectionTimerLocked()
 	if len(c.peers) == 0 {
 		// 单节点：没有可竞争的对手，直接就是主，省掉一次无意义的选举等待。
 		// 这样 -node 单机部署的写路径不会因为「还没选出来」被拒绝。
@@ -250,6 +273,9 @@ func (c *Coordinator) Status() Status {
 		LastHeartbeat: c.lastHeartbeat,
 		Elections:     c.elections,
 		StepDowns:     c.stepDowns,
+		LastQuorum:    c.lastQuorumAt,
+		LeaseLost:     c.leaseLost,
+		LeaseErr:      c.leaseErr,
 	}
 }
 
@@ -265,9 +291,29 @@ func (c *Coordinator) CheckToken(tok string) bool {
 // 返回是否授予，以及本节点当前的任期（客户端据此判断自己是否过时）。
 //
 // 落盘失败一律不授票：投出去的票是「不能再改的承诺」，写不进去就不能给。
-func (c *Coordinator) HandleVote(term uint64, candidate string) (bool, uint64) {
+func (c *Coordinator) HandleVote(term uint64, candidate string, pre bool) (bool, uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if pre {
+		// 预投票：不改任何状态（不落盘、不推进 term、不改 votedFor）。
+		// 目的只有一个——让候选人在**真正竞选之前**知道「拿不拿得到多数」。
+		// 没有它，一个被网络隔离的节点每次超时都会 term++，网络恢复后它那个
+		// 更高的 term 会把健康的主打下去，然后自己又选不上，集群反复抖动。
+		if term <= c.term {
+			return false, c.term
+		}
+		if c.role == RoleLeader {
+			return false, c.term
+		}
+		// 选举超时内还收到过主心跳：说明主还在，不该换人。
+		if c.now().Sub(c.lastHeartbeat) < c.cfg.ElectionTimeout {
+			return false, c.term
+		}
+		// 这里刻意不看 votedFor：预投票不消耗票，本任期已经许给别人不代表
+		// 下个任期不能换人。按 votedFor 拒绝会让「主崩溃后残存的节点」互相拒绝，
+		// 谁都进不了正式竞选（实测：三节点掉一个后残存两个永远选不出主）。
+		return true, c.term
+	}
 	if term < c.term {
 		return false, c.term
 	}
@@ -293,7 +339,7 @@ func (c *Coordinator) HandleVote(term uint64, candidate string) (bool, uint64) {
 	c.votedFor = candidate
 	c.stateErr = ""
 	c.lastHeartbeat = c.now()
-	c.electJitter = c.newJitter() // 授票也重置计时器，避免同一轮里反复竞选
+	c.resetElectionTimerLocked() // 授票也重置计时器，避免同一轮里反复竞选
 	return true, c.term
 }
 
@@ -316,7 +362,7 @@ func (c *Coordinator) HandleHeartbeat(term uint64, leader string) (bool, uint64)
 		c.leader = leader
 	}
 	c.lastHeartbeat = c.now()
-	c.electJitter = c.newJitter()
+	c.resetElectionTimerLocked()
 	return true, c.term
 }
 
@@ -336,6 +382,7 @@ func (c *Coordinator) stepDownLocked(term uint64) error {
 	c.votedFor = ""
 	c.leader = ""
 	c.electing = false
+	c.resetElectionTimerLocked()
 	return nil
 }
 
@@ -357,6 +404,45 @@ func (c *Coordinator) newJitter() time.Duration {
 
 func (c *Coordinator) majority() int { return (len(c.peers)+1)/2 + 1 }
 
+// leaseTimeout 是「多久没有多数派确认就必须下台」。
+//
+// 取 2×ElectionTimeout：必须明显大于一次选举超时，否则网络抖一下（单个心跳丢了）
+// 就会换主，比不分主更糟。单节点没有 peers，多数派就是自己，永远不会失联。
+// resetElectionTimerLocked 重抽抖动并重置「下次可竞选时刻」。调用方必须持锁。
+func (c *Coordinator) resetElectionTimerLocked() {
+	c.electJitter = c.newJitter()
+	c.electionDeadline = c.now().Add(c.cfg.ElectionTimeout + c.electJitter)
+}
+
+func (c *Coordinator) leaseTimeout() time.Duration {
+	if c.cfg.LeaseTimeout > 0 {
+		return c.cfg.LeaseTimeout
+	}
+	return 2 * c.cfg.ElectionTimeout
+}
+
+// resignLocked 因失去多数派而主动下台。调用方必须持锁。
+//
+// 与 stepDownLocked 的区别：这里任期不变（没有看到更高的 term）。
+// 落盘失败也必须下台——「继续当主」的风险（两个主同时写）远大于
+// 「重启后 term 可能回退一轮」，后者最多多一轮选举。
+func (c *Coordinator) resignLocked(reason string) {
+	if c.role != RoleLeader {
+		return
+	}
+	c.role = RoleFollower
+	c.leader = ""
+	c.electing = false
+	c.leaseLost++
+	c.stepDowns++
+	c.leaseErr = reason
+	if err := c.persistLocked(c.term, ""); err != nil {
+		c.stateErr = err.Error()
+	}
+	c.lastHeartbeat = c.now()
+	c.resetElectionTimerLocked()
+}
+
 func (c *Coordinator) loop() {
 	defer c.wg.Done()
 	tick := c.cfg.HeartbeatInterval / 2
@@ -372,8 +458,7 @@ func (c *Coordinator) loop() {
 		case <-t.C:
 		}
 		c.mu.Lock()
-		role, term, last := c.role, c.term, c.lastHeartbeat
-		jitter := c.electJitter
+		role, term, deadline := c.role, c.term, c.electionDeadline
 		electing := c.electing
 		c.mu.Unlock()
 
@@ -381,14 +466,24 @@ func (c *Coordinator) loop() {
 		case RoleLeader:
 			c.mu.Lock()
 			c.lastHeartbeat = c.now()
-			c.electJitter = c.newJitter()
 			c.mu.Unlock()
-			c.broadcastHeartbeat(term)
+			acks := c.broadcastHeartbeat(term)
+			now := c.now()
+			c.mu.Lock()
+			if acks >= c.majority() {
+				c.lastQuorumAt = now
+			} else if !c.lastQuorumAt.IsZero() && now.Sub(c.lastQuorumAt) > c.leaseTimeout() {
+				// 与多数派失联超过租约：不能再自称主。否则一个被网络隔离的节点
+				// 会无限期接受写入，而多数派那边已经选出新主——两边同时写，无法合并。
+				if c.term == term {
+					c.resignLocked("lost quorum for " + now.Sub(c.lastQuorumAt).Round(time.Millisecond).String())
+				}
+			}
+			c.mu.Unlock()
 		case RoleFollower, RoleCandidate:
 			// 抖动：所有节点同时超时会 split vote，附加 1x~2x 超时的随机量错开。
 			// 与 etcd 一样，抖动在计时开始时抽定，整轮不变。
-			timeout := c.cfg.ElectionTimeout
-			if !electing && c.now().Sub(last) > timeout+jitter {
+			if !electing && c.now().After(deadline) {
 				go c.runElection()
 			}
 		}
@@ -402,15 +497,38 @@ func (c *Coordinator) runElection() {
 		return
 	}
 	c.electing = true
-	c.term++
-	c.role = RoleCandidate
+	term := c.term
 	// 竞选一开始就重置计时器，并**重抽抖动**。
 	// 只重置不重抽是个隐蔽的坑：两个节点的初始抖动差 30ms，之后每轮都以各自的
 	// 「结束时刻 + 固定抖动」重启，相对差永远是 30ms，于是每轮都几乎同时超时、
 	// 互相打断，两节点集群可以僵持十几秒（实测 Term 停在 15、一次主都没选出来）。
-	c.lastHeartbeat = c.now()
-	c.electJitter = c.newJitter()
-	term := c.term
+	c.resetElectionTimerLocked()
+	c.mu.Unlock()
+
+	// 第一阶段：预投票。用 term+1 试探，但不推进自己的 term、不落盘。
+	// 拿不到多数就直接放弃（孤立节点就在这里止步，term 不会空涨）。
+	if !c.collectVotes(term+1, true) {
+		c.mu.Lock()
+		if c.electing && c.term == term && c.role != RoleLeader {
+			c.electing = false
+			c.resetElectionTimerLocked()
+		}
+		c.mu.Unlock()
+		return
+	}
+
+	// 第二阶段：正式竞选。到这里才推进 term 并落盘自投。
+	c.mu.Lock()
+	if c.term != term || c.role == RoleLeader || !c.electing {
+		c.electing = false
+		c.resetElectionTimerLocked()
+		c.mu.Unlock()
+		return
+	}
+	c.term = term + 1
+	c.role = RoleCandidate
+	term = c.term
+	c.resetElectionTimerLocked()
 	// 自己那一票同样要落盘：落不了盘就放弃这轮竞选，而不是拿着一票没有记录的任期去拉票。
 	if err := c.persistLocked(term, c.cfg.NodeID); err != nil {
 		c.stateErr = err.Error()
@@ -423,14 +541,39 @@ func (c *Coordinator) runElection() {
 	c.elections++
 	c.mu.Unlock()
 
+	got := c.collectVotes(term, false)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.term != term {
+		c.electing = false
+		c.resetElectionTimerLocked()
+		return // 竞选期间已经看到更高任期，放弃
+	}
+	c.electing = false
+	if got {
+		c.role = RoleLeader
+		c.leader = c.cfg.NodeID
+		c.lastHeartbeat = c.now()
+		// 成为主的那一刻就算拿到过多数派：否则刚上台就会因为「还没确认过」
+		// 被租约判死（lastQuorumAt 为零时租约检查会跳过，但显式设置更清楚）。
+		c.lastQuorumAt = c.now()
+		c.leaseErr = ""
+		c.resetElectionTimerLocked()
+	}
+}
+
+// collectVotes 拉票，返回是否达到多数派（自己那一票先算上）。
+// pre=true 是预投票：对端不改状态，只回答「会不会投你」。
+func (c *Coordinator) collectVotes(term uint64, pre bool) bool {
 	votes := 1
-	var vmu sync.Mutex
+	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for _, p := range c.peers {
 		wg.Add(1)
 		go func(p peer) {
 			defer wg.Done()
-			ok, pterm, err := c.requestVote(p, term)
+			ok, pterm, err := c.requestVote(p, term, pre)
 			if err != nil {
 				return
 			}
@@ -439,35 +582,22 @@ func (c *Coordinator) runElection() {
 				return
 			}
 			if ok {
-				vmu.Lock()
+				mu.Lock()
 				votes++
-				vmu.Unlock()
+				mu.Unlock()
 			}
 		}(p)
 	}
 	wg.Wait()
-
-	vmu.Lock()
-	got := votes
-	vmu.Unlock()
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.term != term {
-		c.electing = false
-		c.electJitter = c.newJitter()
-		return // 竞选期间已经看到更高任期，放弃
-	}
-	c.electing = false
-	if got >= c.majority() {
-		c.role = RoleLeader
-		c.leader = c.cfg.NodeID
-		c.lastHeartbeat = c.now()
-		c.electJitter = c.newJitter()
-	}
+	return votes >= c.majority()
 }
 
-func (c *Coordinator) broadcastHeartbeat(term uint64) {
+// broadcastHeartbeat 广播心跳并返回「认可本任期的节点数」（含自己）。
+// 只数真正回了 ok 的：连不上、超时、拒绝都不算——租约要的是别人的认可，
+// 不是自己发了几个请求。
+func (c *Coordinator) broadcastHeartbeat(term uint64) int {
+	var mu sync.Mutex
+	acks := 1 // 自己
 	var wg sync.WaitGroup
 	for _, p := range c.peers {
 		wg.Add(1)
@@ -481,10 +611,15 @@ func (c *Coordinator) broadcastHeartbeat(term uint64) {
 				c.observeHigherTerm(pterm)
 				return
 			}
-			_ = ok
+			if ok {
+				mu.Lock()
+				acks++
+				mu.Unlock()
+			}
 		}(p)
 	}
 	wg.Wait()
+	return acks
 }
 
 func (c *Coordinator) observeHigherTerm(term uint64) {
@@ -498,6 +633,7 @@ func (c *Coordinator) observeHigherTerm(term uint64) {
 type voteReq struct {
 	Term      uint64 `json:"term"`
 	Candidate string `json:"candidate"`
+	PreVote   bool   `json:"pre_vote,omitempty"`
 }
 
 type voteResp struct {
@@ -510,9 +646,9 @@ type hbReq struct {
 	Leader string `json:"leader"`
 }
 
-func (c *Coordinator) requestVote(p peer, term uint64) (bool, uint64, error) {
+func (c *Coordinator) requestVote(p peer, term uint64, pre bool) (bool, uint64, error) {
 	var out voteResp
-	if err := c.post(p.url+"/v2/cluster/vote", voteReq{Term: term, Candidate: c.cfg.NodeID}, &out); err != nil {
+	if err := c.post(p.url+"/v2/cluster/vote", voteReq{Term: term, Candidate: c.cfg.NodeID, PreVote: pre}, &out); err != nil {
 		return false, 0, err
 	}
 	return out.Granted, out.Term, nil

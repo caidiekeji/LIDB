@@ -56,6 +56,13 @@ func (s *Shards) Reshard(n int) (ReshardResult, error) {
 	}
 	s.barrier.Lock()
 	defer s.barrier.Unlock()
+	// 有跨片事务没补完时改分片数会把重放引向错误的路由。重放现在按当前布局重算
+	// （见 applyTxRecord），但「一半按老布局写完、一半按新布局写」仍然不可接受：
+	// 直接拒绝，让调用方等补偿清零（通常几十毫秒）后重试。
+	if n := s.TxPending(); n > 0 {
+		return res, fmt.Errorf("%w: %d cross-shard transaction(s) are still pending; "+
+			"wait for compensation to finish (or fix the failing shard) before resharding", engine.ErrConflict, n)
+	}
 	old := len(s.engines)
 	res.OldShards, res.NewShards = old, n
 	if n == old {

@@ -317,3 +317,88 @@ func TestChangesCursorPinsReclaim(t *testing.T) {
 		t.Fatalf("EarliestTs=%d 超过了消费者水位 %d", got, pinned)
 	}
 }
+
+// 回收必须留下「历史窗口边界那一版」。
+//
+// EarliestTs 的语义是「ts >= EarliestTs 的历史保证可读」，所以 ts == EarliestTs
+// 的读必须能拿到「ts <= EarliestTs 的最新一版」。原来 ts < Cut 的版本按
+// 「seen >= Keep 就丢」处理，而 seen 把 ts >= Cut 的版本也算进去了：热点键在
+// 窗口内被改 Keep 次之后，边界那一版就被挤掉，ts == EarliestTs 的读返回
+// key not found（是错答案，不是 history_unavailable）。
+func TestReclaimKeepsHistoryBoundaryVersion(t *testing.T) {
+	d, err := Open(t.TempDir(), Options{
+		MemtableSize:  4 << 10,
+		L0Trigger:     2,
+		LevelSize:     []int64{4 << 10, 8 << 10, 16 << 10},
+		KeepVersions:  3,
+		HistoryWindow: 200 * time.Millisecond, // 短窗口：Cut 才能落在中间
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	// Cut = 9：手工放一个「远在窗口之外」的采样点，reclaimPoint 会取到它。
+	d.mu.Lock()
+	d.samples = []tsSample{{Ts: 9, At: time.Now().Add(-time.Hour).UnixNano()}}
+	d.man.EarliestTs = 0
+	d.mu.Unlock()
+
+	// ts=1..5 写 5 版（都在 Cut 之前，配额只有 Keep-1=2 → 必然要丢 3 个）。
+	for i := 1; i <= 5; i++ {
+		ts, err := d.Put("k", []byte(fmt.Sprintf("v%d", i)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ts != uint64(i) {
+			t.Fatalf("第 %d 版的 ts=%d（用例依赖精确 ts）", i, ts)
+		}
+	}
+	// 把 ts 推到 9，再在 Cut 之后写 v6/v7/v8（ts = 10/11/12）。
+	for i := 0; i < 4; i++ {
+		if _, err := d.Put(fmt.Sprintf("f%02d", i), []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, v := range []string{"v6", "v7", "v8"} {
+		ts, err := d.Put("k", []byte(v))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := uint64(10 + i); ts != want {
+			t.Fatalf("%s 的 ts=%d，期望 %d", v, ts, want)
+		}
+	}
+	if err := d.flush(true); err != nil {
+		t.Fatal(err)
+	}
+	forceCompactAll(t, d)
+
+	if got := d.EarliestTs(); got != 9 {
+		t.Fatalf("EarliestTs=%d，期望 9（前提：本轮确实丢了版本）", got)
+	}
+	if v, err := d.Get("k"); err != nil || string(v) != "v8" {
+		t.Fatalf("最新值 = %q, %v；期望 v8", v, err)
+	}
+	// 核心断言：ts == EarliestTs 必须给出正确的历史值（ts=5 的 v5），
+	// 不能是 ErrNotFound。ts=5 是最新一个 ts < Cut 的版本，正是边界版本。
+	v, err := d.NewSnapshotAt(9).Get("k")
+	if errors.Is(err, ErrNotFound) {
+		t.Fatalf("ts=9（== EarliestTs）读回 key not found；边界版本（ts=5）被回收了")
+	}
+	if err != nil {
+		t.Fatalf("ts=9 读失败: %v", err)
+	}
+	if string(v) != "v5" {
+		t.Fatalf("ts=9 读到 %q，期望 v5", v)
+	}
+	// 窗口内（>= Cut）的每一版都必须仍可按 ts 读回自己的值。
+	for ts, want := range map[uint64]string{10: "v6", 11: "v7", 12: "v8"} {
+		if v, err := d.NewSnapshotAt(ts).Get("k"); err != nil || string(v) != want {
+			t.Fatalf("ts=%d 读到 %q, %v；期望 %s", ts, v, err, want)
+		}
+	}
+	// 早于 EarliestTs 的读必须明确报错，而不是给出 v5 或 not found。
+	if _, err := d.NewSnapshotAt(4).Get("k"); !errors.Is(err, ErrHistoryUnavailable) {
+		t.Fatalf("ts=4 应报 ErrHistoryUnavailable，实际 %v", err)
+	}
+}

@@ -755,3 +755,156 @@ votedFor 清空，同一 term 可以投第二票——两个节点各自以为�
 **测试**：`TestListPageBudgetByBytes`（预算 64KB、每行 8KB → 一页最多 8 行，且翻页能读全 40 行）；
 `TestReindexTableStreamingMemory` 加反向验证——把分页换回 `ListPage`、或把 `ScanBudget`
 换回 `Scan`（预算不传库层），用例都稳定失败。
+
+### ADR-040：回收必须留下历史窗口边界那一版
+
+**背景**（外部审计 P0）：`writeOutputGC` 的丢弃规则是「从最新往下数，超过 `Keep` 就丢」。
+`Keep` 的含义本来是「每个窗口之外的老版本各留几份」，实现却把 `ts >= Cut` 的新版本也计入配额，
+于是只要新版本够多，**最新一个 `ts < Cut` 的版本（边界版本）就会被丢掉**。而 `EarliestTs`
+被置为 `Cut`，读路径只拦 `ts < EarliestTs`，`ts == EarliestTs` 的读被放行、却恰好需要那个
+已被丢掉的版本 → 返回 `arc: key not found`。
+
+这是**错答案而不是报错**：没有 `history_unavailable`，调用方拿到的是「这个键不存在」。
+实测（`Window=200ms`、`Keep=3`）：ts=1 写 v1，ts=10/11/12 写 v2/v3/v4，`EarliestTs=9`，
+`read at ts=9` 返回 key not found（期望 v1）。触发条件是「长事务 + 热点键」，
+不需要窗口跑满 24 小时——1 小时前开的事务、键在这期间被改 3 次就能踩中。
+
+**决定**：
+
+1. 配额只数 `ts < Cut` 的已保留版本（`oldSeen`），`quota = keep - 1`（`keep<1` 时按 1）——
+   留下边界版本，其余按配额丢。
+2. 边界版本存在时，`EarliestTs` 才能推进到 `Cut`；边界版本就是 `ts == EarliestTs` 的那一版，
+   读路径的「`ts < EarliestTs` 才拒绝」与本条正好对齐。
+
+**代价**：每个键在窗口外最少保留 1 个版本（而不是 0 个），空间略增；这是让历史读语义成立的
+最低成本。
+
+**测试**：`TestReclaimKeepsHistoryBoundaryVersion`——手工注入 `tsSample{Ts:9}` 把 Cut 钉在 9，
+断言 `EarliestTs()==9`、`NewSnapshotAt(9)` 返回 v5、`NewSnapshotAt(4)` 报 `ErrHistoryUnavailable`；
+反向验证（改回 `seen >= keep`）稳定失败。
+
+### ADR-041：WAL 中段损坏拒绝启动，只有尾部残写才截断
+
+**背景**（外部审计 P1）：`replayWAL` 遇到坏记录就 `break`，之后无条件
+`os.Truncate(path, good)`。于是**中段**损坏被当成「上次写到一半崩了」，坏点之后所有已提交
+记录被静默删掉，且没有任何日志。实测：第 2 条记录翻 1 个字节后 `Open` 成功、
+`lastTs` 从 3 变成 1、两条已提交记录消失，日志里一句话都没有。
+
+**决定**：
+
+1. 回放遇到坏记录时先记原因（`short`/`crc`/`decode`），再用 `hasIntactRecordAfter`
+   从坏点往后逐字节滑动探测：要求长度合法 + CRC 通过 + `decodeBatch` 成功
+   （加密库先解密再验，因为 CRC 覆盖的是密文）。
+2. 坏点之后**存在**完整记录 → 中段损坏，返回 `ErrWALCorrupt` 拒绝启动，错误文案给出坏点与
+   后续完整记录的偏移，指明「备份后人工截掉 [X,Y) 或从备份恢复」。
+3. 坏点之后**没有**完整记录 → 尾部残写，截断；CRC/decode 失败留一行日志（该条提交可能已丢失），
+   `short`（写到一半）静默。
+4. 新增包级 `var logf = log.Printf`，让测试可以断言「确实留了痕」。
+
+**取舍**：中段损坏不再「自动修复」。自动截断会静默吞掉已提交数据，而数据库没有资格替用户
+决定「这几条记录不重要」——宁可拒绝启动、把选择权交给人。
+
+**测试**：`TestWALMidFileCorruptionRefusesStartup`（翻第 2 条 1 字节 → `ErrWALCorrupt` 且文件
+大小不变）、`TestWALTailChecksumFailureIsLogged`（只坏最后一条 → 截断到 ts=1 且日志有输出）；
+既有 `TestWALPartialWriteIsTruncated`、`TestWALReplayTruncatesTailOnly` 保持通过。反向验证
+（把「坏点之后有完整记录」的条件短路成 false）失败。
+
+### ADR-042：跨片事务重放按当前路由重算，pending 期间拒绝 Reshard
+
+**背景**（外部审计 P1）：`txRecord.Groups[].Shard` 存的是**分片编号**，`applyTxRecord` 直接
+`s.engines[g.Shard].Batch(...)`。而 `Reshard` 会改变 `shardIndexFor` 的映射：pending 期间
+改分片数，补偿重放就写到「读路径不会去查」的片上——`GetRecord` 查不到，pending 已清零、
+`/v2/ready` 转绿，数据静默错位。
+
+**决定**：
+
+1. `txGroup.Shard` 只保留做「读旧记录」的兼容（`json:"shard,omitempty"`，注释写明重放一律
+   按当前路由重算），`batchCrossShard` 不再写片号。
+2. `applyTxRecord` 把全部 group 的 Ops 摊平，按 `shardIndex(table, id)` **重新分桶**，
+   排序后逐片 `Batch`，幂等键带上分片序号（`rec.ID+"#"+i`）。
+3. `Reshard` 在持有屏障写锁后检查 `TxPending()`：还有未补完的跨片事务就返回
+   `engine.ErrConflict`，要求等补偿完成（或先修好故障分片）。
+
+**代价**：分片数改动的窗口更窄（必须没有 in-flight 跨片事务）。这是正确的代价：错位数据比
+「改分片要等一下」严重得多。
+
+**测试**：`TestTxReplayFollowsCurrentRoutingAfterReshard`（构造旧格式记录 → `Reshard(3)` →
+重放后 `GetRecord` 能读到且值正确，并断言落在新路由的片上）、
+`TestReshardRefusesWhileTxPending`（`setPending(1)` 后 Reshard 报 `ErrConflict`、分片数不变）。
+反向验证（改回 `rec.Groups[0].Shard`）失败并复现「key not found」。
+
+### ADR-043：主节点必须有租约与预投票，失联即下台
+
+**背景**（外部审计 P1）：`loop()` 的 leader 分支每 tick 只刷新 `lastHeartbeat` 并广播心跳，
+`broadcastHeartbeat` 内部 `_ = ok`，从不统计有多少节点认这个任期；`IsLeader()` 只看 `role`。
+被网络隔离的主节点会无限期自认主——写进来、单边提交、与多数派分叉。
+
+**决定**：
+
+1. **租约**：`broadcastHeartbeat(term)` 返回「认可本任期的节点数（含自己）」。达到多数派就刷新
+   `lastQuorumAt`；否则超过 `LeaseTimeout`（默认 `2 × ElectionTimeout`）就 `resignLocked`。
+   任期不变（不是 `stepDown`），内存先置 follower、清 leader，再尽力落盘；**落盘失败也要下台**
+   ——继续当主的风险远大于「重启后可能又以为自己是主」。
+2. **预投票（PreVote）**：`runElection` 分两阶段——先用 `term+1` 收集预投票（不推进 term、
+   不落盘），拿不到多数就重置计时器返回；拿到多数才推进 term、落盘自投、正式拉票。
+   预投票分支**不改任何状态**，且刻意不看 `votedFor`：按 `votedFor` 拒绝会让「主崩溃后残存的
+   两个节点」互相拒绝，永远选不出新主（实测 `TestLeaderFailoverAfterCrash` 超时）。
+3. **选举截止时间与 `lastHeartbeat` 分离**：新增 `electionDeadline` 与
+   `resetElectionTimerLocked()`。原来 `runElection` 一开头就写 `lastHeartbeat`，节点会把自己
+   算成「刚收到心跳」而拒绝别人的预投票。
+4. `Status` 暴露 `last_quorum`/`lease_lost`/`lease_error`，运维能区分「从没当过主」和「当过又丢了」。
+
+**测试**：`TestLeaderResignsWithoutQuorum`（选出主后关掉另两个 → `!IsLeader()`、
+`LeaseLost>0`、`LeaseErr!=""`）、`TestIsolatedNodeDoesNotInflateTerm`（两个不可达 peers，
+600ms 后 `!IsLeader()` 且 `Term()<=1`）。反向验证：租约条件短路、预投票短路，两个用例分别失败。
+
+### ADR-044：分片库的变更流用「每片游标 + 轮次快照」，拒绝全局 since
+
+**背景**（外部审计 P2）：分片模式下 `/v2/changes` 固定返回 501，副本无法从分片库增量同步，
+而文档没声明。根因不是「没实现」而是**语义不成立**：各分片的 ts 空间独立，一个全局 `since`
+会把 ts 落后的分片整个滤掉——给出去的就是漏数据的增量流。
+
+**决定**：
+
+1. `Shards.Export(after, limit, cursors, round)`：
+   - `cursors[i]` = 第 i 片已同步到的 ts；
+   - `after == ""` 时快照各片 `LastTs` 作为本轮 `round`（客户端回传同长度 `round` 则沿用）；
+   - 每片 `e.Export(cursors[i], after, limit)`，合并后按 Key 升序，`RawCount` 是截断前总数；
+   - `MaxTs` 返回 0——分片库没有全局 ts，绝不给出一个会被当成推进依据的值。
+2. HTTP 层：`cursors`/`round` 用 `"i:ts,i:ts"` 形式传递，响应带 `sharded:true`。
+   带非零 `since` 且没带 `cursors` 的请求**直接 400**，错误文案让调用方改用游标：
+   静默给一份漏数据的结果，比拒绝更糟。
+3. 轮次语义：`after` 从空扫到末尾（`raw_count < limit`）才算一轮结束，此时 cursors 整体推进到
+   `round`；轮次中途只翻 key 游标、不推进 ts，避免「ts 更大但 key 更小」的更新被漏掉。
+4. `cmd/replica` 的 state 增加 `cursors`/`round`，按上述语义推进；单库模式行为不变。
+
+**代价**：分片库的副本同步协议多两个字段，且首轮必然全量；`since` 语义在分片库不可用
+（明确报错，不再静默 501）。轮次结束前副本可能多次读到同一个键的不同版本，这是幂等应用的前提。
+
+**测试**：`TestReplicaSyncsFromShardedUpstream`（60 条 + limit 23 → 多批多轮收敛，增量后再同步、
+总数正确且 cursors 已推进）、`TestShardedChangesRejectsGlobalSince`（`since=42` → 400，`since=0` → 200）。
+
+### ADR-045：fsync 失败即进只读，并把二义性说清楚
+
+**背景**（外部审计 P2）：`commit` 里 `w.syncAt(target)` 失败只把错误返回给调用方，数据已经
+`applyOps` 进内存表（对读可见），`bgErr` 没设，后续写入照常接受。调用方看到错误会以为
+「这条没写进去」，可它已经能被读到；继续写又让「哪些提交真的落了盘」彻底无法界定。
+
+**决定**：
+
+1. fsync 失败 → 置 `syncErr`、`syncFails++`，返回 `ErrWALSyncFailed`，错误文案写明
+   「this commit is visible to readers but not confirmed durable; the engine now rejects
+   writes until restart」。调用方至少知道自己在二义状态里。
+2. `admitWriteLocked` 检查 `syncErr` → 拒绝写；`Ready()` 返回它（`/v2/ready` 503）；
+   api2 映射成 `503 storage` 类的 `wal_sync_failed`。
+3. **不自动恢复**：一次 fsync 失败之后文件状态不可知，重启靠 WAL 回放决定真相。
+   「盘恢复了就继续写」会把不可知区间留在库里。
+4. 指标：`Stats().SyncErr`/`SyncFails` → `/v2/metrics` 输出
+   `lidb_wal_sync_fails_total`、`lidb_wal_error`，`/v2/stats` 输出 `wal_error`/`wal_sync_fails`。
+
+**代价**：一次 fsync 抖动就要重启（运维成本）。用「重启」换「提交持久性可界定」，
+在数据库里没有第二种选择；代价靠指标与错误文案让运维一眼看出该做什么。
+
+**测试**：`TestWALSyncFailureMakesWritesAmbiguousThenReadOnly`（注入 fsync 失败 → 返回
+`ErrWALSyncFailed` 且错误文案含 visible/durable；读得到新值（二义性被钉住）；清掉注入后仍拒写；
+`Ready`/`Stats` 反映只读；重启后恢复可写）。反向验证（短路 `admitWriteLocked` 的检查）失败。

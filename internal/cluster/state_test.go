@@ -29,7 +29,7 @@ func newTwoNode(t *testing.T, dir string) *Coordinator {
 func TestVoteIsDurableAcrossRestart(t *testing.T) {
 	dir := t.TempDir()
 	c := newTwoNode(t, dir)
-	if ok, term := c.HandleVote(5, "n2"); !ok || term != 5 {
+	if ok, term := c.HandleVote(5, "n2", false); !ok || term != 5 {
 		t.Fatalf("首票应授予, got ok=%v term=%d", ok, term)
 	}
 
@@ -38,11 +38,11 @@ func TestVoteIsDurableAcrossRestart(t *testing.T) {
 	if got := c2.Term(); got != 5 {
 		t.Fatalf("重启后 term 应为 5，实际 %d", got)
 	}
-	if ok, _ := c2.HandleVote(5, "n3"); ok {
+	if ok, _ := c2.HandleVote(5, "n3", false); ok {
 		t.Fatal("同一任期给第二个候选投票：会造出双主")
 	}
 	// 同候选重复请求（网络重传）应当幂等授予。
-	if ok, _ := c2.HandleVote(5, "n2"); !ok {
+	if ok, _ := c2.HandleVote(5, "n2", false); !ok {
 		t.Fatal("同一候选的重复投票请求应当幂等授予")
 	}
 }
@@ -58,7 +58,7 @@ func TestTermDurableAfterStepDown(t *testing.T) {
 	if got := c2.Term(); got != 9 {
 		t.Fatalf("重启后 term 应为 9，实际 %d", got)
 	}
-	if ok, _ := c2.HandleVote(9, "n3"); !ok {
+	if ok, _ := c2.HandleVote(9, "n3", false); !ok {
 		t.Fatal("新任期还没投过票，应当可以授予")
 	}
 }

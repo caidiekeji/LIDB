@@ -312,12 +312,22 @@ lidbctl key add -name cs-ro -scope read -tables orders \
 | **大表遍历** | 索引重建改流式分页，且分页同时受条数与字节预算（2MB）约束 | 百万行表重建索引不再吃 GB 内存；单页返回条数随行大小变化，调用方按 `More`/游标循环即可，功能不变 |
 | **跨表事务受策略约束** | `Put`/`Batch`/`BatchMulti` 共用同一个策略校验入口 | 带行策略/列掩码的 Key 把越权写放进 `BEGIN…COMMIT` 也会被拒（此前可以绕过） |
 | **越权即整笔回滚** | 策略与守卫拒绝会把事务标脏 | 事务内一次越权（403）后，`COMMIT` 返回 400 `transaction is aborted`，必须先 `ROLLBACK`；此前同一事务里先前缓冲的写照常提交 |
+| **历史边界版本** | 回收按「窗口边界那一版必留」重算配额 | 长事务跨过回收窗口后的历史读要么拿到**正确**版本，要么明确 `history_unavailable`，不再返回 `key not found` 这种错答案 |
+| **WAL 中段损坏** | 坏点之后仍有完整记录 → 拒绝启动（`ErrWALCorrupt`）；只有尾部残写才截断 | WAL 被外部改坏时服务**起不来**并在日志里给出坏点偏移与「人工截掉 [X,Y) 或从备份恢复」，不再静默丢已提交记录 |
+| **跨片事务与改分片数** | 重放按当前路由重算；有 pending 跨片事务时 `Reshard` 返回 409 | 改分片数之后补偿重放不会再写错片；要改分片数请等补偿跑完 |
+| **主节点租约** | 多数派认可数不足超过 `2×ElectionTimeout` 即下台；选举带 PreVote；状态暴露 `last_quorum`/`lease_lost`/`lease_error` | 被隔离的主节点会自己下台（不再无限期自认主）；网络抖动不会把 term 抬高 |
+| **分片库变更流** | `/v2/changes` 支持分片库：`cursors`（每片水位）+ `round`（轮次快照）；带非零 `since` 直接 400 | 只读副本可以从分片库增量同步；分片库没有全局 ts，用响应里的 `cursors`/`round` 续拉 |
+| **fsync 失败** | 进只读、返回 `503 wal_sync_failed`、指标 `lidb_wal_sync_fails_total` / `lidb_wal_error` | fsync 失败时会明确告知「已可见但未持久」，需要**重启**而不是重试；重启后由 WAL 回放决定真相 |
 
 新增的观测字段（`/v2/metrics` 与 `/v2/stats`）：
 
 - `lidb_earliest_ts`：历史回收水位。`/v2/changes?since=` 或历史读早于它 → 400 `history_unavailable`。
 - `lidb_bg_error`（0/1）、`lidb_flush_fails_total`、`lidb_retained_wal`、`lidb_tx_pending`：
   对应「后台只读」「刷盘连续失败次数」「等 MANIFEST 才能删的 WAL 数」「没补完的跨片事务数」。
+- `lidb_wal_sync_fails_total`、`lidb_wal_error`（0/1）：WAL fsync 失败次数与当前是否处于
+  「可见但未持久」的只读状态。非零时**重启**而不是重试。
+- `lidb_last_quorum_unix`（见 `/v2/cluster/state` 的 `last_quorum`）：主节点最近一次拿到多数派认可的
+  时间；`lease_lost` 非零说明它当过主又因失联下台过。
   四个都非零时，先看 `GET /v2/ready` 的原因，再看这里。
 
 一条命令看清三层一起工作：

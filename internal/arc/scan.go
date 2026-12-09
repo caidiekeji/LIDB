@@ -26,6 +26,10 @@ type Stats struct {
 	CompactMs   int64
 	CompactOut  int64 // 压实累计写出的 SST 字节数
 
+	// SyncErr 非空表示 WAL fsync 失败：引擎已拒绝新写（只读），必须重启恢复。
+	// SyncFails 是累计次数（一次失败就进只读，所以正常只会是 1）。
+	SyncErr   string
+	SyncFails uint64
 	// BgErr 非空表示后台刷盘/MANIFEST 失败，引擎已拒绝新写（只读）。
 	BgErr      string
 	FlushFails uint64 // 连续刷盘失败次数（成功后归零）
@@ -43,9 +47,13 @@ func (d *DB) Stats() Stats {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	st := Stats{MemBytes: d.mem.size(), Immutable: d.imm != nil, LastTs: d.man.LastTs,
-		FlushFails: d.flushFails, RetainWAL: len(d.retainWAL), EarliestTs: d.man.EarliestTs}
+		FlushFails: d.flushFails, RetainWAL: len(d.retainWAL), EarliestTs: d.man.EarliestTs,
+		SyncFails: d.syncFails}
 	if d.bgErr != nil {
 		st.BgErr = d.bgErr.Error()
+	}
+	if d.syncErr != nil {
+		st.SyncErr = d.syncErr.Error()
 	}
 	if d.compactErr != nil {
 		st.CompactErr = d.compactErr.Error()
