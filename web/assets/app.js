@@ -1519,7 +1519,7 @@
           '<td class="mono">' + esc(x.action) + '</td>' +
           '<td class="mono">' + esc(x.target || '') + '</td>' +
           '<td>' + pill(x.result, kind) + '</td>' +
-          '<td class="mono wrap">' + esc(x.detail || '') + '</td>' +
+          '<td class="mono wrap detail" title="' + esc(x.detail || '') + '">' + esc(x.detail || '') + '</td>' +
           '<td class="mono nowrap">' + esc(x.remote || '') + '</td></tr>';
       });
       $('#a-total').textContent = (lastTotal ? '服务端共 ' + fmtNum(lastTotal) + ' 条 · ' : '') +
@@ -1623,11 +1623,11 @@
         return !kw || x.name.toLowerCase().indexOf(kw) >= 0;
       }).map(function (x) {
         return '<tr><td class="mono">' + esc(x.name) + '</td>' +
-          '<td class="mono wrap">' + esc(x.labels) + '</td>' +
+          '<td class="mono">' + esc(x.labels) + '</td>' +
           '<td class="num mono">' + esc(x.value) + '</td></tr>';
       });
       $('#m-out').innerHTML = '<p class="muted">' + rows.length + ' 条指标</p>' +
-        table(['指标', '标签', { label: '值', cls: 'num' }], rows, { tall: true, stretch: 0, empty: '没有匹配的指标。' });
+        table(['指标', '标签', { label: '值', cls: 'num' }], rows, { tall: true, stretch: 1, empty: '没有匹配的指标。' });
     }
 
     bind('m-filter', 'input', paint);

@@ -300,6 +300,9 @@ td.num, th.num, .num { font-variant-numeric: tabular-nums; text-align: right; }
 .stat .v { font-size: var(--font-18); font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.3; letter-spacing: -.01em; }
 .stat .v small { font-size: var(--font-12); font-weight: 400; color: var(--color-text-muted); margin-left: var(--space-4); }
 
+/* 长文本列：给上限宽度并把剩余宽度让给别的列（wrap 允许断行） */
+.tw td.detail { max-width: 300px; }
+
 /* ---------- 状态点 / 胶囊 ---------- */
 .dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--color-ok); margin-right: 6px; vertical-align: 1px; }
 .dot.warn { background: var(--color-warn); }
