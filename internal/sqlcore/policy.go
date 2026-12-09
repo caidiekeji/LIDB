@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/caidiekeji/LIDB/internal/engine"
 	"github.com/caidiekeji/LIDB/internal/policy"
 )
 
@@ -37,6 +38,25 @@ type PolicyStore struct {
 	compile func(string) (Expr, error)
 	exprs   map[string]map[string]*rowExpr
 	depth   int
+}
+
+// BatchMulti 转发到底层：跨表原子提交不能被策略包装层挡掉。
+// PolicyStore 内嵌的是 Store 接口，未在接口里声明的方法不会自动提升，
+// 少了这层转发，带策略的会话会退化成「后端不支持跨表原子提交」。
+func (p *PolicyStore) BatchMulti(ops []engine.TableOp) (uint64, int, bool, error) {
+	if mt, ok := p.Store.(multiTableWriter); ok {
+		return mt.BatchMulti(ops)
+	}
+	return 0, 0, false, nil
+}
+
+// SnapshotConsistent 同样要转发：否则「分片库拒绝 REPEATABLE READ」这条判断
+// 会被策略层吃掉，变成「支持快照读」的假象。
+func (p *PolicyStore) SnapshotConsistent() (consistent, supported bool) {
+	if cs, ok := p.Store.(interface{ SnapshotConsistent() (bool, bool) }); ok {
+		return cs.SnapshotConsistent()
+	}
+	return false, false
 }
 
 // NewPolicyStore 包装 store；策略为空时原样返回（不做无意义的一层调用）。

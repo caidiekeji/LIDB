@@ -57,6 +57,10 @@ type Config struct {
 	Client *http.Client
 	// Now 可选，测试里注入假时钟（当前实现只用它做超时判断，接口保持简单）。
 	Now func() time.Time
+	// StatePath 是选举状态（term, votedFor）的落盘位置，通常是 <data dir>/raft.state。
+	// 配了 Peers 时必须给：投票是「回 RPC 前落盘」的同步操作，没有落盘位置的
+	// 选举在多节点下不安全（重启后同任期可二次投票 → 双主）。
+	StatePath string
 }
 
 // Status 是 /v2/cluster/status 的响应体。
@@ -84,9 +88,18 @@ type Coordinator struct {
 	leader        string
 	role          string
 	lastHeartbeat time.Time
-	elections     uint64
-	stepDowns     uint64
-	electing      bool
+	// electJitter 是这一轮选举超时的随机附加量，只在该轮计时开始时抽一次。
+	// 每个 tick 重抽会让「超时」退化成「timeout + 多次取最小值」，
+	// 两个同时启动的节点几乎必然在同一刻超时，双节点集群永远选不出主。
+	electJitter time.Duration
+	elections   uint64
+	stepDowns   uint64
+	electing    bool
+	// statePath 为空表示单节点（无 peers）：不需要投票，也就不需要落盘。
+	statePath string
+	// stateErr 是最近一次选举状态落盘失败的原因。投票被拒时运维要知道
+	// 「是磁盘写不进去」还是「已经有别人拿到票」，两者处置完全不同。
+	stateErr string
 
 	stopOnce sync.Once
 	stop     chan struct{}
@@ -136,7 +149,14 @@ func New(cfg Config) (*Coordinator, error) {
 	}
 	c := &Coordinator{cfg: cfg, client: cfg.Client, now: cfg.Now, stop: make(chan struct{})}
 	if c.client == nil {
-		c.client = &http.Client{Timeout: cfg.ElectionTimeout / 2}
+		// 投票/心跳请求的超时不能取 ElectionTimeout/2：机器负载高时（CI 并行跑测试、
+		// 生产上一次压实抖动）150ms 很容易超时，票丢了就白选一轮，两节点会被反复打断。
+		// 下限给到 1s，绝大多数环境下都不会真的等满。
+		to := cfg.ElectionTimeout
+		if to < time.Second {
+			to = time.Second
+		}
+		c.client = &http.Client{Timeout: to}
 	}
 	if c.now == nil {
 		c.now = time.Now
@@ -151,13 +171,27 @@ func New(cfg Config) (*Coordinator, error) {
 	}
 	c.role = RoleFollower
 	c.lastHeartbeat = c.now()
+	c.electJitter = c.newJitter()
 	if len(c.peers) == 0 {
 		// 单节点：没有可竞争的对手，直接就是主，省掉一次无意义的选举等待。
 		// 这样 -node 单机部署的写路径不会因为「还没选出来」被拒绝。
 		c.role = RoleLeader
 		c.leader = cfg.NodeID
 		c.term = 1
+		return c, nil
 	}
+
+	// 多节点：term / votedFor 必须从磁盘恢复。只 load 不 save：首次启动没有文件是正常的。
+	if cfg.StatePath == "" {
+		return nil, ErrNoStatePath
+	}
+	st, err := loadState(cfg.StatePath)
+	if err != nil {
+		return nil, err
+	}
+	c.statePath = cfg.StatePath
+	c.term = st.Term
+	c.votedFor = st.VotedFor
 	return c, nil
 }
 
@@ -229,6 +263,8 @@ func (c *Coordinator) CheckToken(tok string) bool {
 
 // HandleVote 处理一张投票请求（POST /v2/cluster/vote）。
 // 返回是否授予，以及本节点当前的任期（客户端据此判断自己是否过时）。
+//
+// 落盘失败一律不授票：投出去的票是「不能再改的承诺」，写不进去就不能给。
 func (c *Coordinator) HandleVote(term uint64, candidate string) (bool, uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -237,13 +273,27 @@ func (c *Coordinator) HandleVote(term uint64, candidate string) (bool, uint64) {
 	}
 	if term > c.term {
 		// 更高任期出现：先无条件退位，再考虑投票。这一步是「旧主被拒写」的根源。
-		c.stepDownLocked(term)
+		if err := c.stepDownLocked(term); err != nil {
+			c.stateErr = err.Error()
+			return false, c.term
+		}
 	}
 	if c.votedFor != "" && c.votedFor != candidate {
 		return false, c.term
 	}
+	if c.votedFor == candidate {
+		// 同一候选的重复请求（网络重传）：票已经写过盘，幂等返回。
+		return true, c.term
+	}
+	// 授票前落盘：这是「每任期一票」的唯一保证点。
+	if err := c.persistLocked(term, candidate); err != nil {
+		c.stateErr = err.Error()
+		return false, c.term
+	}
 	c.votedFor = candidate
-	c.lastHeartbeat = c.now() // 授票也重置计时器，避免同一轮里反复竞选
+	c.stateErr = ""
+	c.lastHeartbeat = c.now()
+	c.electJitter = c.newJitter() // 授票也重置计时器，避免同一轮里反复竞选
 	return true, c.term
 }
 
@@ -255,7 +305,10 @@ func (c *Coordinator) HandleHeartbeat(term uint64, leader string) (bool, uint64)
 		return false, c.term
 	}
 	if term > c.term {
-		c.stepDownLocked(term)
+		if err := c.stepDownLocked(term); err != nil {
+			c.stateErr = err.Error()
+			return false, c.term
+		}
 		c.leader = leader
 	}
 	if c.role != RoleLeader {
@@ -263,11 +316,18 @@ func (c *Coordinator) HandleHeartbeat(term uint64, leader string) (bool, uint64)
 		c.leader = leader
 	}
 	c.lastHeartbeat = c.now()
+	c.electJitter = c.newJitter()
 	return true, c.term
 }
 
 // stepDownLocked 切到 follower 并接受新任期。调用方必须持锁。
-func (c *Coordinator) stepDownLocked(term uint64) {
+//
+// 新任期先落盘再改内存：崩在中间时，重启后仍是旧 term（最多多一轮选举），
+// 但内存里的 term 永远不可能跑在磁盘前面——否则重启后 term 回退，旧任期的票会重投。
+func (c *Coordinator) stepDownLocked(term uint64) error {
+	if err := c.persistLocked(term, ""); err != nil {
+		return err
+	}
 	if c.role == RoleLeader {
 		c.stepDowns++
 	}
@@ -276,6 +336,23 @@ func (c *Coordinator) stepDownLocked(term uint64) {
 	c.votedFor = ""
 	c.leader = ""
 	c.electing = false
+	return nil
+}
+
+// persistLocked 把 (term, votedFor) 落到磁盘。单节点没有状态文件，直接返回。
+func (c *Coordinator) persistLocked(term uint64, votedFor string) error {
+	if c.statePath == "" {
+		return nil
+	}
+	return saveState(c.statePath, persistentState{Term: term, VotedFor: votedFor})
+}
+
+// newJitter 返回这一轮选举额外的随机等待量：1x~2x 心跳超时。
+func (c *Coordinator) newJitter() time.Duration {
+	if c.cfg.ElectionTimeout <= 0 {
+		return 0
+	}
+	return time.Duration(rand.Int63n(int64(c.cfg.ElectionTimeout))) + c.cfg.ElectionTimeout
 }
 
 func (c *Coordinator) majority() int { return (len(c.peers)+1)/2 + 1 }
@@ -296,6 +373,7 @@ func (c *Coordinator) loop() {
 		}
 		c.mu.Lock()
 		role, term, last := c.role, c.term, c.lastHeartbeat
+		jitter := c.electJitter
 		electing := c.electing
 		c.mu.Unlock()
 
@@ -303,12 +381,13 @@ func (c *Coordinator) loop() {
 		case RoleLeader:
 			c.mu.Lock()
 			c.lastHeartbeat = c.now()
+			c.electJitter = c.newJitter()
 			c.mu.Unlock()
 			c.broadcastHeartbeat(term)
 		case RoleFollower, RoleCandidate:
-			// 抖动：所有节点同时超时会split vote，加 0~50% 随机量错开。
+			// 抖动：所有节点同时超时会 split vote，附加 1x~2x 超时的随机量错开。
+			// 与 etcd 一样，抖动在计时开始时抽定，整轮不变。
 			timeout := c.cfg.ElectionTimeout
-			jitter := time.Duration(rand.Int63n(int64(timeout) / 2))
 			if !electing && c.now().Sub(last) > timeout+jitter {
 				go c.runElection()
 			}
@@ -325,7 +404,21 @@ func (c *Coordinator) runElection() {
 	c.electing = true
 	c.term++
 	c.role = RoleCandidate
+	// 竞选一开始就重置计时器，并**重抽抖动**。
+	// 只重置不重抽是个隐蔽的坑：两个节点的初始抖动差 30ms，之后每轮都以各自的
+	// 「结束时刻 + 固定抖动」重启，相对差永远是 30ms，于是每轮都几乎同时超时、
+	// 互相打断，两节点集群可以僵持十几秒（实测 Term 停在 15、一次主都没选出来）。
+	c.lastHeartbeat = c.now()
+	c.electJitter = c.newJitter()
 	term := c.term
+	// 自己那一票同样要落盘：落不了盘就放弃这轮竞选，而不是拿着一票没有记录的任期去拉票。
+	if err := c.persistLocked(term, c.cfg.NodeID); err != nil {
+		c.stateErr = err.Error()
+		c.electing = false
+		c.role = RoleFollower
+		c.mu.Unlock()
+		return
+	}
 	c.votedFor = c.cfg.NodeID
 	c.elections++
 	c.mu.Unlock()
@@ -362,6 +455,7 @@ func (c *Coordinator) runElection() {
 	defer c.mu.Unlock()
 	if c.term != term {
 		c.electing = false
+		c.electJitter = c.newJitter()
 		return // 竞选期间已经看到更高任期，放弃
 	}
 	c.electing = false
@@ -369,6 +463,7 @@ func (c *Coordinator) runElection() {
 		c.role = RoleLeader
 		c.leader = c.cfg.NodeID
 		c.lastHeartbeat = c.now()
+		c.electJitter = c.newJitter()
 	}
 }
 

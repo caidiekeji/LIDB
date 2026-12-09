@@ -35,7 +35,7 @@ func TestCrossShardBatch(t *testing.T) {
 	res, err := s.Batch("t", []engine.Op{
 		{ID: a, Doc: json.RawMessage(`{"n":1}`)},
 		{ID: b, Doc: json.RawMessage(`{"n":2}`)},
-	}, nil, "", 0)
+	}, nil, "cross-0", 0)
 	if err != nil {
 		t.Fatalf("跨片批写应成功: %v", err)
 	}
@@ -71,7 +71,7 @@ func TestCrossShardBatch(t *testing.T) {
 	_, err = s.Batch("t", []engine.Op{
 		{ID: a, Doc: json.RawMessage(`{"n":9}`)},
 		{ID: b, Doc: json.RawMessage(`{"n":9}`)},
-	}, []engine.Cond{{ID: a, Ts: 0}}, "", 0)
+	}, []engine.Cond{{ID: a, Ts: 0}}, "cross-if", 0)
 	if !errors.Is(err, engine.ErrInvalid) {
 		t.Fatalf("跨片带 if 应报 invalid，得到 %v", err)
 	}
@@ -377,7 +377,7 @@ func TestCrossShardBatchVisibleAtomically(t *testing.T) {
 
 	// 交替提交（写入全 8 条）与整段删除，制造大量提交窗口。
 	for round := 0; round < 30; round++ {
-		if _, err := s.Batch("t", ops, nil, "", 0); err != nil {
+		if _, err := s.Batch("t", ops, nil, fmt.Sprintf("iso-%d", round), 0); err != nil {
 			close(stop)
 			wg.Wait()
 			t.Fatalf("batch put: %v", err)
@@ -386,7 +386,7 @@ func TestCrossShardBatchVisibleAtomically(t *testing.T) {
 		for _, op := range ops {
 			del = append(del, engine.Op{ID: op.ID, Del: true})
 		}
-		if _, err := s.Batch("t", del, nil, "", 0); err != nil {
+		if _, err := s.Batch("t", del, nil, fmt.Sprintf("iso-del-%d", round), 0); err != nil {
 			close(stop)
 			wg.Wait()
 			t.Fatalf("batch del: %v", err)

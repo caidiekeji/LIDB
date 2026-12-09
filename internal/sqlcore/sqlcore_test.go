@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/caidiekeji/LIDB/internal/engine"
 )
 
 // memStore 是测试用的内存 Store：行为对齐真实引擎里 SQL 层依赖的那部分语义
@@ -108,6 +110,28 @@ func (m *memStore) Batch(table string, ops []WriteOp) (int, error) {
 		n++
 	}
 	return n, nil
+}
+
+// BatchMulti 模拟「一次事务写多张表」的原子语义：先全体校验，再统一生效。
+func (m *memStore) BatchMulti(ops []engine.TableOp) (uint64, int, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, to := range ops {
+		if err := m.check(to.Table, to.Op.ID, to.Expect); err != nil {
+			return 0, 0, true, err
+		}
+	}
+	n := 0
+	for _, to := range ops {
+		m.ts++
+		if to.Op.Del {
+			delete(m.tbl(to.Table), to.Op.ID)
+		} else {
+			m.tbl(to.Table)[to.Op.ID] = &memRow{doc: to.Op.Doc, ts: m.ts}
+		}
+		n++
+	}
+	return m.ts, n, true, nil
 }
 
 func (m *memStore) ScanPage(table, after string, limit int) ([]Row, bool, error) {

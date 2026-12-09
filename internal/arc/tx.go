@@ -68,6 +68,13 @@ func (d *DB) Update(fn func(tx *Tx) error) (uint64, error) {
 		d.writeMu.Unlock()
 		return 0, errors.New("arc: db closed")
 	}
+	// 与 write() 同一套背压：后台刷盘失败或内存表超硬上限时，事务写也必须被挡回。
+	// 少了这一处，只有 REST 单键写会被限流，SQL 写仍能一路把内存吃光。
+	if err := d.admitWriteLocked(); err != nil {
+		d.mu.Unlock()
+		d.writeMu.Unlock()
+		return 0, err
+	}
 	prev := d.man.LastTs
 	ts := prev + 1
 	tx := &Tx{ts: ts, read: func(key string) ([]byte, uint64, bool, bool, error) {
@@ -96,6 +103,7 @@ func (d *DB) Update(fn func(tx *Tx) error) (uint64, error) {
 	d.mu.Lock()
 	size := d.applyOps(ts, ops)
 	d.man.LastTs = ts
+	d.sampleTsLocked(ts)
 	d.mu.Unlock()
 	d.writeMu.Unlock()
 
@@ -107,8 +115,15 @@ func (d *DB) Update(fn func(tx *Tx) error) (uint64, error) {
 	return ts, nil
 }
 
-// Snapshot.GetVersioned 读取键的值与版本号，墓碑返回 ErrNotFound。
+// GetVersioned 读取键的值与版本号，墓碑返回 ErrNotFound。
+//
+// 返回的切片是调用方独占的副本：SST 读路径会把解压后的块缓存在 block cache 里，
+// 直接把块内的切片交出去，调用方一改就把缓存里的数据改了（是被缓存持有，
+// 不是 Go GC 的 UAF）。拷贝一份代价是一次 memcpy，换掉整类「越读越坏」的问题。
 func (s *Snapshot) GetVersioned(key string) ([]byte, uint64, error) {
+	if err := s.checkHistory(); err != nil {
+		return nil, 0, err
+	}
 	d := s.db
 	d.mu.RLock()
 	val, ts, del, ok, err := lookup(d.mem, d.imm, d.levels, key, s.ts)
@@ -119,5 +134,5 @@ func (s *Snapshot) GetVersioned(key string) ([]byte, uint64, error) {
 	if !ok || del {
 		return nil, 0, ErrNotFound
 	}
-	return val, ts, nil
+	return append([]byte(nil), val...), ts, nil
 }

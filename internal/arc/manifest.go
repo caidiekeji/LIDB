@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
 const (
@@ -26,6 +27,10 @@ type manifest struct {
 	NextFile uint64       `json:"next_file"`
 	LastTs   uint64       `json:"last_ts"`
 	Levels   [][]fileMeta `json:"levels"`
+	// EarliestTs 是「已经被回收掉的最老版本边界」：ts < EarliestTs 的历史版本
+	// 不再保证可读。它必须持久化——否则重启后历史读会以为数据还在，
+	// 返回「少了几行但看起来正常」的结果，而不是明确报错。
+	EarliestTs uint64 `json:"earliest_ts,omitempty"`
 }
 
 func manifestPath(dir string) string { return filepath.Join(dir, manifestName) }
@@ -94,5 +99,31 @@ func (d *DB) persist() error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, manifestPath(d.opts.Dir))
+	// 先 rename 再 fsync 目录。只 fsync 临时文件是不够的：rename 改的是目录项，
+	// 目录项没落盘时掉电，重启会看到旧 MANIFEST（甚至看不到新文件），
+	// 而 SST 已经写出去了——那些文件变成孤儿，元数据回退。这是经典的崩溃一致性缺口。
+	if err := os.Rename(tmp, manifestPath(d.opts.Dir)); err != nil {
+		return err
+	}
+	return syncDir(d.opts.Dir)
+}
+
+// syncDir 把目录本身 fsync 一次，保证 rename 的目录项落盘。
+//
+// Windows 不支持对目录句柄 fsync（返回 access denied），而 MoveFileEx 的目录项
+// 语义由文件系统保证，所以那里直接跳过；这也让交叉编译出的 windows 包不会在
+// 每次刷盘时打印一条假错误。
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	err = d.Sync()
+	if cerr := d.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }

@@ -54,6 +54,8 @@ func (e *Engine) Export(since uint64, after string, limit int) (ExportResult, er
 	if err != nil {
 		return ExportResult{}, err
 	}
+	// 登记「有消费者正在这个位置读」：回收会以它为下限，避免刚同步到一半就被甩开。
+	e.db.NoteChangesCursor("export:"+e.nodeID, since)
 	res := ExportResult{RawCount: len(raw), Changes: make([]Change, 0, len(raw))}
 	if n := len(raw); n > 0 {
 		res.After = raw[n-1].Key
@@ -90,12 +92,12 @@ func (e *Engine) ApplyChange(key string, val []byte, del bool) (bool, error) {
 			return false, fmt.Errorf("%w: bad record key %q", ErrInvalid, key)
 		}
 		if del {
-			if _, err := e.DeleteRecord(table, id); err != nil && !errors.Is(err, arc.ErrNotFound) {
+			if _, err := e.mutateG(table, []Op{{ID: id, Del: true}}, nil, "", 0, false, false); err != nil && !errors.Is(err, arc.ErrNotFound) {
 				return false, err
 			}
 			return true, nil
 		}
-		if _, err := e.PutRecord(table, id, json.RawMessage(val)); err != nil {
+		if _, err := e.mutateG(table, []Op{{ID: id, Doc: json.RawMessage(val)}}, nil, "", 0, false, false); err != nil {
 			return false, err
 		}
 		return true, nil

@@ -24,6 +24,7 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/caidiekeji/LIDB/internal/arc"
@@ -58,6 +59,13 @@ type Shards struct {
 	// dir 与 opts 在改分片数（Reshard）时要用：重新打开引擎需要原始配置。
 	dir  string
 	opts Options
+	// pending 是「待补完的跨片事务数」：>0 时读路径必须等（见 txpump.go）。
+	pending atomic.Int64
+	// pendSeq 在 pending 归零时自增，只是给调试与测试一个「确实清空过」的可观察点。
+	pendSeq atomic.Uint64
+	// pumpStop/pumpWG 控制后台补偿协程。
+	pumpStop chan struct{}
+	pumpWG   sync.WaitGroup
 	// legacyRoot 为 true 表示这是旧布局：唯一的分片引擎直接开在根目录上
 	// （lidb -shards 1 的历史目录）。reshard 时要把根目录的文件也挪进备份。
 	legacyRoot bool
@@ -123,11 +131,12 @@ func Open(opts Options) (*Shards, error) {
 		}
 		s.engines = append(s.engines, e)
 	}
-	// 启动时把上次没走完的跨分片事务补完（重放是幂等的）。
-	if err := s.recoverTx(); err != nil {
-		_ = s.Close()
-		return nil, err
-	}
+	// 启动时先把上次没走完的跨分片事务补一遍。
+	// 补不完不再拒绝启动：进程起来之后由常驻 pump 继续重试，
+	// 这期间读被挡住（明确报错），写与新事务照常——比「整个库起不来」更可控，
+	// 也不会出现「启动成功但偷偷少了半个事务」这种更坏的情况。
+	s.recoverTx()
+	s.startPump()
 	return s, nil
 }
 
@@ -137,6 +146,7 @@ func shardDir(root string, i int) string {
 
 // Close 依次关闭全部分片，返回第一个错误。
 func (s *Shards) Close() error {
+	s.stopPump()
 	s.barrier.Lock()
 	defer s.barrier.Unlock()
 	var first error
@@ -169,6 +179,10 @@ func (s *Shards) Len() int { return len(s.engines) }
 func (s *Shards) pick(name, id string) *engine.Engine {
 	return s.engines[s.shardIndex(name, id)]
 }
+
+// ShardOf 返回一条记录会被路由到哪个分片。
+// 排障要用（「这条数据到底在哪一片」），也用于提交前预判事务是否跨片。
+func (s *Shards) ShardOf(table, id string) int { return s.shardIndex(table, id) }
 
 // shardIndex 返回 (名字, id) 落在哪个分片。哈希只在这里实现一次，路由与批写分组必须用同一个。
 // getRecordNoLock 供已经持有屏障锁的内部调用。
@@ -323,6 +337,22 @@ type ShardStats struct {
 
 // Stats 聚合全部分片的引擎统计：文件数、内存表、压实、缓存都按位相加，ts 取最大。
 // 返回 arc.Stats 是为了让 API 层对「单库」和「分片」用同一套指标代码。
+// Ready 汇总各片的就绪状态：任一分片不可写，整体就不可写
+// （否则请求被路由到坏片时才失败，客户端看到的是随机 50x）。
+func (s *Shards) Ready() error {
+	s.barrier.RLock()
+	defer s.barrier.RUnlock()
+	for i, e := range s.engines {
+		if err := e.Ready(); err != nil {
+			return fmt.Errorf("shard %d not ready: %w", i, err)
+		}
+	}
+	if n := s.pending.Load(); n > 0 {
+		return fmt.Errorf("%w: %d cross-shard transaction(s) not yet applied", ErrTxPending, n)
+	}
+	return nil
+}
+
 func (s *Shards) Stats() arc.Stats {
 	s.barrier.RLock()
 	defer s.barrier.RUnlock()
@@ -382,6 +412,9 @@ func (s *Shards) PutRecord(table, id string, doc json.RawMessage) (uint64, error
 }
 
 func (s *Shards) GetRecord(table, id string) (json.RawMessage, uint64, error) {
+	if err := s.awaitTx(); err != nil {
+		return nil, 0, err
+	}
 	s.barrier.RLock()
 	defer s.barrier.RUnlock()
 	return s.pick(table, id).GetRecord(table, id)
@@ -395,6 +428,9 @@ func (s *Shards) DeleteRecord(table, id string) (uint64, error) {
 
 // ListRecords 扇出到全部分片，按 id 归并后取前 limit 条。
 func (s *Shards) ListRecords(table, idPrefix string, limit int) ([]engine.Record, error) {
+	if err := s.awaitTx(); err != nil {
+		return nil, err
+	}
 	s.barrier.RLock()
 	defer s.barrier.RUnlock()
 	if limit <= 0 {
@@ -422,6 +458,9 @@ func (s *Shards) ListRecords(table, idPrefix string, limit int) ([]engine.Record
 
 // QueryByField 扇出字段索引查询后归并。
 func (s *Shards) QueryByField(table, field, value string, limit int) ([]engine.Record, error) {
+	if err := s.awaitTx(); err != nil {
+		return nil, err
+	}
 	s.barrier.RLock()
 	defer s.barrier.RUnlock()
 	if limit <= 0 {
@@ -469,6 +508,9 @@ func (s *Shards) DeleteRange(table, idPrefix string, limit int) (int, uint64, er
 // ReindexTable 在全部有该表数据的分片上重建索引；不存在的分片返回 0 条，不算错误。
 // CountRecords 数一张表的总行数：分片模式下各片求和（并行），单片模式下就是一次计数扫。
 func (s *Shards) CountRecords(table, idPrefix string) (int64, error) {
+	if err := s.awaitTx(); err != nil {
+		return 0, err
+	}
 	s.barrier.RLock()
 	engines := append([]*engine.Engine(nil), s.engines...)
 	s.barrier.RUnlock()
@@ -511,6 +553,9 @@ func (s *Shards) SnapshotTs() uint64 {
 
 // GetRecordAt 在指定提交序号上读一行。
 func (s *Shards) GetRecordAt(table, id string, ts uint64) (json.RawMessage, uint64, error) {
+	if err := s.awaitTx(); err != nil {
+		return nil, 0, err
+	}
 	s.barrier.RLock()
 	e := s.pick(table, id)
 	s.barrier.RUnlock()
@@ -519,6 +564,9 @@ func (s *Shards) GetRecordAt(table, id string, ts uint64) (json.RawMessage, uint
 
 // ListPageAt 各分片并行按指定快照翻页后归并。
 func (s *Shards) ListPageAt(table, idPrefix, after string, limit int, ts uint64) (engine.Page, error) {
+	if err := s.awaitTx(); err != nil {
+		return engine.Page{}, err
+	}
 	s.barrier.RLock()
 	engines := append([]*engine.Engine(nil), s.engines...)
 	s.barrier.RUnlock()
@@ -549,6 +597,9 @@ func (s *Shards) ListPageAt(table, idPrefix, after string, limit int, ts uint64)
 
 // QueryFieldPageAt 各分片并行按指定快照做字段等值翻页后归并。
 func (s *Shards) QueryFieldPageAt(table, field, value, after string, limit int, ts uint64) (engine.Page, error) {
+	if err := s.awaitTx(); err != nil {
+		return engine.Page{}, err
+	}
 	s.barrier.RLock()
 	engines := append([]*engine.Engine(nil), s.engines...)
 	s.barrier.RUnlock()
@@ -579,6 +630,9 @@ func (s *Shards) QueryFieldPageAt(table, field, value, after string, limit int, 
 
 // CountField 各分片并行数某一列的非空行数（distinct 时数不同取值）。
 func (s *Shards) CountField(table, field string, distinct bool) (int64, error) {
+	if err := s.awaitTx(); err != nil {
+		return 0, err
+	}
 	s.barrier.RLock()
 	engines := append([]*engine.Engine(nil), s.engines...)
 	s.barrier.RUnlock()
@@ -853,6 +907,9 @@ func (s *Shards) DeleteVector(collection, id string) error {
 // SearchVectors 扇出到全部分片取各自 top-k，再按距离归并出全局 top-k。
 // 距离是同一度量下的定义，跨分片可直接比较。
 func (s *Shards) SearchVectors(collection string, q []float32, k, ef int) ([]engine.VectorHit, error) {
+	if err := s.awaitTx(); err != nil {
+		return nil, err
+	}
 	s.barrier.RLock()
 	defer s.barrier.RUnlock()
 	res := make([][]engine.VectorHit, len(s.engines))
@@ -944,6 +1001,9 @@ func (s *Shards) Batch(table string, ops []engine.Op, conds []engine.Cond, idem 
 
 // ListPage 扇出到全部分片（各带同一个游标），按 id 归并后截断，More 取各片的并。
 func (s *Shards) ListPage(table, idPrefix, after string, limit int) (engine.Page, error) {
+	if err := s.awaitTx(); err != nil {
+		return engine.Page{}, err
+	}
 	s.barrier.RLock()
 	defer s.barrier.RUnlock()
 	if limit <= 0 {
@@ -977,6 +1037,9 @@ func (s *Shards) ListPage(table, idPrefix, after string, limit int) (engine.Page
 
 // QueryFieldPage 扇出字段等值查询（各带游标）后按 id 归并。
 func (s *Shards) QueryFieldPage(table, field, value, after string, limit int) (engine.Page, error) {
+	if err := s.awaitTx(); err != nil {
+		return engine.Page{}, err
+	}
 	s.barrier.RLock()
 	defer s.barrier.RUnlock()
 	if limit <= 0 {
@@ -1010,6 +1073,9 @@ func (s *Shards) QueryFieldPage(table, field, value, after string, limit int) (e
 // QueryOrdered 按声明排序字段升序：每片取前 limit 条，再按「排序值 + id」归并。
 // 每片给足 limit 是正确性前提：全局前 N 一定落在各片的前 N 里。
 func (s *Shards) QueryOrdered(table, field, after string, limit int) (engine.Page, error) {
+	if err := s.awaitTx(); err != nil {
+		return engine.Page{}, err
+	}
 	s.barrier.RLock()
 	defer s.barrier.RUnlock()
 	if limit <= 0 {
@@ -1104,6 +1170,9 @@ func (s *Shards) SortKeys(table string) ([]string, error) {
 
 // QueryOrderedDesc 按声明排序字段降序：每片取前 limit 条，再按「排序值降序 + id 降序」归并。
 func (s *Shards) QueryOrderedDesc(table, field, before string, limit int) (engine.Page, error) {
+	if err := s.awaitTx(); err != nil {
+		return engine.Page{}, err
+	}
 	s.barrier.RLock()
 	defer s.barrier.RUnlock()
 	if limit <= 0 {
@@ -1142,6 +1211,9 @@ func (s *Shards) QueryOrderedDesc(table, field, before string, limit int) (engin
 
 // ListPageDesc 按 id 降序扇出归并。
 func (s *Shards) ListPageDesc(table, idPrefix, before string, limit int) (engine.Page, error) {
+	if err := s.awaitTx(); err != nil {
+		return engine.Page{}, err
+	}
 	s.barrier.RLock()
 	defer s.barrier.RUnlock()
 	if limit <= 0 {
@@ -1243,4 +1315,50 @@ func (s *Shards) RotateKey() (arc.RotateReport, error) {
 		total.NoOldKey = total.NoOldKey && rep.NoOldKey
 	}
 	return total, nil
+}
+
+// SnapshotConsistent 报告分片模式能否给出跨表一致快照：不能。
+// LastTs 取的是各片最大值，同一事务里两次读之间别的请求仍可能落在不同分片，
+// 拼起来不是任何一个时间点的全局状态。既然给不出，就明确拒绝 REPEATABLE READ，
+// 而不是「看起来支持、实际只是读了几个不同时刻」。
+func (s *Shards) SnapshotConsistent() bool { return false }
+
+// ErrCrossShardTx 表示一个需要跨表原子的事务落在了多个分片上。
+// 明确拒绝而不是「逐片提交、祈祷都成功」：后者一旦中途失败就是数据损坏。
+var ErrCrossShardTx = errors.New("shard: this transaction writes to more than one shard; cross-table atomic commits are only supported inside a single shard")
+
+// BatchMulti 一次性提交跨表的写。
+//
+// 语义：只要所有写都落在同一个分片，就用该分片引擎的 BatchMulti（一次 WAL 记录，真正原子）；
+// 跨分片时明确报 ErrCrossShardTx。之所以不做跨片 2PC：本项目没有全局事务表、
+// 也没有读端的 intent 阻塞，硬做出来的 2PC 只能在「提交失败」时给出半个事务，
+// 那比直接拒绝危险得多。
+func (s *Shards) BatchMulti(ops []engine.TableOp, idem string, idemTTL int64) (engine.BatchResult, error) {
+	if len(ops) == 0 {
+		return engine.BatchResult{}, fmt.Errorf("%w: empty batch", engine.ErrInvalid)
+	}
+	target := -1
+	shards := make(map[int]bool, 2)
+	for _, to := range ops {
+		i := s.shardIndex(to.Table, to.Op.ID)
+		shards[i] = true
+		target = i
+	}
+	if len(shards) > 1 {
+		return engine.BatchResult{}, fmt.Errorf("%w: %d shards involved", ErrCrossShardTx, len(shards))
+	}
+	if err := s.awaitTx(); err != nil {
+		return engine.BatchResult{}, err
+	}
+	s.barrier.RLock()
+	defer s.barrier.RUnlock()
+	return s.engines[target].BatchMulti(ops, idem, idemTTL)
+}
+
+// SetWriteGuard 把集群写栅栏装到每个分片上：每个分片的写事务临界区内都会检查，
+// 「先问是不是主、再写」的窗口因此消失。
+func (s *Shards) SetWriteGuard(fn func() error) {
+	for _, e := range s.engines {
+		e.SetWriteGuard(fn)
+	}
 }

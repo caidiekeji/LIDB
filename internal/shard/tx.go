@@ -89,6 +89,14 @@ func (s *Shards) putTxIdem(tok string, ts uint64, applied int) error {
 
 // batchCrossShard 执行跨分片批写。调用方保证：至少涉及两个分片、没有 if 条件，且已校验 ops。
 func (s *Shards) batchCrossShard(table string, groups []txGroup, token string) (engine.BatchResult, error) {
+	// 跨片批写强制要求幂等 token：没有它，一次超时重试就会再写一遍，
+	// 「客户端以为失败、其实第一次已经生效」会变成两份数据。
+	// 这个约束不能靠默认值糊过去——服务端自己生成的 token 客户端根本拿不到，
+	// 那就等于没有幂等。
+	if token == "" {
+		return engine.BatchResult{}, fmt.Errorf("%w: a batch spanning %d shards requires an idempotency token "+
+			"(send it in the request; the same token must be reused on retry)", engine.ErrInvalid, len(groups))
+	}
 	// 写屏障：整段提交（写协调记录 → 逐片重放 → 写幂等结果 → 删协调记录）对读者不可见中间态。
 	// 代价是一次跨片批写会短暂阻塞全库读；批写本来就是低频操作，这个代价换的是「读不到半个事务」。
 	s.barrier.Lock()
@@ -96,7 +104,7 @@ func (s *Shards) batchCrossShard(table string, groups []txGroup, token string) (
 	if ts, applied, ok := s.lookupTxIdem(token); ok {
 		return engine.BatchResult{Ts: ts, Applied: applied, Idempotent: true}, nil
 	}
-	id := strconv.FormatInt(time.Now().UnixNano(), 36) + "-" + strconv.Itoa(len(groups))
+	id := txIDFromToken(token)
 	rec := txRecord{ID: id, Table: table, Token: token, Groups: groups, Created: time.Now().Unix()}
 	raw, err := json.Marshal(rec)
 	if err != nil {
@@ -108,7 +116,9 @@ func (s *Shards) batchCrossShard(table string, groups []txGroup, token string) (
 
 	ts, applied, err := s.applyTxRecord(rec)
 	if err != nil {
-		// 协调记录保留，下次 Open 会重放；这里不假装成功。
+		// 协调记录保留，置 pending 让常驻 pump 接手重放；这期间读被挡住。
+		// 到这里绝不假装成功：调用方必须知道「有一部分已经写进去了」。
+		s.setPending(1)
 		return engine.BatchResult{Ts: ts, Applied: applied}, err
 	}
 	if err := s.putTxIdem(token, ts, applied); err != nil {
@@ -141,10 +151,16 @@ func (s *Shards) applyTxRecord(rec txRecord) (uint64, int, error) {
 }
 
 // recoverTx 在 Open 时补完未提交的协调记录。
+// 补不完不返回致命错误：剩下的交给常驻 pump，同时置 pending 挡住读。
 func (s *Shards) recoverTx() error {
 	kv, err := s.engines[0].InternalScan(txPrefix, 1000)
 	if err != nil {
+		s.setPending(1)
 		return err
+	}
+	if len(kv) > 0 {
+		// 先置位：后面无论成功失败，读路径在补完之前都不该看进来。
+		s.setPending(int64(len(kv)))
 	}
 	for _, p := range kv {
 		var rec txRecord
@@ -167,5 +183,6 @@ func (s *Shards) recoverTx() error {
 			return err
 		}
 	}
+	s.setPending(0)
 	return nil
 }

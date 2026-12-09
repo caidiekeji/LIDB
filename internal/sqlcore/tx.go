@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/caidiekeji/LIDB/internal/engine"
 )
 
 // ErrConflict 表示写入的前置版本条件不满足（乐观锁失败）。
@@ -60,6 +62,20 @@ func (s *Session) beginTx(level string) error {
 	s.tx = &txState{isolation: level}
 	s.readTs = 0
 	if level == "repeatable read" || level == "serializable" {
+		// 先问「这个后端能不能给出跨表一致的快照」：分片模式不能。
+		// 分片下 LastTs 只是各片的最大值，把它当全局快照读了，事务里两个查询
+		// 看到的是不同分片不同时刻的数据——那是最难排查的一类「读到了不该有的数据」。
+		if cs, ok := s.db.store.(interface {
+			SnapshotConsistent() (consistent, supported bool)
+		}); ok {
+			consistent, supported := cs.SnapshotConsistent()
+			if supported && !consistent {
+				s.tx = nil
+				return fmt.Errorf("sql: isolation level %s is not supported on a sharded database: "+
+					"there is no cross-shard consistent snapshot; use READ COMMITTED or a single-shard database",
+					strings.ToUpper(level))
+			}
+		}
 		ss, ok := s.db.store.(interface{ SnapshotTs() (uint64, bool) })
 		if !ok {
 			s.tx = nil
@@ -197,6 +213,34 @@ func (s *Session) commit() error {
 		}
 		groups[w.table] = append(groups[w.table], w.op)
 	}
+	// 跨表事务：优先走「一次事务写多表」的原子路径。
+	// 原来的实现是逐表 Batch，第 2 张表冲突时第 1 张已经落盘——半个事务。
+	if len(order) > 1 {
+		if mt, ok := s.db.store.(multiTableWriter); ok {
+			ops := make([]engine.TableOp, 0, len(s.tx.writes))
+			for _, w := range s.tx.writes {
+				ops = append(ops, engine.TableOp{
+					Table:  w.table,
+					Op:     engine.Op{ID: w.op.ID, Doc: w.op.Doc, Del: w.op.Del},
+					Expect: w.op.ExpectTs,
+				})
+			}
+			_, _, supported, err := mt.BatchMulti(ops)
+			if supported {
+				if err != nil {
+					if errors.Is(err, ErrConflict) {
+						return fmt.Errorf("sql: transaction conflict, retry: %v", err)
+					}
+					return err
+				}
+				return nil
+			}
+		}
+		// 走到这里说明后端不具备跨表原子提交能力：只有分片库会这样，
+		// 而分片库在 BEGIN 阶段就已经拒绝跨分片事务（见 isolation 校验），
+		// 所以这是「理论上不可达」的兜底，绝不能静默逐表提交。
+		return fmt.Errorf("sql: this store cannot commit a transaction across %d tables atomically", len(order))
+	}
 	for _, table := range order {
 		if _, err := s.db.store.Batch(table, groups[table]); err != nil {
 			if errors.Is(err, ErrConflict) {
@@ -206,6 +250,11 @@ func (s *Session) commit() error {
 		}
 	}
 	return nil
+}
+
+// multiTableWriter 是「一次事务写多张表」的可选能力。
+type multiTableWriter interface {
+	BatchMulti(ops []engine.TableOp) (ts uint64, applied int, supported bool, err error)
 }
 
 // checkDeferredFKs 在 COMMIT 前验证所有「延迟外键」表。

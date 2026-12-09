@@ -502,3 +502,199 @@ Key 一旦泄露只能靠停库换目录。
 - 锚定与 TSA 变成强耦合：启用后 TSA 挂了库还能读写，但锚定停摆。这是「不静默降级」的直接代价。
 - token 以 base64 行追加在 `<anchor>.tsa`，与锚定行按顺序对应；手工删行会导致错位，
   所以校验按 `tsa_hash` 索引而不是按行号。
+
+### ADR-031：Raft 的 term 与投票必须「先落盘、再回话」，且落盘失败不授票
+
+**背景**：审查报告指出选票只在内存里，`HandleVote` 回完 200 就算数。进程重启后 term 归零、
+votedFor 清空，同一 term 可以投第二票——两个节点各自以为拿到多数，同一个 term 选出两个主。
+这是 Raft 里唯一一条「挂了就永久不一致」的规则（Ongaro & Ousterhout, ATC'14, §5.4.2：
+*persistent state must be updated on stable storage before responding to RPCs*）。
+
+**决定**：
+
+1. `internal/cluster/state.go`：`persistentState{Term, VotedFor}` 单独一个文件（`raft.state`），
+   写入走 `tmp → write → fsync → rename → fsync(dir)`。rename 是原子的，目录 fsync 保证
+   目录项本身掉电后还在（只 fsync 文件不 fsync 父目录，掉电可能回到「文件不存在」）。
+2. `Config.StatePath`：多节点模式不给路径直接报错，不提供「无持久化的选举」这种降级。
+   单机模式（不选举）不需要它。
+3. `stepDownLocked` 返回 error：降级要改 term，就必须先把新 term 落盘；落盘失败只能把错误
+   抛给调用方，不能「内存改了、磁盘没改」。
+4. `HandleVote` 顺序固定为 `校验 → 落盘 → 改内存 → 回 200`。同一候选人在同一 term 重复请求
+   返回已投的票（幂等），否则网络重传会把自己打成拒绝。落盘失败回 500 且不授票。
+5. `runElection` 里自投也要落盘：自投同样消耗一个 term 的投票资格。
+6. 启动时 `loadState` 读不出来（损坏、半写）就拒绝启动并报 `ErrNoStatePath` / 解析错误：
+   term 不可信的多节点实例比不启动更危险。
+
+**代价**：
+
+- 每次授票多两次 fsync（文件 + 目录）。选举是低频事件（秒级），代价可以忽略；
+  心跳不落盘，所以稳态没有额外开销。
+- `raft.state` 与数据目录同机：换机器要连它一起搬，否则新机器会从 term=0 重新开始。
+
+### ADR-032：WAL 半写截断到记录起点，MANIFEST 换完要 fsync 目录
+
+**背景**：WAL 追加一半掉电，恢复时解析到半条记录。原实现把这段残缺尾巴当成「记录结束」，
+后续追加会接在半条记录后面，整段 WAL 从那一刻起全部错位。MANIFEST 用 rename 替换，
+但在 Windows 与某些文件系统上，rename 之后目录项没有 fsync 就掉电，可能回到旧文件或丢文件。
+
+**决定**：
+
+1. `wal.append` 记下 `start = w.off`；写失败（短写、`io.ErrShortWrite`、磁盘错）一律
+   `Truncate(start)` 并把 `w.off` 回退到 `start`。**失败就当作这条记录从未出现**，
+   而不是留一条长度对、内容缺的记录让恢复去猜。
+2. 短写单独判：`n < len(buf)` 且没有 error 也算失败（`io.ErrShortWrite`）。
+3. `manifest.persist`：`tmp → fsync → rename` 之后补 `syncDir(dir)`；Windows 上 `syncDir`
+   直接返回 nil（`FlushFileBuffers` 对目录句柄不适用，Go 标准库也没有对应 syscall），
+   这一条在 Windows 上是已知的能力边界，写在 USAGE 里而不是假装做了。
+4. 测试用 `wal.writeHook` 注入「写到一半失败」，断言重启后能读到失败前的全部记录、
+   且后续追加不再错位。
+
+**代价**：
+
+- 每条 WAL 记录失败都要 Truncate，Truncate 本身也可能失败——那说明磁盘已经不可信，
+  此时置 `bgErr` 并把库切到只读（见 ADR-033），不重试写。
+- 目录 fsync 在部分网络文件系统上很慢（NFS），这是正确性的必要开销。
+
+### ADR-033：刷盘失败 → 背压 + 只读，不做「假成功」
+
+**背景**：原 `flush` 在 imm（不可变 memtable）非空、正在刷盘的窗口里直接 `return nil`。
+调用方（`Update`/`write`）据此认为数据已经落到 SST，实际上还在内存里；紧接着 `oldWal`
+被关掉删掉，崩溃后这段数据永久丢失。这是审查报告里比「丢数据」更糟的一条：**它返回成功**。
+
+**决定**：
+
+1. 新增 `ErrBackpressure` / `ErrFlushPending`：imm 存在且还没刷完时，写请求**明确失败**
+   并带退避（200ms 起翻倍，封顶 5s），而不是排队等（排队会让上层以为写成功了）。
+2. `admitWriteLocked` 同时接进 `write()` 与 `Update()`：最初只接了 `write()`，
+   SQL 的 `Update` 路径不受背压，实测仍然能在刷盘失败后继续写——这是必须两条入口都接的原因。
+3. `flushImm` 失败置 `bgErr` + 退避 + `scheduleRetry`；`bgErr` 非空时所有写拒绝，
+   读继续（读的是已落盘数据，不能因为写不进去就把库锁死）。
+4. `oldWal` 不立即关删，先进 `retainWAL`，等 MANIFEST 成功记录新 SST 之后才关。
+   顺序反了就是「SST 还没进 MANIFEST、WAL 已经没了」。
+5. 可观测：`Stats` 增 `BgErr`/`FlushFails`/`CompactErr`/`RetainWAL`；`DB.Ready()` /
+   `Engine.Ready()` / `Shards.Ready()`；`GET /v2/ready` 返回 503 + 原因，
+   与 `/v2/metrics` 的「还在跑」区分开——负载均衡要的是「能不能收写」，不是「进程活着」。
+6. `fail()` 把 `ErrBackpressure`/`ErrFlushPending`/`bgErr` 映射成 503（可重试），
+   不映射成 500（客户端会当成永久错误）。
+
+**代价**：
+
+- 写入方必须处理 503 并重试；这对「一次写不成就丢」的脚本是行为变化。
+- 刷盘持续失败时库进入「只读」而不是「继续接受写」：可用性换一致性，方向与 RocksDB 的
+  `bg_error` 处理一致。
+
+### ADR-034：版本与墓碑回收——三个开关，缺一个就会「删了又活」或「永远收不掉」
+
+**背景**：MVCC 只增不减：每个 key 的每个版本都留在 SST 里，墓碑永远不丢。长时间跑下来
+磁盘只涨不跌，而且「删掉的数据」在更底层复活（旧版本没有墓碑压着，扫到就出来了）。
+
+**决定**（`internal/arc/gc.go`，参数 `-keep-versions` 默认 3、`-history` 默认 24h）：
+
+1. **保留窗口**：数据版本 `ts < Cut` 且该 key 已经见过 `Keep` 个更新的版本才丢；
+   最底层（Bottom）`Keep` 强为 1。`-history 0` 表示不保留历史（`-1`），
+   `-history 24h` 是默认：`GET /v2/changes?since=` 与历史读要在这个窗口内可用。
+2. **墓碑**：`Bottom && ts <= Cut` 才丢。非最底层丢墓碑，会让更底层的旧值重新可见。
+3. **删掉的数据不复活**：同一次压实里，若某 key 的墓碑被丢弃，`seen == 0`（后面没有更新版本）
+   时把该 key 后续所有版本一并标 `dead` 丢弃。只丢墓碑不丢后面的旧版本，等于把人删掉的数据还回去。
+4. **在途消费者钉住回收**：`NoteChangesCursor(who, ts)` 记 10 分钟有效的增量消费者水位，
+   `cut = min(时间窗口换算的 ts, 消费者水位)`。`Engine.Export` 自动登记。没有这一条，
+   正在追 `/v2/changes` 的消费者会拿到 400 `history_unavailable`——把回收做成「把读者踢掉」。
+5. **最底层自回收**：普通压实不再碰最底层文件（否则每次压实都要重写全库），
+   改由 `compactBottom` 每分钟一次原地重写最底层，把该丢的墓碑/旧版本真正抹掉。
+   `compactTo` 支持 `target == lvl` 的原地重写，替换时必须整层替换
+   （`d.levels[lvl] = append(kept, newFiles...)`），否则旧文件被删但仍在层里 → 「file already closed」。
+6. **切分点在「写当前行之前」判断**：`if w != nil && key != last && w.off+len >= target { finish() }`。
+   写成「写完再判断」时，`finish()` 用 `last` 当 largest，会把下一个 key 写进当前 SST 的边界，
+   重开后随机丢 key（实测 `TestReopenAfterCompaction` k00571 lost）。同一个 key 的多个版本
+   必须落在同一个 SST 里，否则版本顺序在跨文件时不再单调。
+7. **历史可用性显式报错**：`manifest.EarliestTs` 持久化；`Snapshot.checkHistory()` 在
+   Get/Scan/GetVersioned 检查 `ts < earliest` → `ErrHistoryUnavailable`；
+   `GET /v2/changes?since=` 越界返回 400 `history_unavailable`，不再静默少数据。
+8. **`reclaimPointLocked` 用 `cut < EarliestTs` 判「无进展」**：用 `<=` 会让新下沉的墓碑
+   永远等不到下一次回收（实测踩过）。
+
+**代价**：
+
+- 最底层每分钟一次全量重写：大库上这一分钟会有持续的写放大。用「只重写含墓碑/过期版本的文件」
+  可以更省，但要维护每个文件的墓碑计数，收益不如先做对。
+- `-history` 窗口之外的读会报错：这是把「静默返回少一条」换成「明确告诉你不可用」，
+  调用方需要处理这个 400。
+
+### ADR-035：跨分片批写强制幂等 token + 常驻补偿泵；未完成期读阻塞
+
+**背景**：跨分片批写在「第一片已提交、第二片失败」后，原实现只在启动时 `recoverTx` 重试一次，
+失败就 `log.Fatal`。进程一起就死，等于整个库因为一笔半成品交易不可用；不重试则永远缺一半。
+
+**决定**：
+
+1. **`#tx|` 记录 + 强制 `idem`**：跨分片批写必须带幂等 token（空 → `ErrInvalid`，文案说明为什么）。
+   没有 token 就没有「重放安全」，补偿泵重放会写出重复行。
+2. `txIDFromToken(token) = sha256(token)[:16]`：重放的键固定，重复执行覆盖同一条记录。
+3. 启动时 `recoverTx` 失败**不再致命**：置 `pending` 交给常驻泵。`startPump` 在 `Open` 里拉起、
+   `Close` 先停泵。退避 500ms 起翻倍封顶 10s，有活干 50ms、空闲 2s。
+4. **未完成期读阻塞**：`awaitTx()` 接进 14 个读路径（GetRecord/GetRecordAt/ListRecords/
+   QueryByField/ListPage*/QueryOrdered*/Count*/SearchVectors）。`pending == 0` 时零成本（一个原子读）。
+   读到半成品然后报「查不到」比直接告诉你「有笔事务没完成」更糟。
+5. `Shards.Ready()` 里 `pending > 0` 返回 `ErrTxPending`；`/v2/ready` 503 + `Retry-After: 1`；
+   `Shards.TxPending()` 供观测。
+
+**代价**：
+
+- 跨分片批写的调用方必须生成 token 并保证重试时用同一个（否则重放不幂等）。
+- 一笔卡住的事务会让整个分片集群的读返回 503，直到泵把它补完或人工介入。方向是
+  「宁可明确不可用，也不返回半成品数据」。
+
+### ADR-036：跨表原子只做「同分片单事务」，跨分片明确拒绝；RR/串行化在分片库不支持
+
+**背景**：审查报告认为「跨表原子必须 2PC」。这个判断不对：单分片内所有表共用一个 `arc.DB`
+（同一个 WAL、同一个版本号），一次 `arc.Update` 就是真原子，不需要 2PC。真正做不到的是
+**跨分片**——那需要跨节点提交协议与崩溃恢复，不是这一版能正确交付的东西。
+
+**决定**：
+
+1. `engine.TableOp{Table, Op, Expect}` + `Engine.BatchMulti`：一次 `arc.Update` 覆盖多表，
+   逐条 `condActual` 校验 `Expect`（CAS），任何一条不满足整笔回滚。
+2. `shard.BatchMulti` 按 `shardIndex` 分组：落单分片 → 委托该分片 `engine.BatchMulti`（真原子）；
+   跨分片 → 返回 `ErrCrossShardTx`，**明确拒绝**，不做「逐片提交 + 事后补偿」那种半原子。
+3. `sqlcore` 的跨表事务优先走 `BatchMulti`；兜底分支返回明确错误而不是逐表 `Batch` 静默降级。
+   `PolicyStore` 显式转发 `BatchMulti`/`SnapshotConsistent`（内嵌接口不会提升这两个方法，
+   漏了会让带策略的会话「看起来支持、实际降级」）。
+4. `Engine.SnapshotConsistent()=true`、`Shards.SnapshotConsistent()=false`；`beginTx` 在
+   REPEATABLE READ / SERIALIZABLE 时先问一致性，分片库直接报
+   `not supported on a sharded database`。分片库的多片快照不是同一时刻的，声称 RR 就是撒谎。
+
+**代价**：
+
+- 分片库上 `REPEATABLE READ` / `SERIALIZABLE` 不可用（`READ COMMITTED` 可用），跨分片跨表事务
+  不可用。这两条写进 USAGE 的「边界」里，并在错误码上区分开（400/409 而不是 500）。
+- 要真跨分片原子，需要的是「单分片改名册 + 两阶段提交 + 决议持久化」，属于下一个版本的工作量。
+
+### ADR-037：读路径不产生写、写栅栏落在事务临界区、大表遍历一律流式
+
+**背景**：三个中低风险项，共同点是「小表看不出问题、大表或高并发下才爆」。
+
+**决定**：
+
+1. **读不写**：`KeyInfo` 原先在过期判定时顺手 `Put` 一个墓碑（读操作产生写，读鉴权失败还会
+   把 memtable 填满）。改为只判不写；`IssueSessionKey` 写 `#auth` 与 TTL 元数据，
+   `SweepExpired` 按 `#auth` 分支把 `#auth|`、`#sess|owner|hash` 与两份元数据一起删。
+   测试断言「过期后连续 5 次 `KeyInfo` 不产生任何写入，`LastTs` 不变」。
+2. **写栅栏下沉**：`arc.Options.WriteGuard` 在 `admitWriteLocked` 里检查（写事务临界区内），
+   `engine.SetWriteGuard` 在 `mutateG`/`BatchMulti` 的 `arc.Update` 闭包首行检查，
+   `Shards.SetWriteGuard` 广播到各分片，`api2` 映射 `ErrNotLeader` → 409 `not_leader`。
+   关键细节：**副本重放（`ApplyChange`）必须走非栅栏路径**，否则从节点永远收不到主的数据
+   （实测 merge 报 "this node is not the leader"）。
+3. **返回拷贝**：`Snapshot.GetVersioned` 与 `sstReader.getV` 返回 `append([]byte(nil), v...)`。
+   块缓存里的切片外泄会给调用方一个「下次压实就变」的缓冲区。
+4. **流式遍历**：`scanPrefixStream`（每页 N 条，下一页从 `lastKey+"\x00"` 起）替换
+   `Scan(prefix, end, 0)`。用在 `restoreCollection`（向量集合重建）与 `ReindexTable`
+   （二级索引重建）。`ReindexTable` 不再攒整表文档，只留「目标索引键集合」，
+   最后用 `WriteBatchNils` 一次事务提交（原子，不出现「新键已写、旧键还在」的重复窗口）。
+   测试用 `debug.SetGCPercent(10)` + 采样堆峰值证明：3000 行 × 8KB 的表重建期间峰值增长
+   远小于整表正文；把 `recs` 累积加回去，同一条用例立刻失败（32MB > 12MB 阈值）。
+
+**代价**：
+
+- `-1` 关闭块缓存后重建索引会明显变慢（每次都要从磁盘解块）。
+- 已知内存下限：`restoreCollection` 仍持有「存活 id 集合」（短字符串），百万级约几十 MB；
+  要再省就得把 IDs 也流式化，收益递减。

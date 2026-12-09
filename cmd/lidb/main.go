@@ -86,6 +86,8 @@ func main() {
 	guardOn := flag.Bool("guard", envBool("LIDB_GUARD", true), "block whole-table statements (DROP TABLE / DELETE without WHERE / UPDATE without WHERE / ALTER DROP COLUMN) unless confirmed")
 	guardStrict := flag.Bool("guard-strict", envBool("LIDB_GUARD_STRICT", false), "also block UPDATE/DELETE whose WHERE does not pin the primary key (e.g. WHERE status='x')")
 	guardAllow := flag.String("guard-allow", envOr("LIDB_GUARD_ALLOW", ""), `tables exempt from -guard, comma separated (supports trailing *, e.g. "sqlcheck_*")`)
+	keepVersions := flag.Int("keep-versions", envInt("LIDB_KEEP_VERSIONS", 3), "versions kept per key after compaction (1 = newest only; time travel needs > 1)")
+	historyWindow := flag.Duration("history", 24*time.Hour, "how long historical versions stay readable; 0 disables time travel entirely")
 	encKeyOld := flag.String("enc-key-old", envOr("LIDB_ENC_KEY_OLD", ""), "old key file kept for reading only; with -enc-key-file the data is rotated to the new key online")
 	flag.Parse()
 	if *showVersion {
@@ -171,6 +173,8 @@ func main() {
 		VecSegSize:         *vecSeg,
 		EncryptionKey:      encKey,
 		EncryptionOldKeys:  encOldKeys,
+		KeepVersions:       *keepVersions,
+		HistoryWindow:      historyDuration(*historyWindow),
 	}
 
 	// 单库与分片共用同一套接口层：Store 接口让 api2 不需要知道有没有分片。
@@ -232,6 +236,9 @@ func main() {
 			Token:             *clusterTok,
 			ElectionTimeout:   *electionTO,
 			HeartbeatInterval: *heartbeatIv,
+			// term/votedFor 必须落盘，否则重启后同一任期能投第二票（双主）。
+			// 放在数据目录里：它与「这个节点的身份」同生命周期。
+			StatePath: filepath.Join(*dir, "raft.state"),
 		})
 		if err != nil {
 			log.Fatalf("cluster: %v", err)
@@ -620,4 +627,14 @@ func accountOp(s api2.Store, reset bool, user string) {
 		log.Printf("new password for %q: %s", user, pw)
 		log.Printf("  （-reset-admin 会同时把该账户标记为「下次登录必须改密」）")
 	}
+}
+
+// historyDuration 把 0 映射成「不保留历史」。
+// arc.Options 用「负数 = 关闭」区分「未配置（默认 24h）」和「明确关闭」，
+// 命令行上写 -history 0 更自然，这里做一次转换。
+func historyDuration(d time.Duration) time.Duration {
+	if d <= 0 {
+		return -1
+	}
+	return d
 }

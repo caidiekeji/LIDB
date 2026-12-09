@@ -640,7 +640,10 @@ func (r *sstReader) getV(user string, ts uint64) (val []byte, ets uint64, del, o
 		}
 		if cmpKey(e.k, target) >= 0 {
 			if e.k.user == user {
-				return e.v, e.k.ts, e.del, true, nil
+				// 必须拷贝：e.v 指向 block cache 里的解压块，直接返回后
+				// 调用方写这个切片就会改掉缓存内容，后续所有读到同一块的请求
+				// 都会拿到被改过的数据。这是真实的正确性问题，不是 UAF。
+				return append([]byte(nil), e.v...), e.k.ts, e.del, true, nil
 			}
 			return nil, 0, false, false, nil
 		}

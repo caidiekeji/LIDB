@@ -225,60 +225,64 @@ func (e *Engine) ReindexTable(table string) (int, error) {
 		return 0, fmt.Errorf("%w: bad table name", ErrInvalid)
 	}
 	// 分页读全表：重建是管理操作，允许慢，但不能因为表大就拒绝执行（那等于功能缺失）。
-	var recs []Record
+	// 只累积「目标索引键」，不累积整表文档——后者会让 100 万行的表重建时吃掉几个 GB。
+	e.sortMu.RLock()
+	fields := append([]string(nil), e.sortKeys[table]...)
+	e.sortMu.RUnlock()
+
+	want := make(map[string]struct{}, 1<<12)
+	n := 0
 	after := ""
 	for {
 		page, err := e.ListPage(table, "", after, 1000)
 		if err != nil {
 			return 0, err
 		}
-		recs = append(recs, page.Records...)
+		for _, r := range page.Records {
+			n++
+			if exp, err := e.expired(table, r.ID); err != nil {
+				return 0, err
+			} else if exp {
+				continue
+			}
+			for _, k := range indexKeys(table, r.ID, scalarFields(r.Doc)) {
+				want[k] = struct{}{}
+			}
+			for _, f := range fields {
+				if enc, ok := sortValueOf(r.Doc, f); ok {
+					want[sortKey(table, f, enc, r.ID)] = struct{}{}
+				}
+			}
+		}
 		if !page.More || len(page.Records) == 0 {
 			break
 		}
 		after = page.Records[len(page.Records)-1].ID
 	}
-	// 目标键集合：字段索引 + 排序索引。
-	want := make(map[string]bool, len(recs)*4)
-	e.sortMu.RLock()
-	fields := append([]string(nil), e.sortKeys[table]...)
-	e.sortMu.RUnlock()
-	for _, r := range recs {
-		if exp, err := e.expired(table, r.ID); err != nil {
-			return 0, err
-		} else if exp {
-			continue
-		}
-		for _, k := range indexKeys(table, r.ID, scalarFields(r.Doc)) {
-			want[k] = true
-		}
-		for _, f := range fields {
-			if enc, ok := sortValueOf(r.Doc, f); ok {
-				want[sortKey(table, f, enc, r.ID)] = true
-			}
-		}
-	}
+
 	// 清空旧索引键：同一批里对同一个键既 put 又 delete 会互相覆盖（同 ts），所以只删「不再需要」的。
-	old := make([]string, 0, len(want))
+	var old []string
 	for _, prefix := range []string{idxPrefix + table + "|", sortPrefix + table + "|"} {
-		kv, err := e.db.NewSnapshot().Scan(prefix, prefixEnd(prefix), 0)
+		err := e.scanPrefixStream(prefix, 1000, func(key string, _ []byte) error {
+			if _, ok := want[key]; !ok {
+				old = append(old, key)
+			}
+			return nil
+		})
 		if err != nil {
 			return 0, err
 		}
-		for _, p := range kv {
-			if !want[p.Key] {
-				old = append(old, p.Key)
-			}
-		}
 	}
-	puts := make(map[string][]byte, len(want))
+	// 一次事务提交：索引重建要么整体生效、要么整体不生效，中间不会出现
+	// 「新键已写、旧键还在」的重复窗口。键列表直接交给库层构造，不再过一层 map。
+	keys := make([]string, 0, len(want))
 	for k := range want {
-		puts[k] = nil
+		keys = append(keys, k)
 	}
-	if _, err := e.db.WriteBatch(puts, old); err != nil {
+	if _, err := e.db.WriteBatchNils(keys, old); err != nil {
 		return 0, err
 	}
-	return len(recs), nil
+	return n, nil
 }
 
 func (e *Engine) indexPrefix(table string) string { return idxPrefix + table + "|" }

@@ -38,6 +38,9 @@ type wal struct {
 
 	// syncLatency 仅用于测试：模拟慢盘下的 fsync 耗时，验证组提交确实在合批。
 	syncLatency time.Duration
+	// writeHook 仅用于测试：注入「写了一半就报错」，验证半写残条会被截断而不是
+	// 留在文件里污染后续记录。生产路径为 nil，只多一次 nil 判断。
+	writeHook func([]byte) (int, error)
 }
 
 type syncWaiter struct {
@@ -152,26 +155,50 @@ func encodeBatch(ts uint64, ops []op) []byte {
 
 // append 追加一条记录，返回该条记录末尾的偏移；落盘由调用方在放开写锁后
 // 通过 syncAt 触发，这样多个并发提交才能合并成一次 fsync。
+//
+// 失败时必须把文件截回起点，这是崩溃一致性的硬要求：这一条写了半截（磁盘满、
+// 进程被 kill、I/O 错误），残条留在文件里，之后正常追加的记录就排到残条后面。
+// 回放遇残条会把后面全部截掉——那些是**已经 fsync 过的、上层认为成功的提交**。
+// 所以宁可现在截断这条失败的记录，也不能让它污染后续。
 func (w *wal) append(ts uint64, ops []op) (int64, error) {
 	payload := encodeBatch(ts, ops)
 
 	w.mu.Lock()
+	defer w.mu.Unlock()
+	start := w.off
 	if w.c != nil {
 		// AAD 用「记录起始偏移」：同一文件内上下挪动记录也会认证失败。
-		payload = w.c.seal(payload, encAAD(w.num, w.off))
+		payload = w.c.seal(payload, encAAD(w.num, start))
 	}
 	rec := make([]byte, 8+len(payload))
 	binary.LittleEndian.PutUint32(rec[0:4], crc32.ChecksumIEEE(payload))
 	binary.LittleEndian.PutUint32(rec[4:8], uint32(len(payload)))
 	copy(rec[8:], payload)
-	n, err := w.f.Write(rec)
-	w.off += int64(n)
-	target := w.off
-	w.mu.Unlock()
+	var n int
+	var err error
+	if w.writeHook != nil {
+		n, err = w.writeHook(rec)
+	} else {
+		n, err = w.f.Write(rec)
+	}
+	if err == nil && n != len(rec) {
+		// io.Writer 的契约不允许「短写 + nil 错误」，真遇上了按错误处理。
+		err = io.ErrShortWrite
+	}
 	if err != nil {
+		if n > 0 {
+			if terr := w.f.Truncate(start); terr != nil {
+				// 连截断都失败：内存里的 off 仍然回退，下一次写会覆盖残条；
+				// 但这次必须把两个错误都带出去，不能只说其中之一。
+				w.off = start
+				return 0, fmt.Errorf("wal: append failed (%v) and truncate to %d failed: %w", err, start, terr)
+			}
+		}
+		w.off = start
 		return 0, err
 	}
-	return target, nil
+	w.off = start + int64(len(rec))
+	return w.off, nil
 }
 
 // syncAt 请求把 target 之前的记录落盘；未开启同步写时是空操作。

@@ -1,3 +1,11 @@
+2026-12-09 0.20.0 外部审查的 4 个 P0 + 1 个 P1 + 中低风险项全部落地，每条都带可复现测试：
+① 选票落盘（`raft.state`，tmp→fsync→rename→fsync 目录；授票前必落盘、落盘失败不授票、自投也落盘；同时修掉两节点选举 livelock——jitter 每 tick 重抽等于取最小值）；
+② WAL 半写截断到记录起点、短写按失败处理，MANIFEST rename 后 fsync 目录；
+③ 刷盘失败不再假成功：imm 未刷完返回 503 背压（`write()` 与 `Update()` 两条入口都接）、`bgErr` 进只读 + 退避重试、`oldWal` 进 `retainWAL` 等 MANIFEST 成功才关、新增 `/v2/ready`；
+④ 版本与墓碑回收（`-keep-versions 3`、`-history 24h`、消费者水位、最底层每分钟自回收、`EarliestTs` 持久化 + 400 `history_unavailable`）；
+⑤ 跨分片批写强制 `idem` + 常驻补偿泵 + `pending` 挡读（14 个读路径 `awaitTx`）；
+⑥ 跨表原子：同分片一次 `arc.Update` 真原子、跨分片明确拒绝，分片库拒绝 RR/串行化；
+⑦ 中低风险：过期 Key 读路径不再写、写栅栏下沉到写事务临界区（副本重放走非栅栏路径）、`GetVersioned` 返回拷贝、索引/向量集合重建改流式（`debug.SetGCPercent(10)` 采样堆峰值证明：3000 行×8KB 表重建峰值 <12MB，把 `recs` 加回去即 32MB 失败）
 2026-12-09 0.15.1 修「并发 UPDATE 丢更新」：写前置条件原先取「写前重读的最新版本」，把读值→写回之间别人提交的那次扣减覆盖掉了（50 并发 `UPDATE n=n-1`，成功 259 次、库里只减 72）。改为取「算值所依据的那一版」——扫描接口（`arc.KV`/`engine.Record`）把版本号带出来，`UPDATE`/`DELETE`/`ALTER`/外键级联统一用 `casTs` 做 CAS；同时 `WHERE id=? AND 其他条件` 能走主键点查，不再退化成全表扫
 2026-12-09 0.15.0 账户与密码：`#usr|<name>` 存 PBKDF2-HMAC-SHA256(60000 轮, 16B 盐) 摘要，`POST /v2/auth/login` 换带过期时间与属主的会话 token（复用 #auth| 鉴权路径，Owner 用于改密时批量作废），新增 /v2/auth/{me,password,logout} 与 /v2/users 全套；离线恢复 `lidb -reset-admin` / `-passwd <user>` 不需要凭据；登录失败按「用户名+来源」指数退避；最后一个 admin 删不掉也降不了级；API Key 路径原样保留
 2026-12-09 0.15.0 管理台 AuthBar 增加「账户登录/退出」：用户名密码换会话 token（POST /v2/auth/login），保留原 API Key 手填行与 #token-input/#token-save/#token-clear 三个 id 不动；右上角回显当前身份与剩余有效期；新增 /users 页（我的身份、自改密码、建号、重置密码、删除）。auth-bar 加 flex-wrap 应对元素变多

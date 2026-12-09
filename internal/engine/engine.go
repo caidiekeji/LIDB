@@ -105,12 +105,14 @@ type Engine struct {
 	// vecSegSize 是向量活跃段封盘阈值的默认值（来自引擎配置），集合级 Options 可覆盖。
 	vecSegSize int
 
-	closeOnce sync.Once
-	clock     func() time.Time // 测试注入；nil 表示用系统时间
-	stopCh    chan struct{}
-	sweepWG   sync.WaitGroup
-	anchorWG  sync.WaitGroup
-	sweepErr  atomic.Value // string，后台清理最近一次错误
+	closeOnce  sync.Once
+	clock      func() time.Time // 测试注入；nil 表示用系统时间
+	guardMu    sync.RWMutex
+	writeGuard func() error // 集群写栅栏（在写事务临界区内调用）
+	stopCh     chan struct{}
+	sweepWG    sync.WaitGroup
+	anchorWG   sync.WaitGroup
+	sweepErr   atomic.Value // string，后台清理最近一次错误
 }
 
 type collection struct {
@@ -152,6 +154,10 @@ type Options struct {
 	EncryptionKey []byte
 	// EncryptionOldKeys 是只读旧钥（在线轮换期间）：读旧文件用，写永远用 EncryptionKey。
 	EncryptionOldKeys [][]byte
+	// KeepVersions / HistoryWindow 是版本回收的两个参数，含义见 arc.Options。
+	// 0 表示用引擎默认值（3 个版本 / 24h）。
+	KeepVersions  int
+	HistoryWindow time.Duration
 }
 
 func (o Options) arcOptions() arc.Options {
@@ -168,8 +174,35 @@ func (o Options) arcOptions() arc.Options {
 		CompactBytesPerSec: o.CompactBytesPerSec,
 		EncryptionKey:      o.EncryptionKey,
 		EncryptionOldKeys:  o.EncryptionOldKeys,
+		KeepVersions:       o.KeepVersions,
+		HistoryWindow:      o.HistoryWindow,
 	}
 }
+
+// SetWriteGuard 安装集群写栅栏。fn 在写事务的临界区内被调用，
+// 返回错误即拒绝这次写——这样「是不是主」的判断和写入之间没有窗口。
+func (e *Engine) SetWriteGuard(fn func() error) {
+	e.guardMu.Lock()
+	e.writeGuard = fn
+	e.guardMu.Unlock()
+}
+
+func (e *Engine) checkGuard() error {
+	e.guardMu.RLock()
+	fn := e.writeGuard
+	e.guardMu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	return fn()
+}
+
+// ErrNotLeader 由写栅栏返回：本节点不是主，这次写必须换主重试。
+var ErrNotLeader = errors.New("engine: this node is not the leader")
+
+// SnapshotConsistent 报告本引擎能否给出「跨表一致」的快照读。
+// 单库所有表共用一条 WAL 与同一个提交序号，所以可以（REPEATABLE READ 成立）。
+func (e *Engine) SnapshotConsistent() bool { return true }
 
 // Open 打开数据库目录，装载记录与向量集合索引。
 func Open(opts Options) (*Engine, error) {
@@ -250,6 +283,9 @@ func (e *Engine) Dir() string      { return e.dir }
 
 // WaitIdle 等后台刷盘与压实排空。写入返回只代表已进 WAL，要确认落盘或校验压实结果时用它。
 func (e *Engine) WaitIdle() error { return e.db.WaitIdle() }
+
+// Ready 报告引擎是否可写（后台刷盘失败时不可写）。
+func (e *Engine) Ready() error { return e.db.Ready() }
 
 func key(prefix, name, id string) string { return prefix + name + "|" + id }
 
@@ -1035,12 +1071,35 @@ func (e *Engine) loadCollections(opts Options) error {
 	return nil
 }
 
+// scanPrefixStream 按前缀流式扫描：每页 page 条，逐条回调，内存只有一页。
+// 不能用 Scan(prefix, end, 0)：那是「把整个前缀读进内存」，百万级集合直接 OOM。
+func (e *Engine) scanPrefixStream(prefix string, page int, fn func(key string, val []byte) error) error {
+	if page <= 0 {
+		page = 512
+	}
+	end := prefixEnd(prefix)
+	start := prefix
+	for {
+		kv, err := e.db.NewSnapshot().Scan(start, end, page)
+		if err != nil {
+			return err
+		}
+		for _, p := range kv {
+			if err := fn(p.Key, p.Value); err != nil {
+				return err
+			}
+		}
+		if len(kv) < page {
+			return nil
+		}
+		// 下一段的起点：上一段的最后一个 key 加一个 0 字节，
+		// 因为 Scan 的起点是闭区间，直接用它会把同一条再读一次。
+		start = kv[len(kv)-1].Key + "\x00"
+	}
+}
+
 func (e *Engine) restoreCollection(name string, dim int, metric string, opts Options) (*collection, error) {
 	prefix := vecPrefix + name + "|"
-	kv, err := e.db.NewSnapshot().Scan(prefix, prefixEnd(prefix), 0)
-	if err != nil {
-		return nil, err
-	}
 	c := &collection{name: name, dim: dim, metric: metric}
 
 	// 打开段式索引：段文件与 ids.json 都自洽时直接复用，否则按记录重建（下面的对齐逻辑）。
@@ -1061,20 +1120,23 @@ func (e *Engine) restoreCollection(name string, dim int, metric string, opts Opt
 	c.vec = vec
 
 	// 双向对齐：记录里有、索引里没有的补插；索引里有、记录已删的删掉。
-	live := make(map[string]struct{}, len(kv))
-	for _, p := range kv {
-		rid := strings.TrimPrefix(p.Key, prefix)
+	// 这里只保留「存活 id」集合（短字符串），不再持有每条向量正文——
+	// 后者才是百万级集合启动时的内存大头。
+	live := make(map[string]struct{}, 1<<10)
+	err = e.scanPrefixStream(prefix, 512, func(key string, val []byte) error {
+		rid := strings.TrimPrefix(key, prefix)
 		live[rid] = struct{}{}
 		if vec.Has(rid) {
-			continue
+			return nil
 		}
-		v, _, err := decodeVector(p.Value)
+		v, _, err := decodeVector(val)
 		if err != nil {
-			return nil, fmt.Errorf("engine: corrupt vector record %s/%s", name, rid)
+			return fmt.Errorf("engine: corrupt vector record %s/%s", name, rid)
 		}
-		if err := vec.Upsert(rid, v); err != nil {
-			return nil, err
-		}
+		return vec.Upsert(rid, v)
+	})
+	if err != nil {
+		return nil, err
 	}
 	for _, rid := range vec.IDs() {
 		if _, ok := live[rid]; ok {

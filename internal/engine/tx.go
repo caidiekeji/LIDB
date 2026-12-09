@@ -22,11 +22,14 @@ import (
 //	#sort|<table>                          声明的排序字段，值为 JSON {"fields":[...]}
 //	#idem|<token>                          幂等键 → 已提交的 ts
 const (
-	ttlPrefix  = "x|"
-	expPrefix  = "e|"
-	sortPrefix = "o|"
-	sortMeta   = "#sort|"
-	idemPrefix = "#idem|"
+	ttlPrefix = "x|"
+	expPrefix = "e|"
+	// authExpTable 是「会话 Key 到期项」的伪表名：TTL 清理器扫到它时
+	// 删的是鉴权记录（#auth| / #sess|），不是普通记录。
+	authExpTable = "#auth"
+	sortPrefix   = "o|"
+	sortMeta     = "#sort|"
+	idemPrefix   = "#idem|"
 
 	// MaxBatchOps 是单批操作上限。再大就不是「一次小额原子写」而是导入工具该干的事。
 	MaxBatchOps = 1000
@@ -316,6 +319,13 @@ func (e *Engine) deleteSortKeys(tx *arc.Tx, table, id string, doc json.RawMessag
 
 // mutate 是批写/条件写/单写的共同实现：条件检查与全部写入落在同一个 arc.Update 里。
 func (e *Engine) mutate(table string, ops []Op, conds []Cond, idem string, idemTTL int64, strict bool) (BatchResult, error) {
+	return e.mutateG(table, ops, conds, idem, idemTTL, strict, true)
+}
+
+// mutateG 是 mutate 的内部形式。guarded=false 用于副本重放（ApplyChange）：
+// 那是节点间的数据同步，不是客户端写，不能因为「本节点不是主」被拒——
+// 否则从节点永远收不到数据，多主合并直接失效。
+func (e *Engine) mutateG(table string, ops []Op, conds []Cond, idem string, idemTTL int64, strict, guarded bool) (BatchResult, error) {
 	if !validName(table) {
 		return BatchResult{}, fmt.Errorf("%w: bad table name", ErrInvalid)
 	}
@@ -341,6 +351,11 @@ func (e *Engine) mutate(table string, ops []Op, conds []Cond, idem string, idemT
 
 	res := BatchResult{}
 	ts, err := e.db.Update(func(tx *arc.Tx) error {
+		if guarded {
+			if err := e.checkGuard(); err != nil {
+				return err
+			}
+		}
 		if idem != "" {
 			if v, _, err := tx.Get(idemKey(idem)); err == nil {
 				if n, exp, ok := parseIdem(v); ok && (exp == 0 || exp > e.now().Unix()) {
@@ -573,6 +588,40 @@ func (e *Engine) SweepExpired(limit int) (int, error) {
 		if !ok {
 			continue
 		}
+		if table == authExpTable {
+			// 会话 Key 到期：把鉴权记录、属主索引、两份元数据一起删掉。
+			// 读路径（KeyInfo）只判过期、不写盘，清理只能落在这里。
+			done, err := e.db.Update(func(tx *arc.Tx) error {
+				b, _, err := tx.Get(ttlKey(authExpTable, id))
+				if err != nil {
+					tx.Delete(p.Key)
+					return nil
+				}
+				if len(b) != 8 || int64(binary.BigEndian.Uint64(b)) != deadline || deadline > e.now().Unix() {
+					return nil
+				}
+				owner := ""
+				if v, _, err := tx.Get(authPrefix + id); err == nil {
+					var m KeyMeta
+					if json.Unmarshal(v, &m) == nil {
+						owner = m.Owner
+					}
+					tx.Delete(authPrefix + id)
+				}
+				if owner != "" {
+					tx.Delete(sessPrefix + owner + "|" + id)
+				}
+				tx.Delete(ttlKey(authExpTable, id))
+				tx.Delete(p.Key)
+				removed++
+				return nil
+			})
+			if err != nil {
+				return removed, err
+			}
+			_ = done
+			continue
+		}
 		done, err := e.db.Update(func(tx *arc.Tx) error {
 			b, _, err := tx.Get(ttlKey(table, id))
 			if errors.Is(err, arc.ErrNotFound) {
@@ -718,4 +767,90 @@ func (e *Engine) DeleteRange(table, idPrefix string, limit int) (int, uint64, er
 		return 0, 0, err
 	}
 	return res.Applied, res.Ts, nil
+}
+
+// TableOp 是「带表名的一次记录写」，用于跨表原子提交。
+type TableOp struct {
+	Table string
+	Op    Op
+	// Expect 是写前必须满足的版本条件：-1 不检查，0 表示「必须不存在」，N 表示等于 N。
+	// SQL 事务的写缓冲里每一行都带这个，跨表原子提交不能把它丢掉。
+	Expect int64
+}
+
+// BatchMulti 用一个事务（同一提交序号、同一条 WAL 记录）写入多张表。
+//
+// 为什么需要它：SQL 的一个事务可能改多张表。原来的提交是「按表逐次 Batch」，
+// 第 2 张表报冲突时第 1 张表已经落盘，事务只成功了一半——这是最典型的
+// 「文档写着跨表不是原子的」被当成设计取舍，实际是数据损坏。
+//
+// 所有表共用同一个 arc 实例、同一条 WAL，所以一次 arc.Update 就能覆盖多表，
+// 不需要两阶段提交（RocksDB 的跨 CF 原子写也是这个思路：共享 WAL + 单次提交）。
+func (e *Engine) BatchMulti(ops []TableOp, idem string, idemTTL int64) (BatchResult, error) {
+	if len(ops) == 0 {
+		return BatchResult{}, fmt.Errorf("%w: empty batch", ErrInvalid)
+	}
+	if len(ops) > MaxBatchOps {
+		return BatchResult{}, fmt.Errorf("%w: batch has %d ops (max %d)", ErrInvalid, len(ops), MaxBatchOps)
+	}
+	if idem != "" && !validID(idem) {
+		return BatchResult{}, fmt.Errorf("%w: bad idempotency token", ErrInvalid)
+	}
+	res := BatchResult{}
+	ts, err := e.db.Update(func(tx *arc.Tx) error {
+		if err := e.checkGuard(); err != nil {
+			return err
+		}
+		if idem != "" {
+			if v, _, err := tx.Get(idemKey(idem)); err == nil {
+				if n, exp, ok := parseIdem(v); ok && (exp == 0 || exp > e.now().Unix()) {
+					res.Ts, res.Idempotent = n, true
+					return nil
+				}
+			}
+		}
+		for _, to := range ops {
+			if !validName(to.Table) {
+				return fmt.Errorf("%w: bad table name %q", ErrInvalid, to.Table)
+			}
+			if !validID(to.Op.ID) {
+				return fmt.Errorf("%w: bad record id %q", ErrInvalid, to.Op.ID)
+			}
+			if !to.Op.Del && (len(to.Op.Doc) == 0 || !json.Valid(to.Op.Doc)) {
+				return fmt.Errorf("%w: doc of %q is not valid JSON", ErrInvalid, to.Op.ID)
+			}
+			if to.Expect >= 0 {
+				actual, err := e.condActual(tx, to.Table, to.Op.ID)
+				if err != nil {
+					return err
+				}
+				if actual != to.Expect {
+					return fmt.Errorf("%w: %s/%s expected ts %d, actual %d", ErrConflict, to.Table, to.Op.ID, to.Expect, actual)
+				}
+			}
+			if err := e.applyOp(tx, to.Table, to.Op); err != nil {
+				if errors.Is(err, arc.ErrNotFound) && to.Op.Del {
+					continue // 删不存在的行是幂等空操作，与单表 Batch 一致
+				}
+				return err
+			}
+			res.Applied++
+			e.stampLocalTx(tx, recKey(to.Table, to.Op.ID), to.Op.Del)
+		}
+		if idem != "" {
+			if idemTTL <= 0 {
+				idemTTL = DefaultIdemTTL
+			}
+			exp := e.now().Unix() + idemTTL
+			tx.Put(idemKey(idem), []byte(strconv.FormatUint(tx.Ts(), 10)+"|"+strconv.FormatInt(exp, 10)))
+		}
+		return nil
+	})
+	if err != nil {
+		return BatchResult{}, err
+	}
+	if !res.Idempotent {
+		res.Ts = ts
+	}
+	return res, nil
 }

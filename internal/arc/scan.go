@@ -25,13 +25,31 @@ type Stats struct {
 	Compactions uint64
 	CompactMs   int64
 	CompactOut  int64 // 压实累计写出的 SST 字节数
+
+	// BgErr 非空表示后台刷盘/MANIFEST 失败，引擎已拒绝新写（只读）。
+	BgErr      string
+	FlushFails uint64 // 连续刷盘失败次数（成功后归零）
+	CompactErr string // 最近一次压实失败原因：只影响空间与读放大，不阻断写
+	RetainWAL  int    // 因元数据未提交而暂时不能删的 WAL 个数
+	// EarliestTs 是历史回收边界：ts < EarliestTs 的旧版本已被丢弃，
+	// 对它的历史读会报 ErrHistoryUnavailable。运维要能看到这个水位。
+	EarliestTs uint64
+	// TxPending 是还没补完的跨分片事务数（分片层填充，单库恒为 0）。
+	TxPending int64
 }
 
 // Stats 返回当前引擎统计。
 func (d *DB) Stats() Stats {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	st := Stats{MemBytes: d.mem.size(), Immutable: d.imm != nil, LastTs: d.man.LastTs}
+	st := Stats{MemBytes: d.mem.size(), Immutable: d.imm != nil, LastTs: d.man.LastTs,
+		FlushFails: d.flushFails, RetainWAL: len(d.retainWAL), EarliestTs: d.man.EarliestTs}
+	if d.bgErr != nil {
+		st.BgErr = d.bgErr.Error()
+	}
+	if d.compactErr != nil {
+		st.CompactErr = d.compactErr.Error()
+	}
 	st.LevelFiles = make([]int, len(d.levels))
 	for i, l := range d.levels {
 		st.LevelFiles[i] = len(l)
@@ -67,12 +85,41 @@ func (d *DB) NewSnapshotAt(ts uint64) *Snapshot {
 func (s *Snapshot) Ts() uint64 { return s.ts }
 
 // Get 在快照内读取键。
-func (s *Snapshot) Get(key string) ([]byte, error) { return s.db.get(key, s.ts) }
+func (s *Snapshot) Get(key string) ([]byte, error) {
+	if err := s.checkHistory(); err != nil {
+		return nil, err
+	}
+	return s.db.get(key, s.ts)
+}
+
+// checkHistory 拒绝读已经回收的历史。
+// 这是「不静默降级」的关键一环：回收之后仍然返回成功，等于告诉调用方
+// 「这个版本的库就长这样」，而真相是数据被删了。
+func (s *Snapshot) checkHistory() error {
+	d := s.db
+	d.mu.RLock()
+	earliest := d.man.EarliestTs
+	d.mu.RUnlock()
+	if earliest > 0 && s.ts < earliest {
+		return ErrHistoryUnavailable
+	}
+	return nil
+}
+
+// EarliestTs 返回「还能读到的更老边界」：小于它的历史版本已被回收。
+func (d *DB) EarliestTs() uint64 {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.man.EarliestTs
+}
 
 // Scan 在 [start, end) 范围内按键升序返回可见键值；limit<=0 表示不限。
 // 实现为多源流式归并：内存表与各层文件各出一个迭代器，按内部键归并后
 // 每个 user key 取首个可见版本，内存占用与结果规模成正比，而不是与数据总量成正比。
 func (s *Snapshot) Scan(start, end string, limit int) ([]KV, error) {
+	if err := s.checkHistory(); err != nil {
+		return nil, err
+	}
 	db := s.db
 	mem, imm, levels, release := db.view()
 	defer release()
@@ -142,6 +189,16 @@ type Change struct {
 // 注意：这是「每键最新版本」的增量视图，不是完整的历史变更日志——副本只需要收敛到最新状态。
 func (s *Snapshot) Changes(since uint64, after string, limit int) ([]Change, error) {
 	db := s.db
+	// since 落在已回收的区间里时必须报错，不能「能捞多少捞多少」：
+	// 增量消费者拿到一批看起来正常、实际缺了中间变更的数据，比失败糟糕得多。
+	if since > 0 {
+		db.mu.RLock()
+		earliest := db.man.EarliestTs
+		db.mu.RUnlock()
+		if earliest > 0 && since < earliest {
+			return nil, ErrHistoryUnavailable
+		}
+	}
 	mem, imm, levels, release := db.view()
 	defer release()
 

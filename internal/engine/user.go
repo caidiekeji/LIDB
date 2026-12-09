@@ -381,7 +381,7 @@ func (e *Engine) IssueSessionKey(owner, scope string, ttl time.Duration, mustCha
 		return "", time.Time{}, err
 	}
 	tok := hex.EncodeToString(raw)
-	exp := time.Now().Add(ttl)
+	exp := e.now().Add(ttl)
 	meta := KeyMeta{
 		Name: owner, Scope: scope, Created: e.db.LastTs(),
 		Expires: uint64(exp.Unix()), Owner: owner, MustChange: mustChange,
@@ -394,6 +394,16 @@ func (e *Engine) IssueSessionKey(owner, scope string, ttl time.Duration, mustCha
 		return "", time.Time{}, err
 	}
 	if _, err := e.db.Put(sessPrefix+owner+"|"+hashToken(tok), []byte(meta.Name)); err != nil {
+		return "", time.Time{}, err
+	}
+	// 给会话 Key 登记一个到期项，让 TTL 清理器在过期后把三处数据一起删掉
+	// （auth 记录、owner 索引、ttl/exp 元数据）。这样读路径不需要任何写。
+	var dl [8]byte
+	binary.BigEndian.PutUint64(dl[:], uint64(exp.Unix()))
+	if _, err := e.db.Put(ttlKey(authExpTable, hashToken(tok)), dl[:]); err != nil {
+		return "", time.Time{}, err
+	}
+	if _, err := e.db.Put(expKey(exp.Unix(), authExpTable, hashToken(tok)), nil); err != nil {
 		return "", time.Time{}, err
 	}
 	return tok, exp, nil
@@ -412,12 +422,10 @@ func (e *Engine) KeyInfo(tok string) (KeyMeta, bool) {
 	if json.Unmarshal(val, &m) != nil {
 		return KeyMeta{}, false
 	}
-	if m.Expires > 0 && time.Now().Unix() > int64(m.Expires) {
-		// 过期即视为无效，并顺手清掉，不留垃圾。
-		_, _ = e.db.Delete(authPrefix + hashToken(tok))
-		if m.Owner != "" {
-			_, _ = e.db.Delete(sessPrefix + m.Owner + "|" + hashToken(tok))
-		}
+	if m.Expires > 0 && e.now().Unix() > int64(m.Expires) {
+		// 只判不写。鉴权在每条请求的读路径上，之前这里顺手 Delete，
+		// 等于「一个过期的 token 每次请求都写一次 WAL」——批量重放旧 token
+		// 就能把写盘打满。清理交给 TTL 清理器（SweepExpired 的 #auth 分支）。
 		return KeyMeta{}, false
 	}
 	return m, true

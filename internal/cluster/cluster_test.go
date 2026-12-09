@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -71,6 +72,9 @@ func newCluster(t *testing.T, n int) []*testNode {
 			Token:             token,
 			ElectionTimeout:   400 * time.Millisecond,
 			HeartbeatInterval: 60 * time.Millisecond,
+			// 每个测试节点一个独立的状态文件：投票与任期在真机上要落盘，
+			// 这里给一个临时目录就让测试走的是和生产同一条路径。
+			StatePath: filepath.Join(t.TempDir(), node.id+".raft.state"),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -254,11 +258,13 @@ func TestConfigValidation(t *testing.T) {
 		t.Fatal("相对 URL 应报错")
 	}
 	if _, err := New(Config{NodeID: "a", Peers: map[string]string{"b": "http://b:1"},
-		ElectionTimeout: time.Second, HeartbeatInterval: time.Second}); err == nil {
+		ElectionTimeout: time.Second, HeartbeatInterval: time.Second,
+		StatePath: filepath.Join(t.TempDir(), "raft.state")}); err == nil {
 		t.Fatal("心跳间隔不小于选举超时应报错")
 	}
 	// 尾部斜杠被规整掉
-	c, err := New(Config{NodeID: "a", Peers: map[string]string{"b": "http://b:1/"}})
+	c, err := New(Config{NodeID: "a", Peers: map[string]string{"b": "http://b:1/"},
+		StatePath: filepath.Join(t.TempDir(), "raft.state")})
 	if err != nil {
 		t.Fatal(err)
 	}

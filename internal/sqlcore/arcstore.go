@@ -43,6 +43,16 @@ func (s EngineStore) SnapshotTs() (uint64, bool) {
 	return 0, false
 }
 
+// SnapshotConsistent 报告底层能否给出跨表一致快照。
+// supported=false 表示底层连快照读都没有（内存测试 store）。
+func (s EngineStore) SnapshotConsistent() (consistent, supported bool) {
+	c, ok := s.S.(interface{ SnapshotConsistent() bool })
+	if !ok {
+		return false, false
+	}
+	return c.SnapshotConsistent(), true
+}
+
 // GetAt 在指定快照序号上读一行。
 func (s EngineStore) GetAt(table, id string, ts uint64) (Row, error) {
 	ss, ok := s.S.(SnapStore)
@@ -148,6 +158,23 @@ func (s EngineStore) Del(table, id string, expect int64) (uint64, error) {
 		return 0, mapErr(err)
 	}
 	return ts, nil
+}
+
+// BatchMulti 原子提交跨多张表的一批写。
+// 底层 DocStore 支持（单库引擎 / 单分片分片库）时返回 (ts, applied, true)；
+// 不支持时 ok=false，调用方退回逐表提交并**必须**如实告知调用方不是原子的。
+func (s EngineStore) BatchMulti(ops []engine.TableOp) (uint64, int, bool, error) {
+	mw, ok := s.S.(interface {
+		BatchMulti([]engine.TableOp, string, int64) (engine.BatchResult, error)
+	})
+	if !ok {
+		return 0, 0, false, nil
+	}
+	res, err := mw.BatchMulti(ops, "", 0)
+	if err != nil {
+		return 0, 0, true, mapErr(err)
+	}
+	return res.Ts, res.Applied, true, nil
 }
 
 func (s EngineStore) Batch(table string, ops []WriteOp) (int, error) {

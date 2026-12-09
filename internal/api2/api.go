@@ -26,6 +26,8 @@ import (
 type Store interface {
 	Authorize(tok string) (string, bool)
 	LastTs() uint64
+	// Ready 报告存储是否可写：后台刷盘失败时返回错误，映射成 503。
+	Ready() error
 	Stats() arc.Stats
 	Collections() []engine.CollectionInfo
 	KeyCount() (int, error)
@@ -65,6 +67,8 @@ type Store interface {
 	GetRecord(table, id string) (json.RawMessage, uint64, error)
 	DeleteRecordEx(table, id string, expect *int64) (uint64, error)
 	Batch(table string, ops []engine.Op, conds []engine.Cond, idem string, idemTTL int64) (engine.BatchResult, error)
+	// SetWriteGuard 安装写栅栏：非主节点在写事务临界区里被拒绝。
+	SetWriteGuard(fn func() error)
 	DeleteRange(table, idPrefix string, limit int) (int, uint64, error)
 	ListPage(table, idPrefix, after string, limit int) (engine.Page, error)
 	QueryFieldPage(table, field, value, after string, limit int) (engine.Page, error)
@@ -133,6 +137,23 @@ func New(e Store) *App {
 // WithCluster 挂上选主协调器。nil 表示单机模式：不栅栏、不暴露集群端点。
 func (a *App) WithCluster(c *cluster.Coordinator) *App {
 	a.coord = c
+	if c == nil {
+		// 单机模式：必须把栅栏卸掉。装一个「闭包里调 c.IsLeader()」的栅栏，
+		// 在 c 为 nil 时会直接在写事务里空指针——实测就是这样把单机实例写成
+		// 「一建表就 500」的（panic 被 net/http 吞成本次请求失败，进程还活着，
+		// 比崩溃更难发现）。
+		a.eng.SetWriteGuard(nil)
+		return a
+	}
+	// 把栅栏下沉到写事务临界区：HTTP 层那次 IsLeader 检查只是快速失败，
+	// 真正保证「旧主不能写」的是这里的 guard——它在写锁内执行，
+	// 与写入之间没有任何窗口。
+	a.eng.SetWriteGuard(func() error {
+		if c.IsLeader() {
+			return nil
+		}
+		return engine.ErrNotLeader
+	})
 	return a
 }
 
@@ -140,6 +161,10 @@ func (a *App) WithCluster(c *cluster.Coordinator) *App {
 func (a *App) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v2/health", a.health)
+	// 就绪探针与存活探针分开：/v2/health 只回答「进程活着」，
+	// /v2/ready 回答「现在能不能写」。磁盘故障时前者仍应 200（重启救不了磁盘），
+	// 后者 503 让负载均衡摘流量。
+	mux.HandleFunc("GET /v2/ready", a.ready)
 
 	// 账户与登录：login 是唯一的免鉴权业务端点（其它免鉴权端点只有 health）
 	mux.HandleFunc("POST /v2/auth/login", a.login)
@@ -262,6 +287,25 @@ func fail(w http.ResponseWriter, err error) {
 		code, kind = http.StatusForbidden, "forbidden"
 	case errors.Is(err, sqlcore.ErrForbidden):
 		code, kind = http.StatusForbidden, "forbidden"
+	case errors.Is(err, arc.ErrBackpressure):
+		// 引擎明确表示「现在不收写」：503 + Retry-After，让调用方退避重试，
+		// 而不是当成 500 业务错误、更不是当成成功。
+		code, kind = http.StatusServiceUnavailable, "storage_backpressure"
+		w.Header().Set("Retry-After", "1")
+	case errors.Is(err, arc.ErrFlushPending):
+		code, kind = http.StatusServiceUnavailable, "flush_pending"
+		w.Header().Set("Retry-After", "1")
+	case errors.Is(err, engine.ErrNotLeader):
+		code, kind = http.StatusConflict, "not_leader"
+	case errors.Is(err, shard.ErrTxPending):
+		// 有跨分片事务还没补完：读被明确挡住，给 503 让调用方退避重试，
+		// 绝不返回「只写了一半」的数据。
+		code, kind = http.StatusServiceUnavailable, "tx_pending"
+		w.Header().Set("Retry-After", "1")
+	case errors.Is(err, arc.ErrHistoryUnavailable):
+		// 请求的历史/增量位置已经被回收：400 而不是 200 + 少了中间一段的数据。
+		// 调用方（副本）据此必须做一次全量重建，而不是继续增量。
+		code, kind = http.StatusBadRequest, "history_unavailable"
 	}
 	writeJSON(w, code, map[string]any{"error": map[string]string{"code": kind, "message": err.Error()}})
 }
@@ -308,6 +352,28 @@ func (a *App) health(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "ts": a.eng.LastTs(), "time": time.Now().UTC()})
 }
 
+// ready 是就绪探针：后台刷盘/MANIFEST 失败时返回 503，并带上原因与是否可自动恢复。
+// 这是「不静默降级」在网络面的落点——旧实现里刷盘失败被 return nil 吞掉，
+// 健康检查永远 ok，运维看不到任何信号。
+func (a *App) ready(w http.ResponseWriter, _ *http.Request) {
+	if err := a.eng.Ready(); err != nil {
+		w.Header().Set("Retry-After", "5")
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"status": "degraded",
+			"error":  map[string]string{"code": "storage_not_ready", "message": err.Error()},
+			"ts":     a.eng.LastTs(),
+		})
+		return
+	}
+	st := a.eng.Stats()
+	body := map[string]any{"status": "ready", "ts": a.eng.LastTs()}
+	if st.CompactErr != "" {
+		// 压实失败不影响可写性，但要让运维看见（空间会被吃）。
+		body["warning"] = map[string]string{"compact": st.CompactErr}
+	}
+	writeJSON(w, http.StatusOK, body)
+}
+
 func (a *App) stats(w http.ResponseWriter, _ *http.Request) {
 	st := a.eng.Stats()
 	keys, _ := a.eng.KeyCount()
@@ -316,7 +382,10 @@ func (a *App) stats(w http.ResponseWriter, _ *http.Request) {
 			"mem_bytes": st.MemBytes, "immutable": st.Immutable,
 			"level_files": st.LevelFiles, "sst_files": st.SSTFiles, "last_ts": st.LastTs,
 			"compactions": st.Compactions, "compact_ms": st.CompactMs,
-			"cache": map[string]any{"hits": st.CacheHits, "misses": st.CacheMisses, "bytes": st.CacheBytes},
+			"bg_error": st.BgErr, "flush_fails": st.FlushFails,
+			"compact_error": st.CompactErr, "retained_wal": st.RetainWAL,
+			"earliest_ts": st.EarliestTs,
+			"cache":       map[string]any{"hits": st.CacheHits, "misses": st.CacheMisses, "bytes": st.CacheBytes},
 		},
 		"collections": a.eng.Collections(),
 		"keys":        keys,
@@ -326,6 +395,13 @@ func (a *App) stats(w http.ResponseWriter, _ *http.Request) {
 		body["shards"] = sr.ShardStats()
 	}
 	writeJSON(w, http.StatusOK, body)
+}
+
+func boolNum(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
 }
 
 // metrics 输出 Prometheus 文本格式，便于直接接入现有监控。
@@ -347,6 +423,11 @@ func (a *App) metrics(w http.ResponseWriter, _ *http.Request) {
 	fmt.Fprintf(&b, "lidb_block_cache_misses_total %d\n", st.CacheMisses)
 	fmt.Fprintf(&b, "lidb_block_cache_bytes %d\n", st.CacheBytes)
 	fmt.Fprintf(&b, "lidb_compactions_total %d\n", st.Compactions)
+	fmt.Fprintf(&b, "lidb_earliest_ts %d\n", st.EarliestTs)
+	fmt.Fprintf(&b, "lidb_bg_error %d\n", boolNum(st.BgErr != ""))
+	fmt.Fprintf(&b, "lidb_flush_fails_total %d\n", st.FlushFails)
+	fmt.Fprintf(&b, "lidb_retained_wal %d\n", st.RetainWAL)
+	fmt.Fprintf(&b, "lidb_tx_pending %d\n", st.TxPending)
 	fmt.Fprintf(&b, "lidb_compaction_millis_total %d\n", st.CompactMs)
 	a.latMu.Lock()
 	routes := make([]string, 0, len(a.lat))

@@ -294,6 +294,30 @@ lidbctl key add -name cs-ro -scope read -tables orders \
 | **列级权限按表归属** | 无开关，默认生效 | 进 SELECT 时建作用域（表名 + 别名），列引用先按限定名找表；裸列名看当前作用域里「声明了这一列的表」有几张：恰好一张→精确判定，多张→歧义（SQL 层本来就报 ambiguous），没有 schema / 派生表 / CTE→**回退全局列名判定**（保守，不漏）。`orders JOIN customers` 里禁了 `customers.phone` 不再挡住 `o.id`，而 `c.phone` 照旧 403 |
 | **第三方时间锚（RFC 3161）** | `-audit-tsa https://rfc3161.ai.moda -audit-tsa-ca /etc/ssl/certs/ca-certificates.crt` | 每次锚定都向 TSA 要一个 token，imprint 是这条锚定核心四项（条数/链尾/时间/上一条 mac）的 SHA-256，token 以 base64 追加到 `<anchor>.tsa`；`tsa_hash`/`tsa_time` 也进锚定行并被 HMAC 覆盖。`GET /v2/audit/anchor` 的 `tsa` 段会报 `checked`/`missing`/`chain_fails`/`chain_ok`/`gen_time`/`signer`：删 token、换 token、改锚定行分别是三种不同的失败原因。**TSA 打不通时锚定直接失败**（不会写出一条「看起来有时间戳」的锚定）。不给 `-audit-tsa-ca` 时只验签名自洽、明确标 `chain_ok:false` |
 
+### 0.20.0 起：崩溃一致性、回收与背压（一次外部代码审查的全部 P0/P1）
+
+这一版修的是「看起来能用、挂了才知道」的一类问题。对外可感知的行为变化都在下表里，
+没有一条是「留待将来」。
+
+| 项 | 改了什么 | 你现在会看到什么 |
+|---|---|---|
+| **选票落盘** | term 与 votedFor 写 `raft.state`（tmp→fsync→rename→fsync 目录），授票前必须落盘 | 多节点必须给 `-dir`（默认已给）；`raft.state` 损坏时**拒绝启动**。同一 term 不再可能选出两个主 |
+| **WAL 半写** | 追加失败一律截断到记录起点；短写按失败处理 | 掉电后 WAL 尾巴被截断，后续追加不再错位；`wal: truncated N bytes at offset M` 会在启动日志出现一次 |
+| **刷盘失败** | imm 未刷完时写请求返回 503（`backpressure`），刷盘失败进只读 + 自动重试 | 高写入压力下会看到 503 `backpressure` / `flush_pending`，**重试即可**，不会再「返回成功但丢数据」。`GET /v2/ready` 返回 503 与原因 |
+| **版本与墓碑回收** | `-keep-versions 3`、`-history 24h`；最底层每分钟自回收 | 库不再只涨不跌；删掉的数据不会在更底层复活。超出窗口的历史读返回 400 `history_unavailable` |
+| **跨分片批写** | 必须带 `idem` token；后台常驻补偿泵 | 不带 `idem` 的跨片 batch 直接 400；补偿未完成期间读返回 503 `tx_pending` + `Retry-After: 1` |
+| **跨表原子** | 同分片走一次 `arc.Update`（真原子）；跨分片明确拒绝 | 同分片多表事务要么全成要么全不成；跨分片返回 `cross_shard_tx` |
+| **隔离级别** | 分片库只支持 `READ COMMITTED` | 分片库上 `BEGIN ISOLATION LEVEL REPEATABLE READ` 直接报 `not supported on a sharded database`（此前是「接受但没真做」） |
+| **写栅栏** | 下沉到写事务临界区；副本重放不受栅栏限制 | 非主节点写返回 409 `not_leader`；从节点数据仍然能收（曾经因为栅栏挡在重放路径上收不到） |
+| **大表遍历** | 索引重建、向量集合重建改流式分页 | 百万行表重建索引不再吃 GB 内存；功能不变 |
+
+新增的观测字段（`/v2/metrics` 与 `/v2/stats`）：
+
+- `lidb_earliest_ts`：历史回收水位。`/v2/changes?since=` 或历史读早于它 → 400 `history_unavailable`。
+- `lidb_bg_error`（0/1）、`lidb_flush_fails_total`、`lidb_retained_wal`、`lidb_tx_pending`：
+  对应「后台只读」「刷盘连续失败次数」「等 MANIFEST 才能删的 WAL 数」「没补完的跨片事务数」。
+  四个都非零时，先看 `GET /v2/ready` 的原因，再看这里。
+
 一条命令看清三层一起工作：
 
 ```bash
@@ -317,6 +341,16 @@ curl -s -H "Authorization: Bearer $K" -d '{"sql":"SELECT id,card_no FROM orders"
 - 策略 Key 用**单条记录** REST 端点（`/v2/tables/{t}/records/{id}`）没问题，用**列表 / 范围删除 / batch**
   端点会被 403 挡回，要求走 SQL：分页过滤后总会出现空档，宁可让调用方换通道，也不给一个看起来正常、
   实际漏行的列表。
+- **分片库不支持 `REPEATABLE READ` / `SERIALIZABLE`**：多片快照不是同一时刻的，声称可重复读就是撒谎。
+  要强隔离请用单分片（`-shards 1`）。跨分片**跨表**事务直接拒绝（`cross_shard_tx`），
+  同分片多表事务是真原子的。
+- **跨分片批写必须带 `idem`**：补偿泵靠它做幂等重放。没有 token 就没有重放安全，所以直接拒绝而不是「尽力而为」。
+- **补偿未完成时整个集群读返回 503**：一笔卡住的跨片事务会让读不可用，直到泵补完。这是
+  「明确不可用」优于「返回半成品」的直接代价；`GET /v2/ready` 与 `Shards.TxPending()` 可观测。
+- **Windows 上 MANIFEST 只 fsync 文件、不 fsync 目录**：Go 标准库在 Windows 没有目录句柄刷盘的办法。
+  Linux/macOS 上是完整的「文件 + 目录」双 fsync。
+- **历史窗口之外的读是错误而不是空结果**：`-history` 之外的 `since`、已被回收的版本，返回
+  400 `history_unavailable`。想保住一段历史就把 `-history` 调大，或用 `NoteChangesCursor` 的消费者保活。
 
 ### 迁移与升级（0.16.x → 0.18.0）
 
@@ -455,6 +489,8 @@ lidbctl audit -limit 50             # 看它在你发现之前干了什么
 | `-enc-key-old` | 空 | 在线轮换用的旧钥（只读）；必须与 `-enc-key-file` 同时给，轮换完去掉 |
 | `-guard` | 开 | 危险操作守卫：`DROP TABLE` / 无 `WHERE` 的 `DELETE`/`UPDATE` / `DROP COLUMN` 需确认头 |
 | `-guard-allow` | 空 | 守卫放行的表（逗号分隔，支持 `sqlcheck_*` 后缀通配） |
+| `-keep-versions` | `3` | 每个 key 至少保留几个版本（最底层强制为 1）；见 ADR-034 |
+| `-history` | `24h` | 历史读窗口；`0` 表示不保留历史（历史读直接报 `history_unavailable`） |
 | `-rate-limit` | `0` | 单 Key 每秒请求数（0=关闭）。生产建议打开 |
 | `-rate-burst` | `0` | 单 Key 突发容量；0 表示取 `2 × rate-limit` |
 | `-rate-limit-global` | `0` | 全进程每秒上限；0 表示取 `20 × rate-limit` |
