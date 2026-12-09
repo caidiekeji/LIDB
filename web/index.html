@@ -9,22 +9,58 @@
 <body>
   <div class="shell">
     <aside class="side">
-      <div class="brand">LIDB</div>
+      <div class="brand"><b>LIDB</b><span id="brand-ver">管理台</span></div>
       <nav class="nav" id="nav">
-        <a href="#/overview" data-route="overview">概览</a>
-        <a href="#/records" data-route="records">文档</a>
-        <a href="#/vectors" data-route="vectors">向量</a>
-        <a href="#/users" data-route="users">账户</a>
-        <a href="#/keys" data-route="keys">密钥</a>
-        <a href="#/api" data-route="api">接口</a>
+        <div class="nav-group">运行</div>
+        <a href="#/overview" data-group="overview">概览</a>
+        <a href="#/sql/query" data-group="sql">SQL</a>
+        <a href="#/data/records" data-group="data">数据</a>
+        <div class="nav-group">治理</div>
+        <a href="#/security/keys" data-group="security">安全</a>
+        <a href="#/ops/backup" data-group="ops">运维</a>
       </nav>
-      <p class="side-note muted">自研 LSM 引擎<br>+ HNSW 向量索引</p>
+      <div class="side-foot">
+        <p class="side-note" id="side-note">自研 LSM 引擎<br>SQL · 向量 · 复制</p>
+      </div>
     </aside>
-    <main class="content">
-      <div class="auth-bar" id="auth-bar"></div>
-      <div id="content"></div>
-    </main>
+
+    <div class="main">
+      <header class="topbar">
+        <span class="where" id="where">概览</span>
+        <span class="sp"></span>
+        <span class="cred" id="cred-state">未登录</span>
+        <button class="ghost sm" id="btn-cred">凭据</button>
+        <button class="ghost sm" id="btn-theme" title="切换明暗">暗色</button>
+      </header>
+      <div class="content" id="content"></div>
+    </div>
   </div>
+
+  <dialog id="cred-dlg">
+    <form method="dialog" class="dlg-head">
+      <h2>连接凭据</h2>
+      <button class="plain sm" value="close" aria-label="关闭">关闭</button>
+    </form>
+    <div class="dlg-body">
+      <div class="sub-head">账户登录</div>
+      <div class="bar">
+        <div class="f"><label for="login-user">用户名</label><input id="login-user" placeholder="admin" autocomplete="username"></div>
+        <div class="f"><label for="login-pass">密码</label><input id="login-pass" type="password" autocomplete="current-password"></div>
+        <button id="login-go">登录</button>
+        <button class="ghost" id="login-out">退出</button>
+      </div>
+      <hr class="hr">
+      <div class="sub-head">API Key</div>
+      <div class="bar">
+        <div class="f grow"><label for="token-input">Bearer Key（只存在本机 localStorage）</label><input id="token-input" type="password" placeholder="粘贴 API Key"></div>
+        <button id="token-save">保存</button>
+        <button class="ghost" id="token-clear">清除</button>
+      </div>
+      <p class="muted mt-16" id="cred-detail">凭据只保存在浏览器本地，不由服务端下发。</p>
+    </div>
+  </dialog>
+
+  <div id="toast-host"></div>
   <script src="assets/app.js"></script>
 </body>
 </html>

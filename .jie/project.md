@@ -1,7 +1,7 @@
 - project: LIDB 管理台（edge-db 项目）
 - category: 数据库管理控制台
 - stack: 原生 HTML/CSS/JS 静态；后端 Go + 自研 LSM 引擎 internal/arc
-- constraints: 少卡片多留白；菜单按分类收口（5 项）；无内置 Markdown 编辑器；无第三方前端依赖；暗色全量重映射
+- constraints: 少卡片多留白；菜单按分类收口（5 组，组内二级 tab）；内容区 max-width 1280 居中；无第三方前端依赖；暗色全量重映射；CSP default-src 'self' 禁内联 style
 - backend_api: /v2 前缀，Authorization: Bearer 头鉴权
 - auth: Key 存 localStorage(lidb_token)，只在浏览器侧
-- scope: 概览/文档/向量/密钥/接口；不含 SQL 执行入口（新引擎无 SQL）
+- scope: 运行（概览/SQL 台/表结构/数据）、治理（密钥/账户/向量）、运维（备份/复制/审计/指标/接口）共 12 视图；路由 #/group/sub，旧 hash 走 LEGACY 映射

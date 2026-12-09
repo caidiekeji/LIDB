@@ -591,6 +591,34 @@ curl -s -X POST http://127.0.0.1:9712/v2/sql \
 
 ---
 
+## 2.9 Web 控制台（`-web web` 托管，12 个视图）
+
+浏览器打开 `http://127.0.0.1:9712/` 即是管理台。导航分 5 组，路由是 `#/组/页`；旧 hash（`#/records`、`#/keys`…）自动映射到新位置。
+首次进去点右上「凭据」填 admin Key 或账户密码，凭据只存在浏览器 localStorage。
+
+| 组 | 页面 | 能做什么 |
+| --- | --- | --- |
+| 运行 | 概览 | `/v2/ready` 状态、请求/读/写/错误/Key/SST/内存表计数、LSM 分层与块缓存命中、向量集合、下一步入口 |
+| 运行 | SQL 台 | 执行任意语句（含 DDL/DML/EXPLAIN），结果显示列、行数、耗时与返回 tag；最近语句可一键回填 |
+| 运行 | 表结构 | 表列表、`DESCRIBE` 列视图（主键标记）、DDL 模板、`/v2/tables/{t}/sort-keys` 读写、重建与校验二级索引、删表（需危险确认） |
+| 运行 | 数据 | 列表/翻页、单条查看、编辑、删除、写入（见下方纪律） |
+| 治理 | 安全 | API Key 签发（表白名单、DDL、有效期、行规则、隐藏列、掩码列）、列表与吊销；账户页身份、自改密码、建号、重置、删除 |
+| 治理 | 向量 | 集合列表、写入向量、HNSW topK 检索 |
+| 运维 | 备份 | 在线快照创建（label）与历史列表（文件数/字节/耗时） |
+| 运维 | 复制 | 填 repl token 后看分片 head、同步模式（half-sync 计数）、`retain_floor`、每个从库的 ts/lag/stale |
+| 运维 | 审计 | 链校验（`/v2/audit/verify`）、手动锚定（`/v2/audit/anchor`）、记录分页（seq/actor/action/target/mac） |
+| 运维 | 指标 | `/v2/metrics` 的 Prometheus 文本解析成表（需 read 权限） |
+| 运维 | 接口 | `/v2` 契约分组与 curl 示例 |
+
+**数据页的读写纪律**：有 schema 的 SQL 表（`SHOW TABLES` 能命中）走 SQL —— 列表是 `SELECT * FROM t WHERE 主键 > 游标 ORDER BY 主键`，
+写入是「主键存在则 `UPDATE`、不存在则 `INSERT`」，删除、单条查看都带主键条件。没有 schema 的表走 `/v2/tables` REST（`prefix`/`after`/`limit`、TTL）。
+**不要用 REST 往 SQL 表里写**：REST 不过 schema 与二级索引，写入后 REST 能读回、`count(*)` 会 +1，
+但 `WHERE 主键 = ...` 与按主键排序都命中不到（缺列读成 NULL）。已经有这类记录时，用 `DELETE /v2/tables/{t}/records/{id}` 清掉再按 SQL 重写。
+
+控制台的 CSP 是 `default-src 'self'`，页面上写了内联 `style=` 会被浏览器拒绝执行（console 报 violation），改样式只能落 class。
+
+---
+
 ## 3. 从旧版（ARCDB）升级
 
 0.10.2 起系统表从 `__arcdb_schema` 改名 `__lidb_schema`。老目录直接启也能读（读路径兜底），

@@ -1,17 +1,29 @@
-/* LIDB 管理台：原生 JS，单文件路由 + /v2 接口客户端。
-   契约：所有写操作都需要 Bearer API Key；Key 只存在浏览器 localStorage。 */
+/* LIDB 管理台：原生 JS，单文件路由 + /v2 客户端。
+   5 组导航（概览 / SQL / 数据 / 安全 / 运维），组内二级 tab。
+   契约：写操作一律 Bearer Key；凭据只存浏览器 localStorage。
+   所有接口路径与字段以 internal/api2 路由表为准，前端不自造端点。 */
 (function () {
   'use strict';
 
   var TOKEN_KEY = 'lidb_token';
   var USER_KEY = 'lidb_user';
+  var REPL_KEY = 'lidb_repl_tok';
+  var SQLH_KEY = 'lidb_sql_hist';
+  var THEME_KEY = 'lidb_theme';
+
   var state = {
     token: localStorage.getItem(TOKEN_KEY) || '',
-    user: localStorage.getItem(USER_KEY) || ''
+    user: localStorage.getItem(USER_KEY) || '',
+    replToken: sessionStorage.getItem(REPL_KEY) || '',
+    me: null
   };
+
   var content = document.getElementById('content');
 
-  // ---- 基础工具 ----
+  // ---------- 基础工具 ----------
+
+  function $(sel) { return document.querySelector(sel); }
+  function $all(sel) { return Array.prototype.slice.call(document.querySelectorAll(sel)); }
 
   function esc(v) {
     return String(v == null ? '' : v)
@@ -23,27 +35,57 @@
     try { return JSON.stringify(v, null, 2); } catch (e) { return String(v); }
   }
 
+  function safeParse(text) {
+    try { return JSON.parse(text); } catch (e) { return text; }
+  }
+
+  function errText(data, status) {
+    var e = data && data.error;
+    if (e && typeof e === 'object') return (e.code ? e.code + ': ' : '') + (e.message || '');
+    if (typeof e === 'string') return e;
+    return 'HTTP ' + status;
+  }
+
   async function api(path, options) {
     var headers = { 'Accept': 'application/json' };
     if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
     var opts = Object.assign({}, options || {});
+    if (opts.headers) { Object.assign(headers, opts.headers); delete opts.headers; }
     if (opts.body && typeof opts.body !== 'string') {
       opts.body = JSON.stringify(opts.body);
       headers['Content-Type'] = 'application/json';
     }
     opts.headers = headers;
-    var res = await fetch(path, opts);
+    var res;
+    try {
+      res = await fetch(path, opts);
+    } catch (e) {
+      throw new Error('连不上服务：' + e.message);
+    }
     var text = await res.text();
     var data = text ? safeParse(text) : null;
     if (!res.ok) {
-      var msg = data && data.error ? data.error.code + ': ' + data.error.message : 'HTTP ' + res.status;
-      throw new Error(msg);
+      var err = new Error(errText(data, res.status));
+      err.status = res.status;
+      err.data = data;
+      throw err;
     }
     return data === null ? text : data;
   }
 
-  function safeParse(text) {
-    try { return JSON.parse(text); } catch (e) { return text; }
+  // 原始文本端点（/v2/metrics 是 Prometheus 文本，不是 JSON）
+  async function apiText(path, options) {
+    var headers = {};
+    if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
+    var opts = Object.assign({ headers: headers }, options || {});
+    var res = await fetch(path, opts);
+    var text = await res.text();
+    if (!res.ok) {
+      var err = new Error(errText(safeParse(text), res.status));
+      err.status = res.status;
+      throw err;
+    }
+    return text;
   }
 
   function notice(msg, kind) {
@@ -52,268 +94,940 @@
     el.className = 'notice' + (kind ? ' ' + kind : '');
     el.textContent = msg || '';
     el.hidden = !msg;
+    if (msg) el.scrollIntoView({ block: 'nearest' });
   }
 
-  function page(title, sub, body) {
-    content.innerHTML =
-      '<h1 class="page-title">' + esc(title) + '</h1>' +
-      '<p class="page-sub">' + esc(sub) + '</p>' +
-      '<div class="notice" id="notice" hidden></div>' + body;
+  var toastTimer = null;
+  function toast(msg, kind) {
+    var host = document.getElementById('toast-host');
+    host.innerHTML = '<div class="toast ' + (kind || '') + '">' + esc(msg) + '</div>';
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { host.innerHTML = ''; }, 3600);
   }
 
-  function row(label, value, mono) {
+  function fmtBytes(n) {
+    if (n == null) return '—';
+    var u = ['B', 'KB', 'MB', 'GB', 'TB'], i = 0, v = Number(n);
+    while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+    return (i === 0 ? v : v.toFixed(1)) + ' ' + u[i];
+  }
+
+  function fmtNum(n) {
+    if (n == null || n === '') return '—';
+    return Number(n).toLocaleString('en-US');
+  }
+
+  function shortTime(v) {
+    if (!v) return '—';
+    var d = (typeof v === 'number') ? new Date(v) : new Date(String(v));
+    if (isNaN(d.getTime())) return String(v);
+    var p = function (x) { return x < 10 ? '0' + x : '' + x; };
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' +
+      p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+  }
+
+  function kv(label, value, mono) {
     return '<div class="kv-row"><span class="kv-key">' + esc(label) + '</span>' +
-      '<span class="kv-val' + (mono ? ' mono' : '') + '">' + esc(value) + '</span></div>';
+      '<span class="kv-val' + (mono ? ' mono' : '') + '">' +
+      (value == null || value === '' ? '—' : esc(value)) + '</span></div>';
   }
 
-  function table(headers, rows) {
-    if (!rows.length) return '<p class="muted">暂无数据。</p>';
-    return '<table><thead><tr>' + headers.map(function (h) { return '<th>' + esc(h) + '</th>'; }).join('') +
-      '</tr></thead><tbody>' + rows.join('') + '</tbody></table>';
+  function table(headers, rows, opts) {
+    var o = opts || {};
+    if (!rows.length) return '<p class="empty">' + esc(o.empty || '暂无数据。') + '</p>';
+    // stretch 指定「吃掉剩余宽度」的列，其余列收缩到内容宽度。
+    // 不指定就按浏览器默认铺满——列一多默认布局会把每列都拉宽，长文本列反而最窄。
+    var stretch = o.stretch;
+    if (stretch == null) stretch = [];
+    if (!Array.isArray(stretch)) stretch = [stretch];
+    var h = headers.map(function (x, i) {
+      var label = typeof x === 'string' ? x : x.label;
+      var cls = typeof x === 'string' ? '' : (x.cls || '');
+      if (stretch.length) cls = (cls + ' ' + (stretch.indexOf(i) >= 0 ? 'stretch' : 'shrink')).trim();
+      return '<th class="' + cls + '">' + esc(label) + '</th>';
+    }).join('');
+    return '<div class="tw' + (o.tall ? ' tall' : '') + '"><table><thead><tr>' + h +
+      '</tr></thead><tbody>' + rows.join('') + '</tbody></table></div>';
   }
 
-  // ---- 视图 ----
+  function pill(text, kind) {
+    return '<span class="pill' + (kind ? ' ' + kind : '') + '">' + esc(text) + '</span>';
+  }
+
+  function dot(kind, label) {
+    return '<span class="dot' + (kind ? ' ' + kind : '') + '"></span>' + esc(label || '');
+  }
+
+  function statCell(k, v, unit) {
+    return '<div class="stat"><div class="k">' + esc(k) + '</div><div class="v">' + esc(v == null ? '—' : v) +
+      (unit ? '<small>' + esc(unit) + '</small>' : '') + '</div></div>';
+  }
+
+  function bind(id, ev, fn) {
+    var el = document.getElementById(id);
+    if (el) el.addEventListener(ev, fn);
+    return el;
+  }
+
+  function val(id) {
+    var el = document.getElementById(id);
+    return el ? el.value.trim() : '';
+  }
+
+  async function sqlExec(q, session, params) {
+    var body = { sql: q };
+    if (session) body.session = session;
+    if (params && params.length) body.params = params;
+    return api('/v2/sql', { method: 'POST', body: body });
+  }
+
+  // SQL 结果集渲染：有列出表格，无列报影响行数（DDL/DML 的真实反馈）
+  function renderResult(res, withCount) {
+    if (!res) return '<p class="empty">无返回。</p>';
+    var cols = res.columns || [];
+    if (!cols.length) {
+      var bits = [];
+      if (res.tag) bits.push(esc(res.tag));
+      if (res.affected != null) bits.push('影响 ' + res.affected + ' 行');
+      return '<p class="muted">' + (bits.join(' · ') || '语句已执行') + '</p>';
+    }
+    var rows = (res.rows || []).map(function (r) {
+      return '<tr>' + r.map(function (c) {
+        var s = c === null || c === undefined ? '' : (typeof c === 'object' ? pretty(c) : String(c));
+        return '<td class="mono wrap">' + esc(s.length > 400 ? s.slice(0, 400) + '…' : s) + '</td>';
+      }).join('') + '</tr>';
+    });
+    return (withCount === false ? '' : '<p class="muted">' + rows.length + ' 行</p>') +
+      table(cols, rows, { empty: '结果集为空。', tall: true });
+  }
+
+  // ---------- 导航与元信息 ----------
+
+  var NAV = [
+    { g: 'overview', label: '概览', subs: [['overview', '运行状态']] },
+    { g: 'sql', label: 'SQL', subs: [['query', '查询台'], ['tables', '表结构']] },
+    { g: 'data', label: '数据', subs: [['records', '文档'], ['vectors', '向量']] },
+    { g: 'security', label: '安全', subs: [['keys', 'API 密钥'], ['users', '账户']] },
+    { g: 'ops', label: '运维', subs: [['backup', '备份快照'], ['repl', '复制'], ['audit', '审计'], ['metrics', '指标'], ['api', '接口']] }
+  ];
+
+  var META = {
+    'overview': { title: '运行状态', sub: '引擎、缓存、请求与集合概况；顶部状态取自 <code>/v2/ready</code>，就绪探针失败会直接显示原因。' },
+    'sql/query': { title: 'SQL 查询台', sub: '走 <code>POST /v2/sql</code>；事务要带会话名，<code>BEGIN</code> / <code>COMMIT</code> 才会跨请求有效。' },
+    'sql/tables': { title: '表结构', sub: '表清单来自 <code>SHOW TABLES</code>，结构来自 <code>DESCRIBE</code>；DDL 与索引维护都在服务端执行。' },
+    'data/records': { title: '文档', sub: 'SQL 表走 SQL（列视图、约束与索引都由引擎维护）；没有 schema 的 REST 表走 <code>/v2/tables</code>。' },
+    'data/vectors': { title: '向量', sub: '集合、写入与 HNSW 近邻检索；度量支持 cosine 与 l2。' },
+    'security/keys': { title: 'API 密钥', sub: '库内只存 SHA-256 摘要，明文只在签发时出现一次。作用域 read &lt; write &lt; admin。' },
+    'security/users': { title: '账户', sub: '账户是「人」的凭据；API Key 是「机器」的凭据。改密会作废该账户全部会话。' },
+    'ops/backup': { title: '备份快照', sub: '调 <code>POST /v2/admin/snapshot</code> 出在线快照；写入服务端 <code>-backup-root</code> 下，同名不覆盖。' },
+    'ops/repl': { title: '复制与仲裁', sub: '主库侧看各从库追到哪个 ts、半同步需要几个确认；端点用复制令牌，不是业务 Key。' },
+    'ops/audit': { title: '审计', sub: '链式审计：<code>verify</code> 校验链自洽，<code>anchor</code> 校验链没被整条重算。' },
+    'ops/metrics': { title: '指标', sub: 'Prometheus 文本格式，<code>GET /v2/metrics</code>；默认需要 read 权限的 Key。' },
+    'ops/api': { title: '接口', sub: '全部端点都在 <code>/v2</code> 前缀下，鉴权头 <code>Authorization: Bearer &lt;key&gt;</code>。' }
+  };
+
+  // 旧收藏夹里的 #/records 这类地址仍然要能用
+  var LEGACY = {
+    overview: 'overview', records: 'data/records', vectors: 'data/vectors',
+    keys: 'security/keys', users: 'security/users', api: 'ops/api'
+  };
+
+  function currentPath() {
+    var raw = location.hash.replace(/^#\/?/, '');
+    if (!raw) return 'overview';
+    if (LEGACY[raw]) return LEGACY[raw];
+    var parts = raw.split('?')[0].split('/');
+    var g = parts[0], s = parts[1];
+    var group = NAV.filter(function (n) { return n.g === g; })[0];
+    if (!group) return 'overview';
+    if (group.g === 'overview') return 'overview';
+    var subs = group.subs.map(function (x) { return x[0]; });
+    if (subs.indexOf(s) < 0) s = subs[0];
+    return g + '/' + s;
+  }
+
+  function navOf(key) {
+    if (key === 'overview') return { group: NAV[0], sub: 'overview' };
+    var p = key.split('/');
+    var group = NAV.filter(function (n) { return n.g === p[0]; })[0] || NAV[0];
+    return { group: group, sub: p[1] };
+  }
+
+  function renderTabs(group, sub) {
+    if (!group.subs || group.subs.length < 2) return '';
+    return '<div class="tabs">' + group.subs.map(function (x) {
+      var href = '#/' + group.g + '/' + x[0];
+      return '<a href="' + href + '" class="' + (x[0] === sub ? 'active' : '') + '">' + esc(x[1]) + '</a>';
+    }).join('') + '</div>';
+  }
+
+  function shell(key) {
+    var meta = META[key];
+    var nav = navOf(key);
+    content.innerHTML =
+      '<div class="page-head"><div><h1 class="page-title">' + esc(meta.title) + '</h1>' +
+      '<p class="page-sub">' + meta.sub + '</p></div><div class="row" id="page-actions"></div></div>' +
+      renderTabs(nav.group, nav.sub) +
+      '<div class="notice" id="notice" hidden></div>' +
+      '<div id="view-body"></div>';
+  }
+
+  // ---------- 视图 ----------
 
   var views = {};
 
   views.overview = async function () {
-    page('概览', '引擎状态、块缓存与请求计数，数据来自 GET /v2/stats。',
-      '<div id="ov-body"><p class="muted">读取中…</p></div>');
-    var st, health;
+    var body = $('#view-body');
+    body.innerHTML = '<p class="empty">读取中…</p>';
+    var health = null, readyErr = null, st = null;
+    try { health = await api('/v2/health'); } catch (e) { /* 健康端点免鉴权，失败就是真的连不上 */ }
     try {
-      health = await api('/v2/health');
+      var res = await fetch('/v2/ready');
+      var txt = await res.text();
+      var j = safeParse(txt);
+      if (!res.ok) readyErr = errText(j, res.status);
+      else health = j;
+    } catch (e) { readyErr = e.message; }
+    try {
       st = await api('/v2/stats');
     } catch (e) {
-      notice(e.message, 'error');
-      document.getElementById('ov-body').innerHTML = '<p class="muted">需要有效的 API Key 才能读取统计。</p>';
+      body.innerHTML = '<div class="notice error">' + esc(e.message) + '</div>' +
+        '<p class="empty">统计接口需要 read 权限的 Key：点右上角「凭据」填入。</p>';
       return;
     }
+
     var e = st.engine || {};
     var req = st.requests || {};
     var cache = e.cache || {};
     var levels = (e.level_files || []).map(function (n, i) { return 'L' + i + '=' + n; }).join(' · ');
-    var body =
-      '<section class="section"><div class="section-head"><h2>引擎</h2></div>' +
-      row('健康状态', health ? health.status : '-') +
-      row('最后写入 ts', e.last_ts) +
-      row('内存表字节', e.mem_bytes) +
-      row('SST 文件', e.sst_files) +
-      row('各层文件', levels || '-') +
-      row('压实次数', e.compactions) +
-      row('压实耗时(ms)', e.compact_ms) +
+    var head = readyErr
+      ? '<div class="notice warn">就绪探针失败：' + esc(readyErr) + '</div>'
+      : '<p class="muted mt-8">' + dot('ok', 'ready') + ' 数据 ts <span class="num">' + esc(health && health.ts) + '</span>' +
+        (health && health.time ? ' · ' + esc(shortTime(health.time)) : '') + '</p>';
+
+    body.innerHTML = head +
+      '<section class="section"><div class="stats">' +
+      statCell('请求总数', fmtNum(req.total)) +
+      statCell('读 / 写', fmtNum(req.reads) + ' / ' + fmtNum(req.writes)) +
+      statCell('错误数', fmtNum(req.errors)) +
+      statCell('API Key', fmtNum(st.keys)) +
+      statCell('SST 文件', fmtNum(e.sst_files)) +
+      statCell('内存表', fmtBytes(e.mem_bytes)) +
+      '</div></section>' +
+
+      '<section class="section"><div class="section-head"><h2>引擎</h2>' +
+      '<p>ts 是最后写入的逻辑时间戳；压实次数与耗时只累计本进程启动以来。</p></div>' +
+      kv('最后写入 ts', e.last_ts, true) +
+      kv('各层文件', levels || '—', true) +
+      kv('压实次数', e.compactions) +
+      kv('压实耗时', (e.compact_ms || 0) + ' ms') +
       '</section>' +
+
       '<section class="section"><div class="section-head"><h2>块缓存</h2></div>' +
-      row('命中', cache.hits) +
-      row('未命中', cache.misses) +
-      row('占用字节', cache.bytes) +
+      kv('命中 / 未命中', fmtNum(cache.hits) + ' / ' + fmtNum(cache.misses)) +
+      kv('占用', fmtBytes(cache.bytes)) +
       '</section>' +
-      '<section class="section"><div class="section-head"><h2>接口</h2></div>' +
-      row('请求总数', req.total) +
-      row('读请求', req.reads) +
-      row('写请求', req.writes) +
-      row('错误数', req.errors) +
-      row('API Key 数', st.keys) +
-      '</section>' +
+
       (st.shards ? '<section class="section"><div class="section-head"><h2>分片</h2>' +
-        '<p class="muted">各分片文件数/向量数差异过大说明路由不均。</p></div>' +
-        table(['目录', 'ts', 'SST', '内存字节', '向量数', '压实'], st.shards.map(function (s) {
-          return '<tr><td class="mono">' + esc(s.dir) + '</td><td>' + esc(s.last_ts) + '</td><td>' +
-            esc(s.sst_files) + '</td><td>' + esc(s.mem_bytes) + '</td><td>' + esc(s.vectors) +
-            '</td><td>' + esc(s.compactions) + '</td></tr>';
-        })) + '</section>' : '') +
+        '<p>各分片文件数/向量数差异过大说明路由不均。</p></div>' +
+        table(['目录', 'ts', 'SST', { label: '内存', cls: 'num' }, { label: '向量', cls: 'num' }, { label: '压实', cls: 'num' }],
+          st.shards.map(function (s) {
+            return '<tr><td class="mono">' + esc(s.dir) + '</td><td class="num">' + esc(s.last_ts) + '</td>' +
+              '<td class="num">' + esc(s.sst_files) + '</td><td class="num">' + esc(fmtBytes(s.mem_bytes)) + '</td>' +
+              '<td class="num">' + esc(fmtNum(s.vectors)) + '</td><td class="num">' + esc(s.compactions) + '</td></tr>';
+          })) + '</section>' : '') +
+
       '<section class="section"><div class="section-head"><h2>向量集合</h2></div>' +
-      table(['集合', '维度', '度量', '向量数'], (st.collections || []).map(function (c) {
-        return '<tr><td>' + esc(c.name) + '</td><td>' + esc(c.dim) + '</td><td>' + esc(c.metric) +
-          '</td><td>' + esc(c.count) + '</td></tr>';
-      })) + '</section>';
-    document.getElementById('ov-body').innerHTML = body;
+      table(['集合', '维度', '度量', { label: '向量数', cls: 'num' }], (st.collections || []).map(function (c) {
+        return '<tr><td class="mono">' + esc(c.name) + '</td><td>' + esc(c.dim) + '</td><td>' + esc(c.metric) +
+          '</td><td class="num">' + esc(fmtNum(c.count)) + '</td></tr>';
+      }), { empty: '还没有集合。到「数据 → 向量」新建。' }) + '</section>' +
+
+      '<section class="section"><div class="section-head"><h2>下一步</h2></div>' +
+      '<div class="row">' +
+      '<a class="btn ghost" href="#/sql/query">执行 SQL</a>' +
+      '<a class="btn ghost" href="#/sql/tables">看表结构</a>' +
+      '<a class="btn ghost" href="#/ops/audit">校验审计链</a>' +
+      '<a class="btn ghost" href="#/ops/backup">出一份快照</a>' +
+      '</div></section>';
   };
 
-  views.records = async function () {
-    page('文档', '按表写读文档；字段等值查询走二级索引，索引可由服务端重建。',
-      '<section class="section"><div class="section-head"><h2>列表 / 查询</h2>' +
-      '<p class="muted">留空前缀与字段即按 id 顺序分页列出。</p></div>' +
-      '<div class="row">' +
-      '<input class="input-narrow" id="r-table" placeholder="表名，如 docs" value="docs">' +
-      '<input class="input-narrow" id="r-prefix" placeholder="id 前缀（可选）">' +
-      '<input class="input-narrow" id="r-field" placeholder="字段（可选）">' +
-      '<input class="input-narrow" id="r-value" placeholder="字段值">' +
-      '<input class="input-narrow" id="r-limit" placeholder="limit" value="50">' +
-      '<button id="r-list">查询</button></div>' +
-      '<div id="r-list-out" class="mt-16"></div></section>' +
+  // ---------- SQL 查询台 ----------
 
-      '<section class="section"><div class="section-head"><h2>写入</h2>' +
-      '<p class="muted">PUT /v2/tables/{table}/records/{id}，请求体是任意 JSON 对象。</p></div>' +
-      '<div class="row"><input class="input-narrow" id="w-table" placeholder="表名" value="docs">' +
-      '<input class="input-narrow" id="w-id" placeholder="记录 id"></div>' +
-      '<div class="field mt-16"><label>文档 JSON</label>' +
-      '<textarea id="w-doc" rows="5">{"title":"hello","tag":"rag"}</textarea></div>' +
-      '<div class="row"><button id="w-put">写入</button><button class="ghost" id="w-reindex">重建该表索引</button></div>' +
+  function sqlHistory() {
+    try { return JSON.parse(localStorage.getItem(SQLH_KEY) || '[]'); } catch (e) { return []; }
+  }
+
+  function pushHistory(q) {
+    var h = sqlHistory().filter(function (x) { return x !== q; });
+    h.unshift(q);
+    localStorage.setItem(SQLH_KEY, JSON.stringify(h.slice(0, 12)));
+  }
+
+  views['sql/query'] = function () {
+    var body = $('#view-body');
+    var last = sqlHistory()[0] || 'SELECT 1 AS ok';
+    body.innerHTML =
+      '<section class="section">' +
+      '<textarea class="editor" id="q-sql" spellcheck="false" placeholder="SELECT * FROM orders ORDER BY id DESC LIMIT 20">' + esc(last) + '</textarea>' +
+      '<div class="bar mt-16">' +
+      '<div class="f"><label for="q-session">会话名（事务用，可空）</label><input id="q-session" class="mono w140" placeholder="如 tx1"></div>' +
+      '<div class="f grow200"><label for="q-params">参数 JSON（可选）</label><input id="q-params" class="mono" placeholder="[1, &quot;a&quot;]"></div>' +
+      '<button id="q-run">执行</button>' +
+      '<button class="ghost" id="q-explain">EXPLAIN</button>' +
+      '<span class="muted pb7">Ctrl / ⌘ + Enter</span>' +
+      '</div>' +
+      '<div id="q-out" class="mt-16"></div>' +
       '</section>' +
 
-      '<section class="section"><div class="section-head"><h2>单条</h2></div>' +
-      '<div class="row"><input class="input-narrow" id="o-table" placeholder="表名" value="docs">' +
-      '<input class="input-narrow" id="o-id" placeholder="记录 id">' +
-      '<button class="ghost" id="o-get">读取</button><button class="danger" id="o-del">删除</button></div>' +
-      '<div id="o-out" class="mt-16"></div></section>');
+      '<section class="section"><div class="section-head"><h2>最近执行</h2>' +
+      '<p>只存在本机浏览器；点一条回填编辑器。</p></div>' +
+      '<div id="q-hist"></div></section>';
 
-    function out(id, html) { document.getElementById(id).innerHTML = html; }
+    function paintHist() {
+      var h = sqlHistory();
+      $('#q-hist').innerHTML = h.length
+        ? '<div class="tlist">' + h.map(function (q, i) {
+          return '<button data-h="' + i + '" class="mono">' + esc(q.replace(/\s+/g, ' ').slice(0, 120)) + '</button>';
+        }).join('') + '</div>'
+        : '<p class="empty">还没有执行记录。</p>';
+      $all('#q-hist [data-h]').forEach(function (b) {
+        b.onclick = function () { $('#q-sql').value = sqlHistory()[+b.getAttribute('data-h')]; };
+      });
+    }
 
-    document.getElementById('r-list').onclick = async function () {
-      var tableName = document.getElementById('r-table').value.trim();
-      var q = new URLSearchParams();
-      var prefix = document.getElementById('r-prefix').value.trim();
-      var field = document.getElementById('r-field').value.trim();
-      var value = document.getElementById('r-value').value.trim();
-      var limit = document.getElementById('r-limit').value.trim();
-      if (prefix) q.set('prefix', prefix);
-      if (field) { q.set('field', field); q.set('value', value); }
-      if (limit) q.set('limit', limit);
+    async function run(explain) {
+      var q = $('#q-sql').value.trim();
+      if (!q) { notice('先写一条语句', 'error'); return; }
+      var params = null;
+      var raw = val('q-params');
+      if (raw) {
+        try { params = JSON.parse(raw); }
+        catch (e) { notice('参数不是合法 JSON 数组', 'error'); return; }
+        if (!Array.isArray(params)) { notice('参数必须是 JSON 数组', 'error'); return; }
+      }
+      if (explain && !/^explain\b/i.test(q)) q = 'EXPLAIN ' + q;
+      var t0 = performance.now();
+      $('#q-out').innerHTML = '<p class="empty">执行中…</p>';
       try {
-        var res = await api('/v2/tables/' + encodeURIComponent(tableName) + '/records?' + q.toString());
-        out('r-list-out', '<p class="muted">共 ' + res.count + ' 条</p>' +
-          table(['id', 'ts', 'doc'], (res.records || []).map(function (r) {
-            return '<tr><td class="mono">' + esc(r.id) + '</td><td>' + esc(r.ts || '—') +
-              '</td><td class="mono">' + esc(pretty(r.doc)) + '</td></tr>';
-          })));
-      } catch (e) { notice(e.message, 'error'); }
-    };
+        var res = await sqlExec(q, val('q-session'), params);
+        var ms = Math.round(performance.now() - t0);
+        var rows = (res.columns || []).length ? (res.rows || []).length : null;
+        $('#q-out').innerHTML =
+          '<p class="muted">' + (rows != null ? rows + ' 行 · ' : '') + ms + ' ms' +
+          (res.tag ? ' · <span class="mono">' + esc(res.tag) + '</span>' : '') + '</p>' +
+          renderResult(res, false);
+        if (!explain) { pushHistory($('#q-sql').value.trim()); paintHist(); }
+        notice('');
+      } catch (e) {
+        $('#q-out').innerHTML = '';
+        notice(e.message, 'error');
+      }
+    }
 
-    document.getElementById('w-put').onclick = async function () {
-      var tableName = document.getElementById('w-table').value.trim();
-      var id = document.getElementById('w-id').value.trim();
-      var doc;
-      try { doc = JSON.parse(document.getElementById('w-doc').value); }
-      catch (e) { notice('文档不是合法 JSON', 'error'); return; }
-      try {
-        var res = await api('/v2/tables/' + encodeURIComponent(tableName) + '/records/' + encodeURIComponent(id), {
-          method: 'PUT', body: doc
-        });
-        notice('写入成功，ts=' + res.ts, 'ok');
-      } catch (e) { notice(e.message, 'error'); }
-    };
-
-    document.getElementById('w-reindex').onclick = async function () {
-      var tableName = document.getElementById('w-table').value.trim();
-      try {
-        var res = await api('/v2/tables/' + encodeURIComponent(tableName) + '/reindex', { method: 'POST' });
-        notice('索引已重建，扫描 ' + res.records + ' 条记录', 'ok');
-      } catch (e) { notice(e.message, 'error'); }
-    };
-
-    document.getElementById('o-get').onclick = async function () {
-      var tableName = document.getElementById('o-table').value.trim();
-      var id = document.getElementById('o-id').value.trim();
-      try {
-        var doc = await api('/v2/tables/' + encodeURIComponent(tableName) + '/records/' + encodeURIComponent(id));
-        out('o-out', '<pre class="mono">' + esc(pretty(doc)) + '</pre>');
-      } catch (e) { out('o-out', ''); notice(e.message, 'error'); }
-    };
-
-    document.getElementById('o-del').onclick = async function () {
-      var tableName = document.getElementById('o-table').value.trim();
-      var id = document.getElementById('o-id').value.trim();
-      if (!window.confirm('确认删除 ' + tableName + '/' + id + '？')) return;
-      try {
-        var res = await api('/v2/tables/' + encodeURIComponent(tableName) + '/records/' + encodeURIComponent(id), { method: 'DELETE' });
-        notice('已删除，ts=' + res.ts, 'ok');
-      } catch (e) { notice(e.message, 'error'); }
-    };
+    bind('q-run', 'click', function () { run(false); });
+    bind('q-explain', 'click', function () { run(true); });
+    bind('q-sql', 'keydown', function (ev) {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') { ev.preventDefault(); run(false); }
+    });
+    paintHist();
   };
 
-  views.vectors = async function () {
-    page('向量', '集合、写入与 HNSW 近邻检索；度量支持 l2 与 cosine。',
-      '<section class="section"><div class="section-head"><h2>集合</h2></div>' +
-      '<div id="v-cols"><p class="muted">读取中…</p></div>' +
-      '<div class="row mt-16"><input class="input-narrow" id="c-name" placeholder="集合名">' +
-      '<input class="input-narrow" id="c-dim" placeholder="维度，如 64">' +
-      '<select class="input-narrow" id="c-metric"><option value="cosine">cosine</option><option value="l2">l2</option></select>' +
-      '<button id="c-create">新建</button></div></section>' +
+  // ---------- 表结构 ----------
 
-      '<section class="section"><div class="section-head"><h2>写入向量</h2></div>' +
-      '<div class="row"><input class="input-narrow" id="u-coll" placeholder="集合名">' +
-      '<input class="input-narrow" id="u-id" placeholder="向量 id"></div>' +
-      '<div class="field mt-16"><label>向量（逗号分隔的浮点数）</label>' +
-      '<input id="u-vec" placeholder="0.1,0.2,0.3"></div>' +
-      '<div class="field"><label>元数据 JSON（可选）</label>' +
-      '<input id="u-meta" placeholder="{&quot;src&quot;:&quot;doc-1&quot;}"></div>' +
-      '<button id="u-put">写入</button></section>' +
+  var tableState = { name: '' };
+
+  views['sql/tables'] = async function () {
+    var body = $('#view-body');
+    body.innerHTML =
+      '<div class="split">' +
+      '<div><div class="section-head"><h2>表</h2></div><div id="t-list" class="tlist"><p class="empty pad12">读取中…</p></div>' +
+      '<div class="mt-16"><button class="ghost sm" id="t-refresh">刷新</button></div></div>' +
+      '<div id="t-detail"><p class="empty">左边选一张表。</p></div>' +
+      '</div>' +
+      '<hr class="hr">' +
+      '<section class="section"><div class="section-head"><h2>DDL</h2>' +
+      '<p>建表 / 改表 / 建索引 / 删表都在这里发；DDL 会写进审计链（action=ddl）。</p></div>' +
+      '<textarea class="editor editor-short" id="t-ddl" spellcheck="false">CREATE TABLE demo (\n  id TEXT PRIMARY KEY,\n  title TEXT NOT NULL,\n  created_at INTEGER\n)</textarea>' +
+      '<div class="row mt-16"><button id="t-run">执行 DDL</button>' +
+      '<button class="ghost" id="t-template">清空并写模板</button>' +
+      '<span class="muted" id="t-ddlinfo"></span></div>' +
+      '<div id="t-ddlout" class="mt-16"></div></section>';
+
+    async function loadTables(select) {
+      var list = $('#t-list');
+      try {
+        var res = await sqlExec('SHOW TABLES');
+        var names = (res.rows || []).map(function (r) { return r[0]; });
+        if (!names.length) { list.innerHTML = '<p class="empty pad12">还没有用户表。</p>'; return; }
+        list.innerHTML = names.map(function (n) {
+          return '<button data-t="' + esc(n) + '" class="' + (n === select ? 'active' : '') + '">' + esc(n) + '</button>';
+        }).join('');
+        $all('#t-list [data-t]').forEach(function (b) {
+          b.onclick = function () { showTable(b.getAttribute('data-t')); };
+        });
+        if (select) showTable(select);
+      } catch (e) {
+        list.innerHTML = '<p class="empty pad12">' + esc(e.message) + '</p>';
+      }
+    }
+
+    async function showTable(name) {
+      tableState.name = name;
+      $all('#t-list [data-t]').forEach(function (b) {
+        b.classList.toggle('active', b.getAttribute('data-t') === name);
+      });
+      var detail = $('#t-detail');
+      detail.innerHTML = '<p class="empty">读取 ' + esc(name) + ' 结构…</p>';
+      try {
+        var d = await sqlExec('DESCRIBE ' + name);
+        var cols = d.columns || [];
+        var rows = (d.rows || []).map(function (r) {
+          var o = {};
+          cols.forEach(function (c, i) { o[c] = r[i]; });
+          var key = o.key === 'PRI' ? pill('PRI', 'info') : '';
+          return '<tr><td class="mono">' + esc(o.column) + '</td><td class="mono">' + esc(o.type) + '</td>' +
+            '<td>' + key + '</td><td class="mono">' + esc(o.index || '') + '</td>' +
+            '<td class="mono">' + esc(o.constraints || '') + '</td></tr>';
+        });
+        detail.innerHTML =
+          '<div class="page-head mb12"><div><h2 class="page-title h15">' + esc(name) + '</h2>' +
+          '<p class="page-sub">' + rows.length + ' 列</p></div>' +
+          '<div class="row">' +
+          '<a class="btn ghost sm" href="#/data/records">看记录</a>' +
+          '<button class="ghost sm" id="t-sortkeys">排序键</button>' +
+          '<button class="ghost sm" id="t-reindex">重建索引</button>' +
+          '<button class="ghost sm" id="t-verify">校验索引</button>' +
+          '<button class="danger sm" id="t-drop">删除表</button>' +
+          '</div></div>' +
+          table(['列', '类型', '主键', '索引', '约束'], rows) +
+          '<div id="t-opout" class="mt-16"></div>';
+
+        bind('t-reindex', 'click', async function () {
+          if (!window.confirm('重建 ' + name + ' 的字段索引与排序索引？会扫全表。')) return;
+          try {
+            var r = await api('/v2/tables/' + encodeURIComponent(name) + '/reindex', { method: 'POST' });
+            toast('索引已重建，扫描 ' + r.records + ' 条', 'ok');
+            $('#t-opout').innerHTML = '<pre class="mono">' + esc(pretty(r)) + '</pre>';
+          } catch (e) { notice(e.message, 'error'); }
+        });
+
+        bind('t-verify', 'click', async function () {
+          try {
+            var r = await api('/v2/tables/' + encodeURIComponent(name) + '/verify-index?fix=1', { method: 'POST' });
+            var bad = (r.missing || 0) + (r.dangling || 0);
+            toast(bad ? '发现 ' + bad + ' 处索引不一致，已修 ' + (r.fixed || 0) + ' 处'
+              : '索引与记录一致', bad ? 'error' : 'ok');
+            $('#t-opout').innerHTML = '<pre class="mono">' + esc(pretty(r)) + '</pre>';
+          } catch (e) { notice(e.message, 'error'); }
+        });
+
+        bind('t-sortkeys', 'click', async function () {
+          try {
+            var r = await api('/v2/tables/' + encodeURIComponent(name) + '/sort-keys');
+            var cur = (r.sort_keys || r.fields || r.keys || []);
+            var next = window.prompt('已声明的排序键：' + (cur.length ? cur.join(', ') : '（无）') +
+              '\n输入新的排序键（逗号分隔，≤4，留空=不改）：', cur.join(','));
+            if (next === null) return;
+            var keys = next.split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+            if (!keys.length) return;
+            await api('/v2/tables/' + encodeURIComponent(name) + '/sort-keys', { method: 'POST', body: { fields: keys } });
+            toast('排序键已更新：' + keys.join(', '), 'ok');
+          } catch (e) { notice(e.message, 'error'); }
+        });
+
+        bind('t-drop', 'click', async function () {
+          var typed = window.prompt('删除表会连同全部记录一起消失，且不可回滚。\n输入表名 ' + name + ' 确认：');
+          if (typed !== name) { if (typed !== null) toast('表名不一致，已取消', 'error'); return; }
+          try {
+            await sqlExec('DROP TABLE ' + name);
+            toast('表 ' + name + ' 已删除', 'ok');
+            tableState.name = '';
+            $('#t-detail').innerHTML = '<p class="empty">表已删除。</p>';
+            loadTables('');
+          } catch (e) { notice(e.message, 'error'); }
+        });
+      } catch (e) {
+        detail.innerHTML = '<p class="empty">' + esc(e.message) + '</p>';
+      }
+    }
+
+    bind('t-refresh', 'click', function () { loadTables(tableState.name); });
+    bind('t-run', 'click', async function () {
+      var q = $('#t-ddl').value.trim();
+      if (!q) { notice('先写 DDL', 'error'); return; }
+      try {
+        var t0 = performance.now();
+        var r = await sqlExec(q);
+        var ms = Math.round(performance.now() - t0);
+        $('#t-ddlout').innerHTML = '<p class="muted">' + ms + ' ms</p>' + renderResult(r);
+        notice('');
+        toast('已执行', 'ok');
+        loadTables(tableState.name);
+      } catch (e) {
+        $('#t-ddlout').innerHTML = '';
+        notice(e.message, 'error');
+      }
+    });
+    bind('t-template', 'click', function () {
+      $('#t-ddl').value = 'CREATE TABLE demo (\n  id TEXT PRIMARY KEY,\n  title TEXT NOT NULL,\n  created_at INTEGER\n)';
+    });
+
+    loadTables('');
+  };
+
+  // ---------- 文档 ----------
+
+  // ---------- 文档 ----------
+  //
+  // 两条路径必须分开，因为存储语义不同：
+  //   - SQL 表（SHOW TABLES 里能列出来的）：记录有 schema、索引、约束。读写一律走 SQL，
+  //     否则 REST 写入的文档没有列，SQL 侧会读成 NULL，WHERE 也命不中索引（实测过）。
+  //   - REST 原生表（没有 SQL schema 的表）：只有 id + JSON 文档，走 /v2/tables 端点。
+
+  var tableCache = { names: [], schema: {} };
+
+  function sqlLit(v) {
+    if (v === null || v === undefined) return 'NULL';
+    if (typeof v === 'number' && isFinite(v)) return String(v);
+    if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
+    var text = (typeof v === 'object') ? JSON.stringify(v) : String(v);
+    return "'" + text.replace(/'/g, "''") + "'";
+  }
+
+  async function sqlSchema(name) {
+    if (tableCache.schema[name]) return tableCache.schema[name];
+    var d = await sqlExec('DESCRIBE ' + name);
+    var cols = d.columns || [];
+    var rows = (d.rows || []).map(function (r) {
+      var o = {};
+      cols.forEach(function (c, i) { o[c] = r[i]; });
+      return o;
+    });
+    var pk = 'id';
+    rows.forEach(function (r) { if (r.key === 'PRI') pk = r.column; });
+    var sc = { pk: pk, cols: rows.map(function (r) { return r.column; }) };
+    tableCache.schema[name] = sc;
+    return sc;
+  }
+
+  function isSqlTable(name) {
+    return tableCache.names.indexOf(name) >= 0;
+  }
+
+  views['data/records'] = async function () {
+    var body = $('#view-body');
+    body.innerHTML =
+      '<section class="section">' +
+      '<div class="bar">' +
+      '<div class="f"><label for="r-table">表</label><input id="r-table" class="mono w170" list="r-tables" placeholder="orders"><datalist id="r-tables"></datalist></div>' +
+      '<div class="f"><label for="r-prefix">id 前缀</label><input id="r-prefix" class="mono w130" placeholder="可选"></div>' +
+      '<div class="f"><label for="r-order">排序</label><input id="r-order" class="mono w130" placeholder="id:desc"></div>' +
+      '<div class="f"><label for="r-limit">limit</label><input id="r-limit" value="50" class="w84"></div>' +
+      '<button id="r-go">查询</button>' +
+      '<button class="ghost" id="r-more" disabled>下一段</button>' +
+      '</div>' +
+      '<p class="muted mt-8" id="r-mode"></p>' +
+      '<div id="r-out" class="mt-16"><p class="empty">选一张表后查询。</p></div>' +
+      '</section>' +
+
+      '<section class="section"><div class="section-head"><h2>写入 / 新增</h2>' +
+      '<p id="w-hint">SQL 表按列写（JSON 的键就是列名，主键缺省取 id 输入框）；REST 表整条覆盖写。</p></div>' +
+      '<div class="bar">' +
+      '<div class="f"><label for="w-table">表</label><input id="w-table" class="mono w170"></div>' +
+      '<div class="f"><label for="w-id">主键 / id</label><input id="w-id" class="mono w170" placeholder="o013"></div>' +
+      '<div class="f"><label for="w-ttl">TTL 秒（仅 REST）</label><input id="w-ttl" class="w96" placeholder="可选"></div>' +
+      '<button id="w-put">写入</button>' +
+      '<button class="danger" id="w-del">删除该条</button>' +
+      '</div>' +
+      '<div class="field mt-16"><label for="w-doc">文档 JSON</label>' +
+      '<textarea id="w-doc" class="mono" rows="5">{"title":"hello","tag":"rag"}</textarea></div>' +
+      '<div id="w-out"></div></section>' +
+
+      '<section class="section"><div class="section-head"><h2>单条</h2>' +
+      '<p>点表格里的「查看」把服务端返回的完整内容贴在下面。</p></div>' +
+      '<div id="r-detail"><p class="empty">还没有选中记录。</p></div></section>';
+
+    var lastCursor = '';
+
+    async function fillTables() {
+      try {
+        var r = await sqlExec('SHOW TABLES');
+        tableCache.names = (r.rows || []).map(function (x) { return x[0]; });
+        $('#r-tables').innerHTML = tableCache.names.map(function (n) {
+          return '<option value="' + esc(n) + '">';
+        }).join('');
+        if (!val('r-table') && tableCache.names.length) {
+          $('#r-table').value = tableCache.names[0];
+          $('#w-table').value = tableCache.names[0];
+        }
+      } catch (e) { /* 没 read 权限也可以手填表名走 REST 路径 */ }
+    }
+
+    function docBrief(doc) {
+      var s;
+      try { s = JSON.stringify(doc); } catch (e) { s = String(doc); }
+      s = s || '';
+      return s.length > 180 ? s.slice(0, 180) + '…' : s;
+    }
+
+    // 按列渲染一行 SQL 结果；操作按钮挂在主键值上
+    function sqlRow(cells, cols, pkVal) {
+      return '<tr>' + cells.map(function (c) {
+        var s = c === null ? 'NULL' : (typeof c === 'object' ? JSON.stringify(c) : String(c));
+        var cls = 'mono' + (c === null ? ' muted' : '');
+        return '<td class="' + cls + '">' + esc(s.length > 240 ? s.slice(0, 240) + '…' : s) + '</td>';
+      }).join('') +
+        '<td class="nowrap"><button class="rowbtn" data-view="' + esc(pkVal) + '">查看</button> ' +
+        '<button class="rowbtn" data-edit="' + esc(pkVal) + '">编辑</button> ' +
+        '<button class="rowbtn" data-del="' + esc(pkVal) + '">删除</button></td></tr>';
+    }
+
+    function bindRowActions(name, isSql, pk, after) {
+      $all('#r-out [data-view]').forEach(function (b) {
+        b.onclick = async function () {
+          var id = b.getAttribute('data-view');
+          try {
+            var one;
+            if (isSql) {
+              var r = await sqlExec('SELECT * FROM ' + name + ' WHERE ' + pk + ' = ' + sqlLit(id) + ' LIMIT 1');
+              one = { columns: r.columns, rows: r.rows };
+            } else {
+              one = await api('/v2/tables/' + encodeURIComponent(name) + '/records/' + encodeURIComponent(id));
+            }
+            $('#r-detail').innerHTML = '<p class="muted mono">' + esc(name + ' / ' + id) + '</p>' +
+              '<pre class="mono">' + esc(pretty(one)) + '</pre>';
+          } catch (e) { notice(e.message, 'error'); }
+        };
+      });
+      $all('#r-out [data-edit]').forEach(function (b) {
+        b.onclick = async function () {
+          var id = b.getAttribute('data-edit');
+          $('#w-table').value = name;
+          $('#w-id').value = id;
+          try {
+            if (isSql) {
+              var r = await sqlExec('SELECT * FROM ' + name + ' WHERE ' + pk + ' = ' + sqlLit(id) + ' LIMIT 1');
+              var row = (r.rows || [])[0] || [];
+              var obj = {};
+              (r.columns || []).forEach(function (c, i) { obj[c] = row[i]; });
+              $('#w-doc').value = pretty(obj);
+            } else {
+              var rec = (after.records || []).filter(function (x) { return x.id === id; })[0];
+              $('#w-doc').value = pretty(rec ? rec.doc : {});
+            }
+          } catch (e) { notice(e.message, 'error'); }
+          $('#w-doc').scrollIntoView({ block: 'center' });
+        };
+      });
+      $all('#r-out [data-del]').forEach(function (b) {
+        b.onclick = async function () {
+          var id = b.getAttribute('data-del');
+          if (!window.confirm('删除 ' + name + ' / ' + id + '？不可回滚。')) return;
+          try {
+            if (isSql) {
+              var r = await sqlExec('DELETE FROM ' + name + ' WHERE ' + pk + ' = ' + sqlLit(id));
+              toast('已删除 ' + (r.affected || 0) + ' 行', 'ok');
+            } else {
+              var rr = await api('/v2/tables/' + encodeURIComponent(name) + '/records/' + encodeURIComponent(id), { method: 'DELETE' });
+              toast('已删除，ts=' + rr.ts, 'ok');
+            }
+            load('');
+          } catch (e) { notice(e.message, 'error'); }
+        };
+      });
+    }
+
+    async function load(after) {
+      var name = val('r-table');
+      if (!name) { notice('先填表名', 'error'); return; }
+      $('#w-table').value = name;
+      var out = $('#r-out');
+      out.innerHTML = '<p class="empty">读取中…</p>';
+      var isSql = isSqlTable(name);
+      try {
+        if (isSql) {
+          var sc = await sqlSchema(name);
+          var limit = parseInt(val('r-limit'), 10) || 50;
+          var order = val('r-order');           // 形如 id:desc / status:asc
+          var field = sc.pk, desc = order === '' ? false : /:desc$/.test(order);
+          if (order) {
+            field = order.split(':')[0] || sc.pk;
+            if (/:asc$/.test(order)) desc = false;
+          }
+          var where = [];
+          var prefix = val('r-prefix');
+          if (prefix) where.push(field + " LIKE " + sqlLit(prefix + '%'));
+          // 游标只对主键排序有意义：非主键排序时 LIMIT 边界与主键无关，不能拿 pk 当游标
+          var cursorOK = field === sc.pk;
+          if (after && cursorOK) where.push(field + (desc ? ' < ' : ' > ') + sqlLit(after));
+          var q = 'SELECT * FROM ' + name +
+            (where.length ? ' WHERE ' + where.join(' AND ') : '') +
+            ' ORDER BY ' + field + (desc ? ' DESC' : ' ASC') +
+            ' LIMIT ' + limit;
+          var t0 = performance.now();
+          var r = await sqlExec(q);
+          var cols = r.columns || [];
+          var rows = (r.rows || []).map(function (cells) {
+            var pkVal = '';
+            cols.forEach(function (c, i) { if (c === sc.pk) pkVal = cells[i]; });
+            return sqlRow(cells, cols, pkVal);
+          });
+          var ms = Math.round(performance.now() - t0);
+          $('#r-mode').innerHTML = 'SQL 表 · 主键 <code>' + esc(sc.pk) + '</code> · ' +
+            (cursorOK ? '可按主键翻页' : '按非主键列排序时不支持翻页，请用 SQL 台加条件') +
+            ' · ' + ms + ' ms';
+          out.innerHTML = '<p class="muted">' + rows.length + ' 行' + (rows.length === limit ? '（可能还有更多）' : '') + '</p>' +
+            table(cols.concat(['操作']), rows, { tall: true, empty: '这张表还没有记录。' });
+          lastCursor = rows.length ? (function () {
+            var cells = (r.rows || [])[rows.length - 1] || [];
+            var v = '';
+            cols.forEach(function (c, i) { if (c === sc.pk) v = cells[i]; });
+            return v;
+          })() : '';
+          $('#r-more').disabled = !cursorOK || rows.length < limit;
+          $('#r-more').onclick = function () { if (lastCursor) load(lastCursor); };
+          bindRowActions(name, true, sc.pk, r);
+        } else {
+          var qs = new URLSearchParams();
+          if (val('r-prefix')) qs.set('prefix', val('r-prefix'));
+          if (val('r-order')) qs.set('order', val('r-order'));
+          qs.set('limit', val('r-limit') || '50');
+          if (after) qs.set('after', after);
+          var res = await api('/v2/tables/' + encodeURIComponent(name) + '/records?' + qs.toString());
+          var recs = res.records || [];
+          $('#r-mode').innerHTML = 'REST 表（无 SQL schema）· 走 <code>/v2/tables</code>';
+          var trs = recs.map(function (x) {
+            return '<tr><td class="mono nowrap">' + esc(x.id) + '</td>' +
+              '<td class="num nowrap">' + esc(x.ts || '—') + '</td>' +
+              '<td><span class="doc">' + esc(docBrief(x.doc)) + '</span></td>' +
+              '<td class="nowrap"><button class="rowbtn" data-view="' + esc(x.id) + '">查看</button> ' +
+              '<button class="rowbtn" data-edit="' + esc(x.id) + '">编辑</button> ' +
+              '<button class="rowbtn" data-del="' + esc(x.id) + '">删除</button></td></tr>';
+          });
+          out.innerHTML = '<p class="muted">' + recs.length + ' 条' + (res.has_more ? '（还有更多）' : '') + '</p>' +
+            table(['id', { label: 'ts', cls: 'num' }, '文档', '操作'], trs, { tall: true, stretch: 2, empty: '这张表还没有记录。' });
+          $('#r-more').disabled = !res.has_more;
+          $('#r-more').onclick = function () { if (res.next) load(res.next); };
+          bindRowActions(name, false, 'id', res);
+        }
+        notice('');
+      } catch (e) {
+        out.innerHTML = '<div class="notice error">' + esc(e.message) + '</div>';
+        if (!isSql) {
+          out.innerHTML += '<p class="empty">带行/列策略的 Key 访问 REST 列表会被拒（policy_requires_sql），改到 SQL 台用 SELECT。</p>';
+        }
+      }
+    }
+
+    bind('r-go', 'click', function () { load(''); });
+
+    bind('w-put', 'click', async function () {
+      var name = val('w-table') || val('r-table');
+      var id = val('w-id');
+      var doc;
+      try { doc = JSON.parse($('#w-doc').value); }
+      catch (e) { notice('文档不是合法 JSON', 'error'); return; }
+      if (!name) { notice('填表名', 'error'); return; }
+      try {
+        if (isSqlTable(name)) {
+          var sc = await sqlSchema(name);
+          var cols = [], vals = [];
+          Object.keys(doc).forEach(function (k) {
+            if (k === sc.pk) return;             // 主键单独处理，避免与 id 输入框冲突
+            cols.push(k); vals.push(sqlLit(doc[k]));
+          });
+          var pkVal = doc[sc.pk] != null ? doc[sc.pk] : id;
+          if (!pkVal) { notice('SQL 表要给主键值（填 JSON 里的 ' + sc.pk + ' 或用 id 输入框）', 'error'); return; }
+          var exists = await sqlExec('SELECT ' + sc.pk + ' FROM ' + name + ' WHERE ' + sc.pk + ' = ' + sqlLit(pkVal) + ' LIMIT 1');
+          var existsRow = (exists.rows || []).length > 0;
+          var r;
+          if (existsRow) {
+            if (!cols.length) { notice('没有要更新的列', 'error'); return; }
+            var sets = cols.map(function (c, i) { return c + ' = ' + vals[i]; });
+            r = await sqlExec('UPDATE ' + name + ' SET ' + sets.join(', ') + ' WHERE ' + sc.pk + ' = ' + sqlLit(pkVal));
+            toast('已更新 ' + (r.affected || 0) + ' 行', 'ok');
+          } else {
+            if (cols.indexOf(sc.pk) < 0) { cols.unshift(sc.pk); vals.unshift(sqlLit(pkVal)); }
+            r = await sqlExec('INSERT INTO ' + name + ' (' + cols.join(', ') + ') VALUES (' + vals.join(', ') + ')');
+            toast('已插入 ' + (r.affected || 1) + ' 行', 'ok');
+          }
+          $('#w-out').innerHTML = '<pre class="mono">' + esc(pretty(r)) + '</pre>';
+        } else {
+          if (!id) { notice('REST 表要填 id', 'error'); return; }
+          var qs = new URLSearchParams();
+          if (val('w-ttl')) qs.set('ttl', val('w-ttl'));
+          var rr = await api('/v2/tables/' + encodeURIComponent(name) + '/records/' + encodeURIComponent(id) +
+            (qs.toString() ? '?' + qs.toString() : ''), { method: 'PUT', body: doc });
+          toast('写入成功，ts=' + rr.ts, 'ok');
+          $('#w-out').innerHTML = '<pre class="mono">' + esc(pretty(rr)) + '</pre>';
+        }
+        if (name === val('r-table')) load('');
+      } catch (e) { notice(e.message, 'error'); }
+    });
+
+    bind('w-del', 'click', async function () {
+      var name = val('w-table') || val('r-table');
+      var id = val('w-id');
+      if (!name || !id) { notice('表和主键都要填', 'error'); return; }
+      if (!window.confirm('删除 ' + name + ' / ' + id + '？不可回滚。')) return;
+      try {
+        if (isSqlTable(name)) {
+          var sc = await sqlSchema(name);
+          var r = await sqlExec('DELETE FROM ' + name + ' WHERE ' + sc.pk + ' = ' + sqlLit(id));
+          toast('已删除 ' + (r.affected || 0) + ' 行', 'ok');
+        } else {
+          var rr = await api('/v2/tables/' + encodeURIComponent(name) + '/records/' + encodeURIComponent(id), { method: 'DELETE' });
+          toast('已删除，ts=' + rr.ts, 'ok');
+        }
+        load('');
+      } catch (e) { notice(e.message, 'error'); }
+    });
+
+    await fillTables();
+    if (val('r-table')) load('');
+  };
+
+  // ---------- 向量 ----------
+
+  views['data/vectors'] = function () {
+    var body = $('#view-body');
+    body.innerHTML =
+      '<section class="section"><div class="section-head"><h2>集合</h2>' +
+      '<p>段数与墓碑长期不降说明该 compact 了；compact 会重建段并清掉已删条目。</p></div>' +
+      '<div id="v-cols"><p class="empty">读取中…</p></div>' +
+      '<div class="bar mt-16">' +
+      '<div class="f"><label for="c-name">集合名</label><input id="c-name" class="mono w150" placeholder="demo"></div>' +
+      '<div class="f"><label for="c-dim">维度</label><input class="w84" id="c-dim" placeholder="64"></div>' +
+      '<div class="f"><label for="c-metric">度量</label><select class="w110" id="c-metric"><option value="cosine">cosine</option><option value="l2">l2</option></select></div>' +
+      '<button id="c-create">新建</button>' +
+      '</div></section>' +
+
+      '<section class="section"><div class="section-head"><h2>写入 / 删除</h2></div>' +
+      '<div class="bar">' +
+      '<div class="f"><label for="u-coll">集合</label><input id="u-coll" class="mono w150"></div>' +
+      '<div class="f"><label for="u-id">向量 id</label><input id="u-id" class="mono w150"></div>' +
+      '<button id="u-put">写入</button><button class="danger" id="u-del">删除</button>' +
+      '</div>' +
+      '<div class="field mt-16"><label for="u-vec">向量（逗号或空格分隔）</label><input id="u-vec" class="mono" placeholder="0.1,0.2,0.3"></div>' +
+      '<div class="field"><label for="u-meta">元数据 JSON（可选）</label><input id="u-meta" class="mono" placeholder="{&quot;src&quot;:&quot;doc-1&quot;}"></div>' +
+      '</section>' +
 
       '<section class="section"><div class="section-head"><h2>检索</h2></div>' +
-      '<div class="row"><input class="input-narrow" id="s-coll" placeholder="集合名">' +
-      '<input class="input-narrow" id="s-k" placeholder="k" value="10">' +
-      '<input class="input-narrow" id="s-ef" placeholder="ef（可选）"></div>' +
-      '<div class="field mt-16"><label>查询向量</label><input id="s-vec" placeholder="0.1,0.2,0.3"></div>' +
+      '<div class="bar">' +
+      '<div class="f"><label for="s-coll">集合</label><input id="s-coll" class="mono w150"></div>' +
+      '<div class="f"><label for="s-k">k</label><input class="w80" id="s-k" value="10"></div>' +
+      '<div class="f"><label for="s-ef">ef（可选）</label><input class="w100" id="s-ef" placeholder="默认"></div>' +
       '<button id="s-run">检索</button>' +
-      '<div id="s-out" class="mt-16"></div></section>');
+      '</div>' +
+      '<div class="field mt-16"><label for="s-vec">查询向量</label><input id="s-vec" class="mono" placeholder="0.1,0.2,0.3"></div>' +
+      '<div id="s-out" class="mt-16"></div></section>';
 
     function parseVec(text) {
-      return text.split(/[\s,]+/).filter(Boolean).map(Number);
+      return String(text || '').split(/[\s,]+/).filter(Boolean).map(Number);
     }
 
     async function loadCollections() {
+      var host = $('#v-cols');
       try {
         var res = await api('/v2/collections');
-        document.getElementById('v-cols').innerHTML = table(['集合', '维度', '度量', '向量数'],
-          (res.collections || []).map(function (c) {
-            return '<tr><td>' + esc(c.name) + '</td><td>' + esc(c.dim) + '</td><td>' + esc(c.metric) +
-              '</td><td>' + esc(c.count) + '</td></tr>';
-          }));
-      } catch (e) { notice(e.message, 'error'); }
+        var cols = res.collections || [];
+        host.innerHTML = table(['集合', '维度', '度量', { label: '向量数', cls: 'num' }, '操作'],
+          cols.map(function (c) {
+            return '<tr><td class="mono">' + esc(c.name) + '</td><td class="num">' + esc(c.dim) + '</td>' +
+              '<td>' + esc(c.metric) + '</td><td class="num">' + esc(fmtNum(c.count)) + '</td>' +
+              '<td class="nowrap"><button class="rowbtn" data-stats="' + esc(c.name) + '">统计</button> ' +
+              '<button class="rowbtn" data-compact="' + esc(c.name) + '">compact</button></td></tr>';
+          }), { empty: '还没有集合。' });
+        $all('#v-cols [data-stats]').forEach(function (b) {
+          b.onclick = async function () {
+            var n = b.getAttribute('data-stats');
+            try {
+              var s = await api('/v2/collections/' + encodeURIComponent(n) + '/stats');
+              toast('段 ' + (s.segments != null ? s.segments : '?') + ' · 活条目 ' + (s.live != null ? s.live : '?'), 'ok');
+              alert(pretty(s));
+            } catch (e) { notice(e.message, 'error'); }
+          };
+        });
+        $all('#v-cols [data-compact]').forEach(function (b) {
+          b.onclick = async function () {
+            var n = b.getAttribute('data-compact');
+            if (!window.confirm('重建集合 ' + n + ' 的段？检索期间会有短暂重建开销。')) return;
+            try {
+              await api('/v2/collections/' + encodeURIComponent(n) + '/compact', { method: 'POST' });
+              toast('已 compact', 'ok');
+              loadCollections();
+            } catch (e) { notice(e.message, 'error'); }
+          };
+        });
+      } catch (e) {
+        host.innerHTML = '<div class="notice error">' + esc(e.message) + '</div>';
+      }
     }
-    loadCollections();
 
-    document.getElementById('c-create').onclick = async function () {
-      var name = document.getElementById('c-name').value.trim();
-      var dim = parseInt(document.getElementById('c-dim').value, 10);
-      var metric = document.getElementById('c-metric').value;
+    bind('c-create', 'click', async function () {
+      var name = val('c-name'), dim = parseInt(val('c-dim'), 10);
+      if (!name || !dim) { notice('集合名与维度都要填', 'error'); return; }
       try {
-        await api('/v2/collections', { method: 'POST', body: { name: name, dim: dim, metric: metric } });
-        notice('集合已创建', 'ok');
+        await api('/v2/collections', { method: 'POST', body: { name: name, dim: dim, metric: val('c-metric') } });
+        toast('集合已创建', 'ok');
+        $('#u-coll').value = name; $('#s-coll').value = name;
         loadCollections();
       } catch (e) { notice(e.message, 'error'); }
-    };
+    });
 
-    document.getElementById('u-put').onclick = async function () {
-      var coll = document.getElementById('u-coll').value.trim();
-      var id = document.getElementById('u-id').value.trim();
-      var body = { vector: parseVec(document.getElementById('u-vec').value) };
-      var metaRaw = document.getElementById('u-meta').value.trim();
-      if (metaRaw) {
-        try { body.metadata = JSON.parse(metaRaw); }
+    bind('u-put', 'click', async function () {
+      var coll = val('u-coll'), id = val('u-id');
+      if (!coll || !id) { notice('集合与 id 都要填', 'error'); return; }
+      var v = parseVec(val('u-vec'));
+      if (!v.length) { notice('向量不能为空', 'error'); return; }
+      var b = { vector: v };
+      var meta = val('u-meta');
+      if (meta) {
+        try { b.metadata = JSON.parse(meta); }
         catch (e) { notice('元数据不是合法 JSON', 'error'); return; }
       }
       try {
-        var res = await api('/v2/collections/' + encodeURIComponent(coll) + '/vectors/' + encodeURIComponent(id), {
-          method: 'PUT', body: body
-        });
-        notice('已写入，ts=' + res.ts, 'ok');
+        var r = await api('/v2/collections/' + encodeURIComponent(coll) + '/vectors/' + encodeURIComponent(id),
+          { method: 'PUT', body: b });
+        toast('已写入，ts=' + r.ts, 'ok');
         loadCollections();
       } catch (e) { notice(e.message, 'error'); }
-    };
+    });
 
-    document.getElementById('s-run').onclick = async function () {
-      var coll = document.getElementById('s-coll').value.trim();
-      var body = {
-        vector: parseVec(document.getElementById('s-vec').value),
-        k: parseInt(document.getElementById('s-k').value, 10) || 10
-      };
-      var ef = parseInt(document.getElementById('s-ef').value, 10);
-      if (ef) body.ef = ef;
+    bind('u-del', 'click', async function () {
+      var coll = val('u-coll'), id = val('u-id');
+      if (!coll || !id) { notice('集合与 id 都要填', 'error'); return; }
+      if (!window.confirm('删除向量 ' + coll + ' / ' + id + '？')) return;
       try {
-        var res = await api('/v2/collections/' + encodeURIComponent(coll) + '/search', { method: 'POST', body: body });
-        document.getElementById('s-out').innerHTML =
-          '<p class="muted">' + (res.hits || []).length + ' 条结果，耗时 ' + res.took_ms + ' ms</p>' +
-          table(['id', 'distance', 'metadata'], (res.hits || []).map(function (h) {
-            return '<tr><td class="mono">' + esc(h.id) + '</td><td>' + esc(h.distance) +
-              '</td><td class="mono">' + esc(pretty(h.metadata || null)) + '</td></tr>';
-          }));
+        await api('/v2/collections/' + encodeURIComponent(coll) + '/vectors/' + encodeURIComponent(id), { method: 'DELETE' });
+        toast('已删除', 'ok');
+        loadCollections();
       } catch (e) { notice(e.message, 'error'); }
-    };
+    });
+
+    bind('s-run', 'click', async function () {
+      var coll = val('s-coll');
+      if (!coll) { notice('填集合名', 'error'); return; }
+      var b = { vector: parseVec(val('s-vec')), k: parseInt(val('s-k'), 10) || 10 };
+      var ef = parseInt(val('s-ef'), 10);
+      if (ef) b.ef = ef;
+      try {
+        var res = await api('/v2/collections/' + encodeURIComponent(coll) + '/search', { method: 'POST', body: b });
+        var hits = res.hits || [];
+        $('#s-out').innerHTML = '<p class="muted">' + hits.length + ' 条结果，耗时 ' + esc(res.took_ms) + ' ms</p>' +
+          table(['id', { label: 'distance', cls: 'num' }, 'metadata'], hits.map(function (h) {
+            return '<tr><td class="mono">' + esc(h.id) + '</td><td class="num">' + esc(h.distance) +
+              '</td><td class="mono wrap">' + esc(JSON.stringify(h.metadata || null)) + '</td></tr>';
+          }), { empty: '没有命中。' });
+      } catch (e) { notice(e.message, 'error'); }
+    });
+
+    loadCollections();
   };
 
-  // 策略编辑：把三行输入解析成 /v2/keys 的 policy 结构。
-  // 解析失败必须报错——悄悄丢掉一条规则等于给出比预期更大的权限。
+  // ---------- 密钥 ----------
+
   function policyLabel(k) {
     var rows = k.policy_rows || 0, cols = k.policy_cols || 0;
     if (!rows && !cols) return '-';
@@ -440,329 +1154,715 @@
     return (pol.rows || pol.cols) ? pol : null;
   }
 
-  views.keys = async function () {
-    page('密钥', '库内只保存 SHA-256 摘要，签发时明文只出现一次。作用域 read < write < admin；表白名单留空=全库，DDL 默认只给 admin。',
-      '<section class="section"><div class="section-head"><h2>签发</h2></div>' +
-      '<div class="row"><input class="input-narrow" id="k-name" placeholder="名称（给人看的）">' +
-      '<select class="input-narrow" id="k-scope"><option value="read">read</option>' +
-      '<option value="write">write</option><option value="admin">admin</option></select>' +
-      '<input class="input-narrow" id="k-tables" placeholder="允许的表，逗号分隔（留空=全库）"></div>' +
-      '<div class="row mt-16"><label class="muted"><input type="checkbox" id="k-ddl"> 允许 DDL</label>' +
-      '<input class="input-narrow" id="k-ttl" placeholder="有效期（如 720h，留空=永久）">' +
-      '<button id="k-issue">签发</button></div>' +
-      '<div class="section-head mt-16"><h2>访问策略（可选）</h2></div>' +
-      '<div class="row"><input id="k-row" placeholder="行规则，; 分隔：orders.tenant=acme；orders.amount>=1000；表达式写 表=条件：docs=dept = 3 OR owner = \'me\'">' +
-      '</div><div class="row mt-16"><input class="input-narrow" id="k-hide" placeholder="隐藏列：orders.card_no, orders.phone">' +
-      '<input class="input-narrow" id="k-mask" placeholder="掩码列：orders.card_no=last4, orders.email=email, orders.mobile=keep:3, orders.pan=pattern:xxxx-****-xxxx"></div>' +
-      '<p class="muted">行规则按「与」叠加：单列比较（= != &lt; &lt;= &gt; &gt;= in / not in），或写成 表=条件 的表达式' +
-      '（可跨列、可调 lower()/abs() 等函数、可带 IN (SELECT ...) 子查询）；' +
-      '隐藏列在被 SELECT 时直接 403，掩码列只能原样投影、不能进 WHERE/ORDER BY/聚合。</p>' +
+  views['security/keys'] = function () {
+    var body = $('#view-body');
+    body.innerHTML =
+      '<section class="section"><div class="section-head"><h2>签发</h2>' +
+      '<p>表白名单留空 = 全库；DDL 默认只给 admin，勾了才给这把 Key 建表/删表的权限。</p></div>' +
+      '<div class="bar">' +
+      '<div class="f"><label for="k-name">名称</label><input class="w150" id="k-name" placeholder="console"></div>' +
+      '<div class="f"><label for="k-scope">作用域</label><select class="w110" id="k-scope">' +
+      '<option value="read">read</option><option value="write">write</option><option value="admin">admin</option></select></div>' +
+      '<div class="f"><label for="k-tables">允许的表</label><input id="k-tables" class="mono w220" placeholder="逗号分隔，留空=全库"></div>' +
+      '<div class="f"><label for="k-ttl">有效期</label><input class="w100" id="k-ttl" placeholder="720h"></div>' +
+      '<label class="pb8"><input type="checkbox" id="k-ddl"> 允许 DDL</label>' +
+      '<button id="k-issue">签发</button>' +
+      '</div>' +
+      '<div class="sub-head">访问策略（可选）</div>' +
+      '<div class="field"><label for="k-row">行规则（; 分隔）</label>' +
+      '<input id="k-row" class="mono" placeholder="orders.tenant=acme; orders.amount>=1000; docs=dept = 3 OR owner = \'me\'"></div>' +
+      '<div class="field"><label for="k-hide">隐藏列（选中即 403）</label>' +
+      '<input id="k-hide" class="mono" placeholder="orders.card_no, orders.phone"></div>' +
+      '<div class="field"><label for="k-mask">掩码列（只能原样投影）</label>' +
+      '<input id="k-mask" class="mono" placeholder="orders.card_no=last4, orders.email=email, orders.mobile=keep:3"></div>' +
+      '<p class="muted">行规则按「与」叠加；表达式写 <code>表=条件</code>，可跨列、可调函数、可带 IN (SELECT ...)。' +
+      '掩码算法：full / last4 / email / hash / keep:N / tail:N / pattern:xxxx-****。</p>' +
       '<div id="k-out" class="mt-16"></div></section>' +
+
       '<section class="section"><div class="section-head"><h2>现有密钥</h2></div>' +
-      '<div id="k-count"><p class="muted">读取中…</p></div>' +
-      '<div id="k-list" class="mt-16"></div></section>');
+      '<div class="stats" id="k-count"><div class="stat"><div class="k">API Key</div><div class="v">—</div></div></div>' +
+      '<div id="k-list" class="mt-16"></div></section>';
 
     async function loadKeys() {
-      var list = document.getElementById('k-list');
+      var list = $('#k-list');
       try {
         var res = await api('/v2/keys');
-        document.getElementById('k-count').innerHTML = row('API Key 数', res.count);
+        $('#k-count').innerHTML = statCell('API Key', fmtNum(res.count)) +
+          statCell('管理员 Key', fmtNum((res.keys || []).filter(function (k) { return k.scope === 'admin'; }).length)) +
+          statCell('带策略', fmtNum((res.keys || []).filter(function (k) { return k.policy_rows || k.policy_cols; }).length));
         var keys = res.keys || [];
         list.innerHTML = table(['指纹', '名字', '作用域', '表', 'DDL', '策略', '属主', '过期', '操作'],
           keys.map(function (k) {
             var exp = k.expires ? new Date(k.expires * 1000).toISOString().slice(0, 10) : '永久';
             if (k.expired) exp = '已过期';
-            return '<tr><td class="mono">' + esc(k.fingerprint) + '</td><td>' + esc(k.name) + '</td>' +
-              '<td>' + esc(k.scope) + '</td>' +
+            return '<tr><td class="mono nowrap">' + esc(k.fingerprint) + '</td><td>' + esc(k.name) + '</td>' +
+              '<td>' + pill(k.scope, k.scope === 'admin' ? 'info' : '') + '</td>' +
               '<td class="mono">' + esc((k.tables && k.tables.length) ? k.tables.join(', ') : '全库') + '</td>' +
               '<td>' + (k.allow_ddl ? '是' : '') + '</td>' +
               '<td>' + esc(policyLabel(k)) + '</td>' +
-              '<td>' + esc(k.owner || '') + '</td><td>' + esc(exp) + '</td>' +
-              '<td><button class="ghost" data-revoke="' + esc(k.fingerprint) + '">吊销</button></td></tr>';
-          }));
-        Array.prototype.forEach.call(list.querySelectorAll('[data-revoke]'), function (b) {
+              '<td>' + esc(k.owner || '') + '</td>' +
+              '<td class="nowrap">' + (k.expired ? pill(exp, 'warn') : esc(exp)) + '</td>' +
+              '<td><button class="rowbtn" data-revoke="' + esc(k.fingerprint) + '">吊销</button></td></tr>';
+          }), { stretch: 3, empty: '还没有密钥。' });
+        $all('#k-list [data-revoke]').forEach(function (b) {
           b.onclick = async function () {
             var fp = b.getAttribute('data-revoke');
             if (!window.confirm('吊销指纹 ' + fp + ' 的密钥？用它的一切客户端会立刻 401。')) return;
             try {
               await api('/v2/keys/' + encodeURIComponent(fp), { method: 'DELETE' });
-              notice('已吊销 ' + fp);
+              toast('已吊销 ' + fp, 'ok');
               loadKeys();
             } catch (e) { notice(e.message, 'error'); }
           };
         });
       } catch (e) {
-        list.innerHTML = '<p class="muted">需要 admin 权限：' + esc(e.message) + '</p>';
+        list.innerHTML = '<div class="notice error">需要 admin 权限：' + esc(e.message) + '</div>';
       }
     }
 
-    document.getElementById('k-issue').onclick = async function () {
-      var name = document.getElementById('k-name').value.trim() || 'console';
-      var scope = document.getElementById('k-scope').value;
-      var body = { name: name, scope: scope, allow_ddl: document.getElementById('k-ddl').checked };
-      var tabs = document.getElementById('k-tables').value.split(',').map(function (t) {
-        return t.trim();
-      }).filter(function (t) { return t; });
-      if (tabs.length) body.tables = tabs;
+    bind('k-issue', 'click', async function () {
+      var name = val('k-name') || 'console';
+      var b = { name: name, scope: val('k-scope'), allow_ddl: $('#k-ddl').checked };
+      var tabs = val('k-tables').split(',').map(function (t) { return t.trim(); }).filter(Boolean);
+      if (tabs.length) b.tables = tabs;
       var pol;
       try {
-        pol = buildPolicyFromUI(
-          document.getElementById('k-row').value,
-          document.getElementById('k-hide').value,
-          document.getElementById('k-mask').value);
+        pol = buildPolicyFromUI(val('k-row'), val('k-hide'), val('k-mask'));
       } catch (e) { notice(e.message, 'error'); return; }
-      if (pol) body.policy = pol;
-      var ttl = document.getElementById('k-ttl').value.trim();
+      if (pol) b.policy = pol;
+      var ttl = val('k-ttl');
       if (ttl) {
         var m = ttl.match(/^(\d+)([smhd])$/);
         if (!m) { notice('有效期写成 30m / 24h / 720h 这种形式', 'error'); return; }
         var mult = { s: 1, m: 60, h: 3600, d: 86400 }[m[2]];
-        body.ttl_seconds = parseInt(m[1], 10) * mult;
+        b.ttl_seconds = parseInt(m[1], 10) * mult;
       }
       try {
-        var r = await api('/v2/keys', { method: 'POST', body: body });
-        document.getElementById('k-out').innerHTML =
-          '<p class="muted">新密钥（仅显示一次，请立即保存）：</p><pre class="mono">' + esc(r.key) + '</pre>' +
-          row('指纹', r.fingerprint, true) + row('作用域', r.scope) +
-          row('表', (r.tables && r.tables.length) ? r.tables.join(', ') : '全库') +
-          row('DDL', r.allow_ddl ? '允许' : '不允许') +
-          row('策略', policyLabel(r));
+        var r = await api('/v2/keys', { method: 'POST', body: b });
+        $('#k-out').innerHTML =
+          '<div class="notice ok">新密钥只在这一次返回，关掉就找不回来。</div>' +
+          '<pre class="mono">' + esc(r.key) + '</pre>' +
+          kv('指纹', r.fingerprint, true) + kv('作用域', r.scope) +
+          kv('表', (r.tables && r.tables.length) ? r.tables.join(', ') : '全库') +
+          kv('DDL', r.allow_ddl ? '允许' : '不允许') +
+          kv('策略', policyLabel(r));
         loadKeys();
       } catch (e) { notice(e.message, 'error'); }
-    };
+    });
 
     loadKeys();
   };
 
-  views.users = async function () {
-    page('账户', '账户是「人」的凭据（用户名 + 密码，可改密、可注销），API Key 是「机器」的凭据。两者并存，作用域 read < write < admin。',
-      '<section class="section"><div class="section-head"><h2>我的身份</h2></div>' +
-      '<div id="u-me"><p class="muted">读取中…</p></div></section>' +
-      '<section class="section"><div class="section-head"><h2>改我自己的密码</h2></div>' +
-      '<div class="row"><input class="input-narrow" id="u-old" type="password" placeholder="当前密码">' +
-      '<input class="input-narrow" id="u-new" type="password" placeholder="新密码（≥8 位）">' +
-      '<button id="u-self">改密</button></div>' +
-      '<p class="muted">改密会作废该账户名下所有会话（含当前这把），需要重新登录。</p></section>' +
-      '<section class="section"><div class="section-head"><h2>新建账户</h2></div>' +
-      '<div class="row"><input class="input-narrow" id="u-name" placeholder="用户名">' +
-      '<input class="input-narrow" id="u-pass" type="password" placeholder="初始密码（≥8 位）">' +
-      '<select class="input-narrow" id="u-scope2"><option value="read">read</option>' +
-      '<option value="write" selected>write</option><option value="admin">admin</option></select>' +
-      '<button id="u-add">创建</button></div></section>' +
+  // ---------- 账户 ----------
+
+  views['security/users'] = async function () {
+    var body = $('#view-body');
+    body.innerHTML =
+      '<section class="section"><div class="section-head"><h2>当前身份</h2></div>' +
+      '<div id="u-me"><p class="empty">读取中…</p></div></section>' +
+
+      '<section class="section"><div class="section-head"><h2>改我自己的密码</h2>' +
+      '<p>改密会作废该账户名下所有会话（含当前这把），改完要重新登录。</p></div>' +
+      '<div class="bar">' +
+      '<div class="f"><label for="u-old">当前密码</label><input class="input-narrow" id="u-old" type="password"></div>' +
+      '<div class="f"><label for="u-new">新密码（≥8 位）</label><input class="input-narrow" id="u-new" type="password"></div>' +
+      '<button id="u-self">改密</button>' +
+      '</div></section>' +
+
+      '<section class="section"><div class="section-head"><h2>新建账户</h2>' +
+      '<p>新建的账户用一次性密码，对方首次登录后必须先改密，其它接口在改密前被拒。</p></div>' +
+      '<div class="bar">' +
+      '<div class="f"><label for="u-name">用户名</label><input class="input-narrow w150" id="u-name"></div>' +
+      '<div class="f"><label for="u-pass">初始密码</label><input class="input-narrow" id="u-pass" type="password"></div>' +
+      '<div class="f"><label for="u-scope2">作用域</label><select class="w110" id="u-scope2">' +
+      '<option value="read">read</option><option value="write" selected>write</option><option value="admin">admin</option></select></div>' +
+      '<button id="u-add">创建</button>' +
+      '</div></section>' +
+
       '<section class="section"><div class="section-head"><h2>账户列表</h2></div>' +
-      '<div id="u-list"><p class="muted">读取中…</p></div></section>');
+      '<div id="u-list"><p class="empty">读取中…</p></div></section>';
 
     try {
       var me = await api('/v2/auth/me');
-      document.getElementById('u-me').innerHTML =
-        row('名称', esc(me.name)) +
-        row('角色', esc(me.scope)) +
-        row('类型', me.owner ? '账户登录（' + esc(me.owner) + '）' : 'API Key') +
-        (me.expires_in ? row('剩余有效期', Math.max(0, Math.round(me.expires_in / 60)) + ' 分钟') : '') +
-        (me.must_change ? '<p class="muted">这是管理员发的一次性密码，先在本页改密。</p>' : '');
+      state.me = me;
+      renderCred();
+      $('#u-me').innerHTML =
+        kv('名称', me.name) + kv('角色', me.scope) +
+        kv('类型', me.owner ? '账户登录（' + me.owner + '）' : 'API Key') +
+        (me.expires_in ? kv('剩余有效期', Math.max(0, Math.round(me.expires_in / 60)) + ' 分钟') : '') +
+        (me.must_change ? '<div class="notice warn">这是管理员发的一次性密码，先在本页改密。</div>' : '');
     } catch (e) {
-      document.getElementById('u-me').innerHTML = '<p class="muted">未登录或凭据无效：' + esc(e.message) + '</p>';
+      $('#u-me').innerHTML = '<p class="empty">未登录或凭据无效：' + esc(e.message) + '</p>';
     }
 
-    document.getElementById('u-self').onclick = async function () {
-      var oldPw = document.getElementById('u-old').value;
-      var newPw = document.getElementById('u-new').value;
+    bind('u-self', 'click', async function () {
       try {
-        await api('/v2/auth/password', { method: 'POST', body: { old_password: oldPw, new_password: newPw } });
+        await api('/v2/auth/password', { method: 'POST', body: { old_password: $('#u-old').value, new_password: $('#u-new').value } });
         state.token = '';
         localStorage.removeItem(TOKEN_KEY);
-        renderAuthBar();
-        notice('密码已改，旧会话全部作废，请重新登录。');
-        views.users();
+        renderCred();
+        toast('密码已改，旧会话全部作废，请重新登录', 'ok');
+        views['security/users']();
       } catch (e) { notice(e.message, 'error'); }
-    };
+    });
 
-    document.getElementById('u-add').onclick = async function () {
-      var name = document.getElementById('u-name').value.trim();
-      var pw = document.getElementById('u-pass').value;
-      var scope = document.getElementById('u-scope2').value;
+    bind('u-add', 'click', async function () {
+      var name = val('u-name'), pw = $('#u-pass').value;
       try {
-        await api('/v2/users', { method: 'POST', body: { username: name, password: pw, scope: scope } });
-        notice('账户 ' + name + ' 已创建。');
-        views.users();
+        await api('/v2/users', { method: 'POST', body: { username: name, password: pw, scope: val('u-scope2') } });
+        toast('账户 ' + name + ' 已创建', 'ok');
+        views['security/users']();
       } catch (e) { notice(e.message, 'error'); }
-    };
+    });
 
-    var list = document.getElementById('u-list');
+    var list = $('#u-list');
     try {
       var res = await api('/v2/users');
-      list.innerHTML = '<table class="table"><thead><tr><th>用户名</th><th>角色</th><th>待改密</th><th>操作</th></tr></thead><tbody>' +
-        res.users.map(function (u) {
-          return '<tr><td class="mono">' + esc(u.username) + '</td><td>' + esc(u.scope) + '</td>' +
-            '<td>' + (u.must_change ? '是' : '') + '</td>' +
-            '<td><button class="ghost" data-reset="' + esc(u.username) + '">重置密码</button>' +
-            '<button class="ghost" data-del="' + esc(u.username) + '">删除</button></td></tr>';
-        }).join('') + '</tbody></table>';
+      list.innerHTML = table(['用户名', '角色', '待改密', '操作'], (res.users || []).map(function (u) {
+        return '<tr><td class="mono">' + esc(u.username) + '</td>' +
+          '<td>' + pill(u.scope, u.scope === 'admin' ? 'info' : '') + '</td>' +
+          '<td>' + (u.must_change ? pill('是', 'warn') : '') + '</td>' +
+          '<td class="nowrap"><button class="rowbtn" data-reset="' + esc(u.username) + '">重置密码</button> ' +
+          '<button class="rowbtn" data-del="' + esc(u.username) + '">删除</button></td></tr>';
+      }), { empty: '还没有账户。' });
 
-      Array.prototype.forEach.call(list.querySelectorAll('[data-reset]'), function (b) {
+      $all('#u-list [data-reset]').forEach(function (b) {
         b.onclick = async function () {
-          var pw = window.prompt('给 ' + b.getAttribute('data-reset') + ' 设置新密码（≥8 位），对方下次登录必须改：');
+          var name = b.getAttribute('data-reset');
+          var pw = window.prompt('给 ' + name + ' 设置新密码（≥8 位），对方下次登录必须改：');
           if (!pw) return;
           try {
-            await api('/v2/users/' + encodeURIComponent(b.getAttribute('data-reset')) + '/password',
+            await api('/v2/users/' + encodeURIComponent(name) + '/password',
               { method: 'POST', body: { password: pw, must_change: true } });
-            notice('已重置，该账户所有会话已作废。');
+            toast('已重置，该账户所有会话已作废', 'ok');
           } catch (e) { notice(e.message, 'error'); }
         };
       });
-      Array.prototype.forEach.call(list.querySelectorAll('[data-del]'), function (b) {
+      $all('#u-list [data-del]').forEach(function (b) {
         b.onclick = async function () {
           var name = b.getAttribute('data-del');
           if (!window.confirm('删除账户 ' + name + '？它的会话会立即作废。')) return;
           try {
             await api('/v2/users/' + encodeURIComponent(name), { method: 'DELETE' });
-            notice('账户 ' + name + ' 已删除。');
-            views.users();
+            toast('账户 ' + name + ' 已删除', 'ok');
+            views['security/users']();
           } catch (e) { notice(e.message, 'error'); }
         };
       });
     } catch (e) {
-      list.innerHTML = '<p class="muted">需要 admin 权限：' + esc(e.message) + '</p>';
+      list.innerHTML = '<div class="notice error">需要 admin 权限：' + esc(e.message) + '</div>';
     }
   };
 
-  views.api = function () {
-    page('接口', '全部接口都在 /v2 前缀下，鉴权头 Authorization: Bearer <key>。',
-      '<section class="section"><div class="section-head"><h2>系统</h2></div>' +
-      '<pre class="mono">GET  /v2/health       无需鉴权\nGET  /v2/stats        作用域 read\n' +
-      'GET  /v2/metrics      Prometheus 文本，无需鉴权\nGET  /v2/keys         admin\nPOST /v2/keys         admin</pre></section>' +
+  // ---------- 备份快照 ----------
 
-      '<section class="section"><div class="section-head"><h2>文档</h2></div>' +
-      '<pre class="mono">PUT    /v2/tables/{table}/records/{id}          write，body 为 JSON 文档\n' +
-      'GET    /v2/tables/{table}/records/{id}          read，响应头 X-Arc-Ts 是当前版本\n' +
-      'DELETE /v2/tables/{table}/records/{id}          write\n' +
-      'GET    /v2/tables/{table}/records?prefix=&field=&value=&order=&after=&limit=   read\n' +
-      'DELETE /v2/tables/{table}/records?prefix=&limit=  write，按前缀范围删，空前缀需 all=1\n' +
-      'POST   /v2/tables/{table}/batch                 write，原子批写 + if 前置条件 + idem\n' +
-      'GET    /v2/tables/{table}/sort-keys             read，已声明的排序字段\n' +
-      'POST   /v2/tables/{table}/sort-keys             admin，声明排序字段（≤4）\n' +
-      'POST   /v2/tables/{table}/reindex               admin，按记录重建字段/排序索引\n' +
-      'POST   /v2/tables/{table}/verify-index?fix=1    admin，比对记录与索引，fix 时一次事务修完\n' +
-      'GET    /v2/changes?since=&after=                read，增量变更流（分片模式 501）\n\n' +
-      '排序：order=字段:asc|desc，字段须先用 sort-keys 声明；order=id 走主键\n' +
-      '批写：idem 幂等键默认 24 小时过期，可用 idem_ttl 指定（0<小时≤30 天）\n' +
-      '跨分片批写：无 if 条件时原子，提交期间持写屏障（单次读看不到中间态）\n' +
-      '条件写：PUT/DELETE 加 ?if_ts=N 或 If-Match: N / If-None-Match: *\n' +
-      'TTL：PUT 加 ?ttl=秒，到期后读不到，物理删除由后台清理</pre></section>' +
+  views['ops/backup'] = function () {
+    var body = $('#view-body');
+    body.innerHTML =
+      '<section class="section"><div class="section-head"><h2>出一份快照</h2>' +
+      '<p>在线快照不阻塞写入；label 只允许字母数字与 <code>.</code> <code>_</code> <code>-</code>，同名目录存在时服务端拒绝覆盖。</p></div>' +
+      '<div class="bar">' +
+      '<div class="f"><label for="b-label">label</label><input id="b-label" class="mono w220" placeholder="留空=UTC 时间戳"></div>' +
+      '<button id="b-run">创建快照</button>' +
+      '</div>' +
+      '<div id="b-out" class="mt-16"></div></section>' +
 
-      '<section class="section"><div class="section-head"><h2>向量</h2></div>' +
-      '<pre class="mono">POST   /v2/collections                        write\n' +
-      'GET    /v2/collections                        read\n' +
-      'PUT    /v2/collections/{name}/vectors/{id}    write\n' +
-      'DELETE /v2/collections/{name}/vectors/{id}    write\n' +
-      'POST   /v2/collections/{name}/search          read，body {"vector":[...],"k":10}\n' +
-      'POST   /v2/collections/{name}/compact         admin，重建段（清墓碑与碎片）\n' +
-      'GET    /v2/collections/{name}/stats           read，段数/活跃段/活条目/墓碑/段字节</pre></section>' +
-
-      '<section class="section"><div class="section-head"><h2>集群</h2></div>' +
-      '<pre class="mono">GET  /v2/cluster/status     集群密钥 X-Arc-Cluster-Token，返回角色/任期/主\n' +
-      'POST /v2/cluster/vote       集群密钥，投票\n' +
-      'POST /v2/cluster/heartbeat  集群密钥，主的心跳\n' +
-      'POST /v2/merge              admin，对端推送变更，按 (ts,origin) LWW 合并\n\n' +
-      '写栅栏：非主写请求返回 409 not_leader，响应头 X-Arc-Leader / X-Arc-Term\n' +
-      '启动：LIDB -node n1 -peers \'n2=http://…,n3=http://…\' -cluster-token SECRET</pre></section>' +
-
-      '<section class="section"><div class="section-head"><h2>curl 示例</h2></div>' +
+      '<section class="section"><div class="section-head"><h2>恢复</h2>' +
+      '<p>恢复不在控制台做：它要求停止服务并指定加密密钥文件，做错了会把库写坏。</p></div>' +
       '<pre class="mono">' + esc(
-        'curl -X PUT http://127.0.0.1:8080/v2/tables/docs/records/d1 \\\n' +
-        '  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \\\n' +
-        '  -d \'{"title":"hello","tag":"rag"}\'\n\n' +
-        'curl -X POST http://127.0.0.1:8080/v2/collections/demo/search \\\n' +
-        '  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \\\n' +
-        '  -d \'{"vector":[0.1,0.2,0.3],"k":5}\''
+        './lidbctl restore -from snapshots/snap-<label> -to /path/new-dir -enc-key-file ./enc.key\n' +
+        '# 校验：先 check 再 snapshot-verify，两步都过才算一份可用备份\n' +
+        './lidbctl check -dir snapshots/snap-<label> -enc-key-file ./enc.key\n' +
+        './lidbctl snapshot-verify -from snapshots/snap-<label> -enc-key-file ./enc.key'
       ) + '</pre>' +
-      '<p class="muted">错误统一为 {"error":{"code","message"}}，code 取值 invalid_argument / not_found / conflict / unauthorized / forbidden / internal。</p>' +
-      '</section>');
+      '<p class="muted">快照落在服务端 <code>-backup-root</code> 目录下；控制台拿不到目录列表，' +
+      '要看历史快照在服务器上 <code>ls</code> 该目录。</p></section>';
+
+    bind('b-run', 'click', async function () {
+      var label = val('b-label');
+      $('#b-out').innerHTML = '<p class="empty">创建中…大库可能要几十秒。</p>';
+      try {
+        var r = await api('/v2/admin/snapshot', { method: 'POST', body: label ? { label: label } : {} });
+        var sn = r.snapshot || r;
+        $('#b-out').innerHTML =
+          '<div class="notice ok">快照完成：' + esc(sn.dir || '') + '</div>' +
+          '<div class="stats">' +
+          statCell('分片', fmtNum(sn.shards)) +
+          statCell('文件', fmtNum(sn.files)) +
+          statCell('大小', fmtBytes(sn.bytes)) +
+          statCell('耗时', fmtNum(sn.elapsed_ms), 'ms') +
+          '</div>' +
+          kv('目录', sn.dir, true) + kv('分片 ts', JSON.stringify(sn.shard_ts), true) +
+          kv('创建时间', shortTime(sn.created_at)) +
+          (sn.note ? kv('说明', sn.note) : '');
+      } catch (e) {
+        $('#b-out').innerHTML = '';
+        notice(e.message, 'error');
+      }
+    });
   };
 
-  // ---- 路由与登录态 ----
+  // ---------- 复制 ----------
 
-  var routes = ['overview', 'records', 'vectors', 'keys', 'users', 'api'];
+  views['ops/repl'] = function () {
+    var body = $('#view-body');
+    body.innerHTML =
+      '<section class="section"><div class="section-head"><h2>复制状态</h2>' +
+      '<p>这个端点认 <code>X-Arc-Repl-Token</code>，不认业务 Key；令牌只存本标签页的 sessionStorage。</p></div>' +
+      '<div class="bar">' +
+      '<div class="f grow260"><label for="rp-token">复制令牌</label>' +
+      '<input id="rp-token" type="password" class="mono" placeholder="与主库 -repl-token 一致"></div>' +
+      '<button id="rp-save">记住</button><button id="rp-go">查询</button>' +
+      '</div>' +
+      '<div id="rp-out" class="mt-16"></div></section>' +
 
-  function renderAuthBar() {
-    var bar = document.getElementById('auth-bar');
-    bar.innerHTML =
-      '<label for="login-user">账户</label>' +
-      '<input id="login-user" class="input-narrow" placeholder="用户名" value="' + esc(state.user) + '">' +
-      '<input id="login-pass" class="input-narrow" type="password" placeholder="密码">' +
-      '<button id="login-go">登录</button>' +
-      '<button class="ghost" id="login-out">退出</button>' +
-      '<span class="muted" id="auth-state">' + (state.token ? '已配置凭据' : '未登录：写操作会被拒绝') + '</span>' +
-      '<label for="token-input">API Key</label>' +
-      '<input id="token-input" type="password" placeholder="粘贴 Bearer Key" value="' + esc(state.token) + '">' +
-      '<button id="token-save">保存</button>' +
-      '<button class="ghost" id="token-clear">清除</button>';
+      '<section class="section"><div class="section-head"><h2>字段含义</h2></div>' +
+      kv('head_ts', '每个分片当前可复制的最高 ts') +
+      kv('sync_need / sync_active', '半同步要求几个确认 / 当前几个从库在确认') +
+      kv('retain_floor', 'WAL 保留水位；从库低于它会追不上，只能重做基线') +
+      kv('replicas[].lag_secs', '距该从库最后一次确认过去的秒数') +
+      '<div class="notice warn mt-16">写超时 ≠ 写失败：半同步超时返回错误时那条已经落盘，重试会写两次，要重试必须带 idem。</div></section>';
 
-    document.getElementById('login-go').onclick = async function () {
-      var user = document.getElementById('login-user').value.trim();
-      var pass = document.getElementById('login-pass').value;
+    $('#rp-token').value = state.replToken;
+
+    bind('rp-save', 'click', function () {
+      state.replToken = $('#rp-token').value.trim();
+      sessionStorage.setItem(REPL_KEY, state.replToken);
+      toast('令牌已记住（仅本标签页）', 'ok');
+    });
+
+    bind('rp-go', 'click', async function () {
+      var tok = $('#rp-token').value.trim();
+      if (!tok) { notice('先填复制令牌', 'error'); return; }
+      state.replToken = tok;
+      sessionStorage.setItem(REPL_KEY, tok);
+      var out = $('#rp-out');
+      out.innerHTML = '<p class="empty">读取中…</p>';
       try {
-        var r = await api('/v2/auth/login', { method: 'POST', body: { username: user, password: pass } });
-        state.token = r.key;
-        state.user = r.username;
-        localStorage.setItem(TOKEN_KEY, state.token);
-        localStorage.setItem(USER_KEY, state.user);
-        document.getElementById('login-pass').value = '';
-        renderAuthBar();
-        notice(r.must_change ? '这是管理员发的一次性密码：先到「账户」页改密，其它接口暂时被拒。' :
-          '已登录 ' + r.username + '（' + r.scope + '）');
-        route();
+        var r = await api('/v2/repl/status', { headers: { 'X-Arc-Repl-Token': tok } });
+        var heads = r.head_ts || [];
+        var reps = Object.keys(r.replicas || {}).map(function (id) {
+          var v = r.replicas[id];
+          return { id: id, ts: v.ts, lag: v.lag_secs, stale: v.stale, seen: v.seen };
+        });
+        out.innerHTML =
+          '<div class="stats">' +
+          statCell('分片', fmtNum(r.shards)) +
+          statCell('半同步需要', fmtNum(r.sync_need)) +
+          statCell('活跃确认', fmtNum(r.sync_active)) +
+          statCell('保留水位', fmtNum(r.retain_floor)) +
+          '</div>' +
+          '<div class="sub-head">分片水位</div>' +
+          table(['分片', { label: 'head_ts', cls: 'num' }], heads.map(function (h, i) {
+            return '<tr><td class="mono">' + i + '</td><td class="num">' + esc(h) + '</td></tr>';
+          })) +
+          '<div class="sub-head">从库</div>' +
+          table(['从库', { label: '已确认 ts', cls: 'num' }, { label: '滞后', cls: 'num' }, '状态', '最后确认'],
+            reps.map(function (x) {
+              return '<tr><td class="mono">' + esc(x.id) + '</td><td class="num">' + esc(x.ts) + '</td>' +
+                '<td class="num">' + esc(x.lag) + 's</td>' +
+                '<td>' + (x.stale ? pill('滞后', 'warn') : pill('跟随中', 'ok')) + '</td>' +
+                '<td class="nowrap">' + esc(shortTime(x.seen)) + '</td></tr>';
+            }), { empty: '还没有从库向主库确认过。' });
+      } catch (e) {
+        var hint = '';
+        if (e.status === 401) hint = '令牌不对，或主库启动时没配 -repl-token。';
+        if (e.status === 404) hint = '这台实例没开复制端点（未配 -repl-token）。';
+        out.innerHTML = '<div class="notice error">' + esc(e.message) + (hint ? ' — ' + esc(hint) : '') + '</div>';
+      }
+    });
+
+    if (state.replToken) {
+      setTimeout(function () { var b = document.getElementById('rp-go'); if (b) b.click(); }, 60);
+    }
+  };
+
+  // ---------- 审计 ----------
+
+  views['ops/audit'] = async function () {
+    var body = $('#view-body');
+    body.innerHTML =
+      '<section class="section"><div class="section-head"><h2>链校验</h2>' +
+      '<p>verify 从头重算 MAC 链，能发现「改了一条」；anchor 用库外锚定比对链尾，能发现「整条重算」。</p></div>' +
+      '<div class="bar">' +
+      '<button id="a-verify">校验链</button>' +
+      '<button class="ghost" id="a-anchor-check">校验锚定</button>' +
+      '<button class="ghost" id="a-anchor-now">立即锚定</button>' +
+      '</div>' +
+      '<div id="a-report" class="mt-16"></div></section>' +
+
+      '<section class="section"><div class="section-head"><h2>审计记录</h2></div>' +
+      '<div class="bar">' +
+      '<div class="f"><label for="a-limit">条数</label><input class="w90" id="a-limit" value="200"></div>' +
+      '<div class="f"><label for="a-since">since seq</label><input id="a-since" class="mono w120" placeholder="0"></div>' +
+      '<div class="f grow200"><label for="a-filter">本地过滤（动作 / 目标 / 人）</label>' +
+      '<input id="a-filter" class="mono" placeholder="ddl"></div>' +
+      '<button id="a-load">读取</button>' +
+      '</div>' +
+      '<div id="a-total" class="muted mt-16"></div>' +
+      '<div id="a-list"><p class="empty">读取中…</p></div></section>';
+
+    var cache = [];
+
+    var lastTotal = 0;
+
+    function paint(list) {
+      var kw = val('a-filter').toLowerCase();
+      var rows = list.filter(function (x) {
+        if (!kw) return true;
+        return [x.action, x.target, x.actor, x.result, x.detail].join(' ').toLowerCase().indexOf(kw) >= 0;
+      }).map(function (x) {
+        var kind = x.result === 'ok' ? 'ok' : (x.result === 'denied' ? 'warn' : 'err');
+        return '<tr><td class="num">' + esc(x.seq) + '</td>' +
+          '<td class="nowrap">' + esc(shortTime(x.time)) + '</td>' +
+          '<td class="mono">' + esc(x.actor) + '</td>' +
+          '<td class="mono">' + esc(x.action) + '</td>' +
+          '<td class="mono">' + esc(x.target || '') + '</td>' +
+          '<td>' + pill(x.result, kind) + '</td>' +
+          '<td class="mono wrap">' + esc(x.detail || '') + '</td>' +
+          '<td class="mono nowrap">' + esc(x.remote || '') + '</td></tr>';
+      });
+      $('#a-total').textContent = (lastTotal ? '服务端共 ' + fmtNum(lastTotal) + ' 条 · ' : '') +
+        (kw ? '匹配 ' + rows.length + ' / 本页 ' + list.length + ' 条' : '本页 ' + list.length + ' 条');
+      $('#a-list').innerHTML = table([{ label: 'seq', cls: 'num' }, '时间', '操作者', '动作', '目标', '结果', '详情', '来源'], rows,
+          { tall: true, stretch: 6, empty: '没有匹配的审计记录。' });
+    }
+
+    async function loadAudit() {
+      try {
+        var q = new URLSearchParams();
+        if (val('a-limit')) q.set('limit', val('a-limit'));
+        if (val('a-since')) q.set('since', val('a-since'));
+        var r = await api('/v2/audit?' + q.toString());
+        cache = r.entries || [];
+        lastTotal = r.total || 0;
+        paint(cache);
+      } catch (e) {
+        $('#a-list').innerHTML = '<div class="notice error">' + esc(e.message) + '</div>';
+      }
+    }
+
+    bind('a-load', 'click', loadAudit);
+    bind('a-filter', 'input', function () { paint(cache); });
+
+    bind('a-verify', 'click', async function () {
+      try {
+        var r = await api('/v2/audit/verify');
+        var ok = r.ok;
+        $('#a-report').innerHTML =
+          '<div class="notice ' + (ok ? 'ok' : 'error') + '">' +
+          (ok ? '链自洽：校验 ' + r.checked + ' 条' : '链断了：第 ' + r.first_bad_seq + ' 条（' + esc(r.bad_reason || '') + '）') +
+          '</div>' +
+          '<div class="stats">' +
+          statCell('校验条数', fmtNum(r.checked)) +
+          statCell('带密钥', r.keyed ? '是' : '否') +
+          statCell('无密钥条数', fmtNum(r.unkeyed)) +
+          statCell('不可校验', fmtNum(r.unverifiable)) +
+          '</div>' +
+          (r.keyed ? '' : '<div class="notice warn mt-16">当前是纯 SHA-256 链：能发现随手改，挡不住有写权限的人整链重算。</div>') +
+          (r.head_trimmed ? '<div class="notice warn mt-16">链头已被裁剪，最旧记录不在文件里（属于正常轮转）。</div>' : '');
+        loadAudit();
       } catch (e) { notice(e.message, 'error'); }
-    };
-    document.getElementById('login-out').onclick = async function () {
-      try { if (state.token) await api('/v2/auth/logout', { method: 'POST' }); } catch (e) { /* 过期了也算登出 */ }
-      state.token = '';
-      state.user = '';
-      localStorage.removeItem(TOKEN_KEY);
-      localStorage.removeItem(USER_KEY);
-      renderAuthBar();
-      notice('已退出登录。');
-      route();
-    };
-    document.getElementById('token-save').onclick = function () {
-      state.token = document.getElementById('token-input').value.trim();
-      localStorage.setItem(TOKEN_KEY, state.token);
-      renderAuthBar();
-      route();
-    };
-    document.getElementById('token-clear').onclick = function () {
-      state.token = '';
-      state.user = '';
-      localStorage.removeItem(TOKEN_KEY);
-      renderAuthBar();
-      route();
-    };
+    });
+
+    bind('a-anchor-check', 'click', async function () {
+      try {
+        var r = await api('/v2/audit/anchor');
+        $('#a-report').innerHTML =
+          '<div class="notice ' + (r.ok ? 'ok' : 'error') + '">' +
+          (r.ok ? '锚定一致：' + r.anchors + ' 条锚定，最近覆盖 ' + r.checked + ' 条'
+            : '锚定不一致：' + esc(r.reason || '链尾与锚定不符')) +
+          '</div>' +
+          kv('锚定里的链尾', r.anchor_tail, true) +
+          kv('当前链尾', r.now_tail, true) +
+          kv('不可校验锚定', r.unverifiable);
+      } catch (e) { notice(e.message, 'error'); }
+    });
+
+    bind('a-anchor-now', 'click', async function () {
+      try {
+        var r = await api('/v2/audit/anchor', { method: 'POST' });
+        toast('已锚定 ' + (r.checked || 0) + ' 条', 'ok');
+        $('#a-report').innerHTML = '<pre class="mono">' + esc(pretty(r)) + '</pre>';
+        loadAudit();
+      } catch (e) { notice(e.message, 'error'); }
+    });
+
+    loadAudit();
+  };
+
+  // ---------- 指标 ----------
+
+  function parseMetrics(text) {
+    var out = [];
+    String(text || '').split('\n').forEach(function (line) {
+      line = line.trim();
+      if (!line || line.charAt(0) === '#') return;
+      var m = /^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+(.+)$/.exec(line);
+      if (m) out.push({ name: m[1], labels: m[2] || '', value: m[3].trim() });
+    });
+    return out;
   }
 
-  function route() {
-    var name = (location.hash.replace(/^#\//, '') || 'overview').split('?')[0];
-    if (routes.indexOf(name) < 0) name = 'overview';
-    Array.prototype.forEach.call(document.querySelectorAll('.nav a'), function (a) {
-      a.classList.toggle('active', a.getAttribute('data-route') === name);
+  views['ops/metrics'] = function () {
+    var body = $('#view-body');
+    body.innerHTML =
+      '<section class="section"><div class="bar">' +
+      '<div class="f grow220"><label for="m-filter">过滤指标名</label>' +
+      '<input id="m-filter" class="mono" placeholder="lidb_"></div>' +
+      '<button id="m-load">刷新</button>' +
+      '</div><div id="m-out" class="mt-16"><p class="empty">点刷新拉取。</p></div></section>' +
+      '<section class="section"><div class="section-head"><h2>原始文本</h2></div>' +
+      '<details><summary class="muted">展开 /metrics 原文</summary><div id="m-raw" class="mt-16"></div></details></section>';
+
+    var cache = [];
+
+    function paint() {
+      var kw = val('m-filter').toLowerCase();
+      var rows = cache.filter(function (x) {
+        return !kw || x.name.toLowerCase().indexOf(kw) >= 0;
+      }).map(function (x) {
+        return '<tr><td class="mono">' + esc(x.name) + '</td>' +
+          '<td class="mono wrap">' + esc(x.labels) + '</td>' +
+          '<td class="num mono">' + esc(x.value) + '</td></tr>';
+      });
+      $('#m-out').innerHTML = '<p class="muted">' + rows.length + ' 条指标</p>' +
+        table(['指标', '标签', { label: '值', cls: 'num' }], rows, { tall: true, stretch: 0, empty: '没有匹配的指标。' });
+    }
+
+    bind('m-filter', 'input', paint);
+    bind('m-load', 'click', async function () {
+      try {
+        var text = await apiText('/v2/metrics');
+        cache = parseMetrics(text);
+        $('#m-raw').innerHTML = '<pre class="mono">' + esc(text.slice(0, 20000)) + '</pre>';
+        paint();
+      } catch (e) {
+        $('#m-out').innerHTML = '<div class="notice error">' + esc(e.message) +
+          '</div><p class="empty">指标端点默认要 read 权限；服务端也可能用 -metrics-public=false 关掉免鉴权。</p>';
+      }
     });
-    Promise.resolve(views[name]()).catch(function (e) {
+    $('#m-load').click();
+  };
+
+  // ---------- 接口清单 ----------
+
+  views['ops/api'] = function () {
+    var body = $('#view-body');
+    function block(title, text, hint) {
+      return '<section class="section"><div class="section-head"><h2>' + esc(title) + '</h2>' +
+        (hint ? '<p>' + hint + '</p>' : '') + '</div><pre class="mono">' + esc(text) + '</pre></section>';
+    }
+    body.innerHTML =
+      block('系统', [
+        'GET  /v2/health        无需鉴权，进程活着就 200',
+        'GET  /v2/ready         就绪探针，刷盘/MANIFEST 有问题时 503 + 原因',
+        'GET  /v2/stats         read，引擎/缓存/请求/分片/集合计数',
+        'GET  /v2/metrics       Prometheus 文本，默认 read',
+        'GET  /v2/locks         admin，当前会话锁'
+      ].join('\n')) +
+
+      block('SQL', [
+        'POST /v2/sql           body {"sql","params","session"}',
+        '                       不带 session：一条语句一个自动事务，BEGIN/COMMIT 直接报错',
+        '                       带 session：同名会话复用连接级事务，空闲 2 分钟回收',
+        '返回 {"columns","rows","tag","affected"}；有列时 affected=0（查询不是影响行数）'
+      ].join('\n'), '语句支持 SELECT/INSERT/UPDATE/DELETE/CREATE/ALTER/DROP/SHOW/DESCRIBE/ANALYZE/EXPLAIN。') +
+
+      block('文档', [
+        'PUT    /v2/tables/{t}/records/{id}                write，body 为 JSON 文档',
+        'GET    /v2/tables/{t}/records/{id}                read，X-Arc-Ts 是当前版本',
+        'DELETE /v2/tables/{t}/records/{id}                write',
+        'GET    /v2/tables/{t}/records?prefix=&order=&after=&limit=&field=&value=   read',
+        'DELETE /v2/tables/{t}/records?prefix=&limit=      write，空前缀删整表必须带 all=1',
+        'POST   /v2/tables/{t}/batch                       write，原子批写 + if 前置条件 + idem',
+        'GET    /v2/tables/{t}/sort-keys                   read，已声明的排序字段',
+        'POST   /v2/tables/{t}/sort-keys                   admin，body {"fields":[...]}（≤4）',
+        'POST   /v2/tables/{t}/reindex                     admin，按记录重建字段/排序索引',
+        'POST   /v2/tables/{t}/verify-index?fix=1          admin，比对记录与索引并在一次事务里修',
+        'GET    /v2/changes?since=&after=                  read，增量变更流（分片模式 501）'
+      ].join('\n'), '排序：<code>order=field:asc|desc</code>，字段须先声明；<code>order=id</code> 走主键。条件写：<code>?if_ts=N</code> / <code>If-Match</code> / <code>If-None-Match: *</code>；TTL：<code>?ttl=秒</code>。') +
+
+      block('向量', [
+        'POST   /v2/collections                            write',
+        'GET    /v2/collections                            read',
+        'PUT    /v2/collections/{name}/vectors/{id}        write',
+        'DELETE /v2/collections/{name}/vectors/{id}        write',
+        'POST   /v2/collections/{name}/search              read，body {"vector":[...],"k":10,"ef":?}',
+        'GET    /v2/collections/{name}/stats               read，段数/活条目/墓碑/字节',
+        'POST   /v2/collections/{name}/compact             admin，重建段'
+      ].join('\n')) +
+
+      block('安全与审计', [
+        'GET/POST /v2/keys                  admin，列表 / 签发（body 含 scope/tables/allow_ddl/ttl_seconds/policy）',
+        'DELETE   /v2/keys/{fingerprint}    admin，按指纹吊销',
+        'GET/POST /v2/users                 admin，列表 / 建号',
+        'PATCH    /v2/users/{name}          admin，改作用域等属性',
+        'DELETE   /v2/users/{name}          admin，删号（会话立即作废）',
+        'POST     /v2/users/{name}/password admin，重置密码（可要求下次改密）',
+        'POST     /v2/auth/login            body {"username","password"} → {"key","username","scope"}',
+        'POST     /v2/auth/logout           作废当前会话',
+        'POST     /v2/auth/password         改自己的密码（作废该账户全部会话）',
+        'GET      /v2/auth/me               当前身份',
+        'GET      /v2/audit?limit=&since=   admin，审计记录',
+        'GET      /v2/audit/verify          admin，重算链，返回第一处断裂',
+        'GET      /v2/audit/anchor          admin，库外锚定校验',
+        'POST     /v2/audit/anchor          admin，立刻锚定一次'
+      ].join('\n')) +
+
+      block('运维', [
+        'POST /v2/admin/snapshot         admin，body {"label":?}，写入 -backup-root/snap-<label>',
+        'GET  /v2/repl/status            X-Arc-Repl-Token，分片 head/半同步/从库游标',
+        'GET  /v2/repl/wal               X-Arc-Repl-Token，拉 WAL 片段（从库用）',
+        'GET  /v2/cluster/status         X-Arc-Cluster-Token，仅多主集群模式注册',
+        'POST /v2/cluster/vote           集群密钥，投票',
+        'POST /v2/cluster/heartbeat      集群密钥，主的心跳',
+        'POST /v2/merge                  admin，对端推变更，按 (ts,origin) LWW 合并'
+      ].join('\n')) +
+
+      block('curl 示例', [
+        'curl -X POST http://127.0.0.1:9712/v2/sql \\',
+        '  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \\',
+        "  -d '{\"sql\":\"SELECT id, status FROM orders ORDER BY id DESC LIMIT 5\"}'",
+        '',
+        'curl -X PUT http://127.0.0.1:9712/v2/tables/docs/records/d1 \\',
+        '  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \\',
+        "  -d '{\"title\":\"hello\",\"tag\":\"rag\"}'"
+      ].join('\n'), '错误统一为 <code>{"error":{"code","message"}}</code>；code 取值 invalid_argument / not_found / conflict / unauthorized / forbidden / internal / sql_error。') +
+
+      '<section class="section"><div class="section-head"><h2>列表参数的真实语义</h2></div>' +
+      kv('next', '是最后一条的 id，直接当下一次请求的 after 用') +
+      kv('has_more', '是否还有下一段；false 时 next 不返回') +
+      kv('policy_requires_sql', '带行/列策略的 Key 调 REST 列表端点会 403，必须走 SQL') +
+      '</section>';
+  };
+
+  // ---------- 凭据面板 ----------
+
+  function renderCred() {
+    var el = document.getElementById('cred-state');
+    if (!el) return;
+    if (!state.token) { el.innerHTML = dot('idle', '未配置凭据'); return; }
+    if (state.me) {
+      el.innerHTML = dot('ok', (state.me.owner || state.me.name || '已连接') + ' · ' + (state.me.scope || ''));
+    } else {
+      el.innerHTML = dot('ok', '已配置凭据');
+    }
+  }
+
+  function openCred() {
+    var d = document.getElementById('cred-dlg');
+    document.getElementById('login-user').value = state.user || '';
+    document.getElementById('token-input').value = state.token || '';
+    if (d.showModal) d.showModal(); else d.setAttribute('open', '');
+  }
+
+  function loadMe() {
+    if (!state.token) return;
+    api('/v2/auth/me').then(function (me) {
+      state.me = me;
+      renderCred();
+    }).catch(function () {
+      state.me = null;
+      var el = document.getElementById('cred-state');
+      if (el) el.innerHTML = dot('err', '凭据无效或已过期');
+    });
+  }
+
+  bind('btn-cred', 'click', openCred);
+
+  bind('login-go', 'click', async function () {
+    var user = val('login-user'), pass = document.getElementById('login-pass').value;
+    try {
+      var r = await api('/v2/auth/login', { method: 'POST', body: { username: user, password: pass } });
+      state.token = r.key;
+      state.user = r.username;
+      localStorage.setItem(TOKEN_KEY, state.token);
+      localStorage.setItem(USER_KEY, state.user);
+      document.getElementById('login-pass').value = '';
+      document.getElementById('cred-dlg').close();
+      toast(r.must_change ? '一次性密码：先去「账户」改密' : '已登录 ' + r.username, 'ok');
+      loadMe();
+      route();
+    } catch (e) { toast(e.message, 'error'); }
+  });
+
+  bind('login-out', 'click', async function () {
+    try { if (state.token) await api('/v2/auth/logout', { method: 'POST' }); } catch (e) { /* 过期也算登出 */ }
+    state.token = ''; state.user = ''; state.me = null;
+    localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(USER_KEY);
+    document.getElementById('cred-dlg').close();
+    renderCred();
+    toast('已退出', 'ok');
+    route();
+  });
+
+  bind('token-save', 'click', function () {
+    state.token = val('token-input');
+    localStorage.setItem(TOKEN_KEY, state.token);
+    document.getElementById('cred-dlg').close();
+    renderCred();
+    loadMe();
+    route();
+  });
+
+  bind('token-clear', 'click', function () {
+    state.token = ''; state.user = ''; state.me = null;
+    localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(USER_KEY);
+    document.getElementById('cred-dlg').close();
+    renderCred();
+    route();
+  });
+
+  // ---------- 主题 ----------
+
+  function applyTheme(t) {
+    document.documentElement.setAttribute('data-theme', t === 'dark' ? 'dark' : 'light');
+    localStorage.setItem(THEME_KEY, t);
+    var b = document.getElementById('btn-theme');
+    if (b) b.textContent = t === 'dark' ? '亮色' : '暗色';
+  }
+
+  bind('btn-theme', 'click', function () {
+    applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
+  });
+
+  // ---------- 路由 ----------
+
+  function route() {
+    var key = currentPath();
+    var nav = navOf(key);
+    $all('#nav a').forEach(function (a) {
+      a.classList.toggle('active', a.getAttribute('data-group') === nav.group.g);
+    });
+    var subLabel = '';
+    if (nav.group.subs) {
+      nav.group.subs.forEach(function (x) { if (x[0] === nav.sub) subLabel = x[1]; });
+    }
+    var where = document.getElementById('where');
+    where.innerHTML = esc(nav.group.label) + (subLabel && nav.group.subs.length > 1 ? ' / <b>' + esc(subLabel) + '</b>' : '');
+    document.title = 'LIDB · ' + (META[key] ? META[key].title : '管理台');
+    shell(key);
+    if (!views[key]) { $('#view-body').innerHTML = '<p class="empty">没有这个页面。</p>'; return; }
+    Promise.resolve(views[key]()).catch(function (e) {
       notice(e.message || String(e), 'error');
     });
   }
 
-  renderAuthBar();
-  // 有凭据时补一次身份回显：登录态的 token 过期了也能立刻看出来，而不是等某个请求 401。
-  if (state.token) {
-    api('/v2/auth/me').then(function (me) {
-      var el = document.getElementById('auth-state');
-      if (!el) return;
-      el.textContent = '当前：' + (me.owner ? me.owner : me.name) + '（' + me.scope + '）' +
-        (me.expires_in ? ' · 剩 ' + Math.max(0, Math.round(me.expires_in / 60)) + ' 分' : '');
-    }).catch(function () {
-      var el = document.getElementById('auth-state');
-      if (el) el.textContent = '凭据无效或已过期';
-    });
-  }
+  // 侧栏版本徽标：/v2/health 不带版本号，这里只显示能确认的事实，不猜版本
+  fetch('/v2/health').then(function (r) { return r.json(); }).then(function (h) {
+    var el = document.getElementById('brand-ver');
+    if (el && h && h.ts != null) el.textContent = 'ts ' + h.ts;
+  }).catch(function () {
+    var el = document.getElementById('brand-ver');
+    if (el) el.textContent = '未连接';
+  });
+
+  applyTheme(localStorage.getItem(THEME_KEY) || 'light');
+  renderCred();
+  loadMe();
   window.addEventListener('hashchange', route);
   route();
 })();
