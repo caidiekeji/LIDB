@@ -203,26 +203,34 @@
 
   // ---------- 导航与元信息 ----------
 
+  // 图标：Feather（MIT，见 assets/icons.svg 头注释）。外部 sprite + <use>，
+  // CSP default-src 'self' 允许同源引用；不写内联 style，尺寸走 .ic 类。
+  function ic(name, cls) {
+    return '<svg class="ic' + (cls ? ' ' + cls : '') + '" aria-hidden="true"><use href="assets/icons.svg#i-' + name + '"></use></svg>';
+  }
+
   var NAV = [
     { g: 'overview', label: '概览', subs: [['overview', '运行状态']] },
-    { g: 'sql', label: 'SQL', subs: [['query', '查询台'], ['tables', '表结构']] },
-    { g: 'data', label: '数据', subs: [['records', '文档'], ['vectors', '向量']] },
+    { g: 'sql', label: 'SQL 与表', subs: [['query', '查询台'], ['tables', '表结构'], ['designer', '表设计器']] },
+    { g: 'data', label: '数据', subs: [['records', '记录'], ['vectors', '向量']] },
     { g: 'security', label: '安全', subs: [['keys', 'API 密钥'], ['users', '账户']] },
-    { g: 'ops', label: '运维', subs: [['backup', '备份快照'], ['repl', '复制'], ['audit', '审计'], ['metrics', '指标'], ['api', '接口']] }
+    { g: 'ops', label: '运维', subs: [['backup', '备份与恢复'], ['repl', '复制与高可用'], ['audit', '审计'], ['metrics', '指标'], ['server', '服务与集群'], ['api', '接口']] }
   ];
 
   var META = {
     'overview': { title: '运行状态', sub: '引擎、缓存、请求与集合概况；顶部状态取自 <code>/v2/ready</code>，就绪探针失败会直接显示原因。' },
     'sql/query': { title: 'SQL 查询台', sub: '走 <code>POST /v2/sql</code>；事务要带会话名，<code>BEGIN</code> / <code>COMMIT</code> 才会跨请求有效。' },
     'sql/tables': { title: '表结构', sub: '表清单来自 <code>SHOW TABLES</code>，结构来自 <code>DESCRIBE</code>；DDL 与索引维护都在服务端执行。' },
-    'data/records': { title: '文档', sub: 'SQL 表走 SQL（列视图、约束与索引都由引擎维护）；没有 schema 的 REST 表走 <code>/v2/tables</code>。' },
+    'sql/designer': { title: '表设计器', sub: '把建表、加列、删列、改列名、改表名、建索引做成表单；右边实时给出将要执行的 DDL，执行前可逐字核对。' },
+    'data/records': { title: '记录', sub: 'SQL 表按列读写（列、约束与索引都由引擎维护），没有 schema 的 REST 表按 JSON 文档读写。' },
     'data/vectors': { title: '向量', sub: '集合、写入与 HNSW 近邻检索；度量支持 cosine 与 l2。' },
     'security/keys': { title: 'API 密钥', sub: '库内只存 SHA-256 摘要，明文只在签发时出现一次。作用域 read &lt; write &lt; admin。' },
     'security/users': { title: '账户', sub: '账户是「人」的凭据；API Key 是「机器」的凭据。改密会作废该账户全部会话。' },
-    'ops/backup': { title: '备份快照', sub: '调 <code>POST /v2/admin/snapshot</code> 出在线快照；写入服务端 <code>-backup-root</code> 下，同名不覆盖。' },
-    'ops/repl': { title: '复制与仲裁', sub: '主库侧看各从库追到哪个 ts、半同步需要几个确认；端点用复制令牌，不是业务 Key。' },
+    'ops/backup': { title: '备份与恢复', sub: '列表、校验、恢复三条链路都走服务端自己读磁盘：<code>/v2/admin/snapshots</code> 列表，<code>snapshot/verify</code> 真还原一遍，<code>restore</code> 产出可控切换的新目录。' },
+    'ops/repl': { title: '复制与高可用', sub: '上半是实例自己的 HA 状态（<code>/v2/ha/status</code>：租约、仲裁、哨兵），下半是各从库追到哪个 ts（<code>/v2/repl/status</code>，认复制令牌）。' },
     'ops/audit': { title: '审计', sub: '链式审计：<code>verify</code> 校验链自洽，<code>anchor</code> 校验链没被整条重算。' },
     'ops/metrics': { title: '指标', sub: 'Prometheus 文本格式，<code>GET /v2/metrics</code>；默认需要 read 权限的 Key。' },
+    'ops/server': { title: '服务与集群', sub: '实例参数、能力开关与主/从/仲裁拓扑。<code>9712</code> 就是唯一的数据端口（类比 MySQL 的 3306），控制台只是同端口下的静态目录。' },
     'ops/api': { title: '接口', sub: '全部端点都在 <code>/v2</code> 前缀下，鉴权头 <code>Authorization: Bearer &lt;key&gt;</code>。' }
   };
 
@@ -262,7 +270,8 @@
   }
 
   function shell(key) {
-    var meta = META[key];
+    // META 漏一条会让整页空白且没有提示，兜底成「未登记」，缺的是文案不是功能
+    var meta = META[key] || { title: key, sub: '这个页面还没登记标题与说明。' };
     var nav = navOf(key);
     content.innerHTML =
       '<div class="page-head"><div><h1 class="page-title">' + esc(meta.title) + '</h1>' +
@@ -578,6 +587,331 @@
 
   // ---------- 文档 ----------
 
+  // ---------- 表设计器 ----------
+  //
+  // 只拼本引擎真支持的 DDL（internal/sqlcore 解析器为准）：
+  //   CREATE TABLE t (col TYPE [PRIMARY KEY|NOT NULL|DEFAULT x], ...)
+  //   ALTER TABLE t ADD COLUMN c TYPE [DEFAULT x] [NOT NULL]
+  //   ALTER TABLE t RENAME COLUMN a TO b / DROP COLUMN c / RENAME TO t2
+  //   CREATE INDEX name ON t (c1, c2)
+  // 不支持的类型/动作一律不放进下拉框，免得生成本地解析不了的语句。
+
+  var DESIGN_TYPES = ['TEXT', 'INT', 'BIGINT', 'DOUBLE', 'BOOLEAN', 'JSON', 'TIMESTAMP', 'DATE', 'NUMERIC'];
+
+  var dsn = {
+    rows: [{ name: 'id', type: 'TEXT', pk: true, nn: false, def: '' },
+      { name: 'created_at', type: 'BIGINT', pk: false, nn: false, def: '' }],
+    table: '',
+    op: 'add',
+    cols: [],
+    sel: ''
+  };
+
+  // 标识符白名单：DDL 是拼字符串执行的，列名/表名不校验就等于开了注入
+  function dsnId(s) { return /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(String(s || '').trim()) ? String(s).trim() : ''; }
+
+  function dsnDefault(v) {
+    var s = String(v == null ? '' : v).trim();
+    if (!s) return '';
+    return ' DEFAULT ' + s;
+  }
+
+  function dsnCreateSQL() {
+    var seen = {}, parts = [];
+    dsn.rows.forEach(function (r) {
+      var n = dsnId(r.name);
+      if (!n || seen[n]) return;
+      seen[n] = 1;
+      var one = n + ' ' + r.type;
+      if (r.pk) one += ' PRIMARY KEY';
+      else if (r.nn) one += ' NOT NULL';
+      one += dsnDefault(r.def);
+      parts.push(one);
+    });
+    var t = dsnId(dsn.table);
+    if (!t || !parts.length) return '';
+    return 'CREATE TABLE ' + t + ' (\n  ' + parts.join(',\n  ') + '\n)';
+  }
+
+  views['sql/designer'] = async function () {
+    var body = $('#view-body');
+    body.innerHTML =
+      '<section class="section"><div class="section-head"><h2>' + ic('plus') + '新建表</h2>' +
+      '<p>一行一列，主键列自动 NOT NULL。默认值原样拼进 DDL：字符串自己带单引号（<code>\'x\'</code>），数字直接写。</p></div>' +
+      '<div class="bar"><div class="f"><label for="d-name">表名</label>' +
+      '<input id="d-name" class="mono w180" placeholder="tickets" autocomplete="off"></div>' +
+      '<button class="ghost" id="d-add">' + ic('plus') + '加一列</button>' +
+      '<button class="ghost" id="d-reset">' + ic('refresh') + '重置</button></div>' +
+      '<div class="colrow dsn-head"><span>列名</span><span>类型</span><span>主键</span><span>非空</span><span>默认值</span><span></span></div>' +
+      '<div id="d-rows"></div>' +
+      '<div class="dsn-preview"><div class="sub-head">将要执行的 DDL</div><pre class="mono" id="d-sql"></pre></div>' +
+      '<div class="row mt-16"><button id="d-run">' + ic('play') + '执行建表</button>' +
+      '<span class="muted" id="d-info"></span></div>' +
+      '<div id="d-out" class="mt-16"></div></section>' +
+
+      '<section class="section"><div class="section-head"><h2>' + ic('sliders') + '改现有表</h2>' +
+      '<p>加列 / 删列 / 改列名 / 建索引 / 改表名。主键列不允许删；给非空表加 NOT NULL 列必须同时给默认值，引擎会拒。</p></div>' +
+      '<div class="bar">' +
+      '<div class="f"><label for="d-t">表</label><select id="d-t" class="mono w180"></select></div>' +
+      '<div class="f"><label for="d-op">操作</label><select id="d-op">' +
+      '<option value="add">加列</option><option value="drop">删列</option>' +
+      '<option value="rename">改列名</option><option value="index">建索引</option>' +
+      '<option value="rtable">改表名</option></select></div>' +
+      '<button class="ghost" id="d-reload">' + ic('refresh') + '刷新结构</button></div>' +
+      '<div id="d-cols" class="mt-16"></div>' +
+      '<div class="bar mt-16" id="d-params"></div>' +
+      '<div class="dsn-preview"><div class="sub-head">将要执行的 DDL</div><pre class="mono" id="d-asql"></pre></div>' +
+      '<div class="row mt-16"><button id="d-arun">' + ic('play') + '执行</button>' +
+      '<span class="muted" id="d-ainfo"></span></div>' +
+      '<div id="d-aout" class="mt-16"></div></section>' +
+
+      '<section class="section"><div class="section-head"><h2>' + ic('alert-triangle') + '危险区</h2>' +
+      '<p>删表会连记录、索引一起消失，不可回滚（审计记 action=ddl）。真要做可回滚，先去<a href="#/ops/backup">备份与恢复</a>出一份快照。</p></div>' +
+      '<div class="bar"><div class="f"><label for="d-dt">照抄表名确认</label>' +
+      '<input id="d-dt" class="mono w180" placeholder="和左边选中表一致" autocomplete="off"></div>' +
+      '<button class="danger" id="d-drop">' + ic('trash') + '删除表</button></div></section>';
+
+    // 引擎的危险操作守卫会拦 delete-all / drop-table / drop-column。
+    // 那是设计好的二次确认，不是失败：确认后用 X-LIDB-Danger 头重发一次。
+    async function runDDL(q, dangerTable) {
+      try {
+        return await sqlExec(q);
+      } catch (e) {
+        var code = e.data && e.data.error && e.data.error.code;
+        if (code !== 'guard_blocked') throw e;
+        if (!window.confirm('危险操作守卫拦下了这条语句：\n' + e.message + '\n\n确认执行？会带 X-LIDB-Danger 头重发一次。')) throw e;
+        return api('/v2/sql', { method: 'POST', body: { sql: q }, headers: { 'X-LIDB-Danger': dangerTable } });
+      }
+    }
+
+    // ---- 建表区 ----
+    function drawRows() {
+      var host = $('#d-rows');
+      host.innerHTML = dsn.rows.map(function (r, i) {
+        return '<div class="colrow dsn-row">' +
+          '<input class="mono" data-i="' + i + '" data-f="name" value="' + esc(r.name) + '" placeholder="列名" autocomplete="off">' +
+          '<select data-i="' + i + '" data-f="type">' + DESIGN_TYPES.map(function (t) {
+            return '<option value="' + t + '"' + (t === r.type ? ' selected' : '') + '>' + t + '</option>';
+          }).join('') + '</select>' +
+          '<label class="chk"><input type="checkbox" data-i="' + i + '" data-f="pk"' + (r.pk ? ' checked' : '') + '>主键</label>' +
+          '<label class="chk"><input type="checkbox" data-i="' + i + '" data-f="nn"' + (r.nn ? ' checked' : '') + '>非空</label>' +
+          '<input class="mono" data-i="' + i + '" data-f="def" value="' + esc(r.def) + '" placeholder="默认值" autocomplete="off">' +
+          '<button class="rowbtn" data-del="' + i + '" title="删掉这一列">' + ic('close') + '</button>' +
+          '</div>';
+      }).join('');
+      syncSql();
+    }
+
+    function syncSql() {
+      var q = dsnCreateSQL();
+      $('#d-sql').textContent = q || '—— 填表名和至少一个合法列名（字母或下划线开头）——';
+      var pkN = dsn.rows.filter(function (r) { return r.pk && dsnId(r.name); }).length;
+      $('#d-info').textContent = pkN > 1 ? '只能有一个主键列' : '';
+    }
+
+    $('#d-rows').addEventListener('input', function (ev) {
+      var t = ev.target, i = +t.getAttribute('data-i'), f = t.getAttribute('data-f');
+      if (isNaN(i) || !f || !dsn.rows[i]) return;
+      dsn.rows[i][f] = (f === 'pk' || f === 'nn') ? t.checked : t.value;
+      if (f === 'pk' && t.checked) {           // 主键单选：勾一个，其余取消
+        dsn.rows.forEach(function (r, j) { if (j !== i) r.pk = false; });
+        drawRows();
+        return;
+      }
+      syncSql();
+    });
+    $('#d-rows').addEventListener('change', function (ev) {
+      if (ev.target.tagName === 'SELECT') ev.target.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    $('#d-rows').addEventListener('click', function (ev) {
+      var b = ev.target.closest ? ev.target.closest('[data-del]') : null;
+      if (!b) return;
+      var i = +b.getAttribute('data-del');
+      if (dsn.rows.length <= 1) { toast('至少留一列', 'error'); return; }
+      dsn.rows.splice(i, 1);
+      drawRows();
+    });
+
+    bind('d-name', 'input', function () { dsn.table = $('#d-name').value; syncSql(); });
+    bind('d-add', 'click', function () { dsn.rows.push({ name: '', type: 'TEXT', pk: false, nn: false, def: '' }); drawRows(); });
+    bind('d-reset', 'click', function () {
+      dsn.rows = [{ name: 'id', type: 'TEXT', pk: true, nn: false, def: '' }];
+      dsn.table = ''; $('#d-name').value = ''; drawRows();
+    });
+    bind('d-run', 'click', async function () {
+      var q = dsnCreateSQL();
+      if (!q) { notice('DDL 还不完整：表名或列名不合法', 'error'); return; }
+      if (dsn.rows.filter(function (r) { return r.pk; }).length > 1) { notice('只能有一个主键列', 'error'); return; }
+      try {
+        var t0 = performance.now();
+        var r = await runDDL(q, dsn.table);
+        var ms = Math.round(performance.now() - t0);
+        $('#d-out').innerHTML = '<div class="notice ok">建表完成 · ' + ms + ' ms</div>' + renderResult(r);
+        toast('表 ' + dsn.table + ' 已创建', 'ok');
+        notice('');
+        tableCache.schema = {};
+        loadTables();
+      } catch (e) {
+        $('#d-out').innerHTML = '';
+        notice(e.message, 'error');
+      }
+    });
+
+    // ---- 改表区 ----
+    function colsTable() {
+      if (!dsn.cols.length) return '<p class="empty">这张表还没有列。</p>';
+      return table(['列', '类型', '主键', '索引', '约束'], dsn.cols.map(function (c) {
+        return '<tr><td class="mono">' + esc(c.column) + '</td><td class="mono">' + esc(c.type) + '</td>' +
+          '<td>' + (c.key === 'PRI' ? pill('PRI', 'info') : '') + '</td>' +
+          '<td class="mono">' + esc(c.index || '') + '</td>' +
+          '<td class="mono">' + esc(c.constraints || '') + '</td></tr>';
+      }));
+    }
+
+    function drawParams() {
+      var op = dsn.op, host = $('#d-params');
+      var colOpts = dsn.cols.map(function (c) {
+        return '<option value="' + esc(c.column) + '">' + esc(c.column) + '</option>';
+      }).join('');
+      if (op === 'add') {
+        host.innerHTML =
+          '<div class="f"><label for="d-cn">列名</label><input id="d-cn" class="mono w150" autocomplete="off"></div>' +
+          '<div class="f"><label for="d-ct">类型</label><select id="d-ct" class="mono w130">' +
+          DESIGN_TYPES.map(function (t) { return '<option value="' + t + '"' + (t === 'TEXT' ? ' selected' : '') + '>' + t + '</option>'; }).join('') + '</select></div>' +
+          '<div class="f"><label for="d-cd">默认值</label><input id="d-cd" class="mono w130" placeholder="可空" autocomplete="off"></div>' +
+          '<label class="chk"><input type="checkbox" id="d-cnn">非空</label>';
+      } else if (op === 'drop') {
+        host.innerHTML = '<div class="f"><label for="d-dc">删掉哪列</label><select id="d-dc" class="mono w180">' + colOpts + '</select></div>';
+      } else if (op === 'rename') {
+        host.innerHTML = '<div class="f"><label for="d-rc">原列名</label><select id="d-rc" class="mono w180">' + colOpts + '</select></div>' +
+          '<div class="f"><label for="d-rn">新列名</label><input id="d-rn" class="mono w150" autocomplete="off"></div>';
+      } else if (op === 'index') {
+        host.innerHTML = '<div class="f"><label for="d-in">索引名</label><input id="d-in" class="mono w150" placeholder="留空自动命名" autocomplete="off"></div>' +
+          '<div class="f"><label for="d-ic">列（逗号分隔）</label><input id="d-ic" class="mono w220" placeholder="a,b" autocomplete="off"></div>';
+      } else {
+        host.innerHTML = '<div class="f"><label for="d-tn">新表名</label><input id="d-tn" class="mono w180" autocomplete="off"></div>';
+      }
+      host.oninput = syncASql;
+      host.onchange = syncASql;
+      syncASql();
+    }
+
+    function alterSQL() {
+      var t = dsnId(dsn.sel), op = dsn.op;
+      if (!t) return '';
+      var g = function (id) { var el = document.getElementById(id); return el ? el.value.trim() : ''; };
+      if (op === 'add') {
+        var c = dsnId(g('d-cn'));
+        if (!c) return '';
+        return 'ALTER TABLE ' + t + ' ADD COLUMN ' + c + ' ' + g('d-ct') +
+          dsnDefault(g('d-cd')) + (document.getElementById('d-cnn').checked ? ' NOT NULL' : '');
+      }
+      if (op === 'drop') {
+        var dc = dsnId(g('d-dc'));
+        return dc ? 'ALTER TABLE ' + t + ' DROP COLUMN ' + dc : '';
+      }
+      if (op === 'rename') {
+        var rc = dsnId(g('d-rc')), rn = dsnId(g('d-rn'));
+        return rc && rn ? 'ALTER TABLE ' + t + ' RENAME COLUMN ' + rc + ' TO ' + rn : '';
+      }
+      if (op === 'index') {
+        var cols = g('d-ic').split(',').map(dsnId).filter(Boolean);
+        if (!cols.length) return '';
+        var name = dsnId(g('d-in'));
+        return 'CREATE INDEX ' + (name ? name + ' ' : '') + 'ON ' + t + ' (' + cols.join(', ') + ')';
+      }
+      var tn = dsnId(g('d-tn'));
+      return tn ? 'ALTER TABLE ' + t + ' RENAME TO ' + tn : '';
+    }
+
+    function syncASql() {
+      var q = alterSQL();
+      $('#d-asql').textContent = q || '—— 填完参数这里会给出完整语句 ——';
+    }
+
+    function fillTableSelect() {
+      return sqlExec('SHOW TABLES').then(function (r) {
+        var names = (r.rows || []).map(function (x) { return x[0]; });
+        var sel = $('#d-t');
+        sel.innerHTML = names.map(function (n) {
+          return '<option value="' + esc(n) + '"' + (n === (dsn.sel || tableState.name) ? ' selected' : '') + '>' + esc(n) + '</option>';
+        }).join('');
+        if (!names.length) { $('#d-cols').innerHTML = '<p class="empty">还没有表，先用上面「新建表」建一张。</p>'; return; }
+        dsn.sel = sel.value;
+        return loadCols();
+      });
+    }
+
+    function loadCols() {
+      if (!dsn.sel) return Promise.resolve();
+      return sqlExec('DESCRIBE ' + dsn.sel).then(function (d) {
+        var cols = d.columns || [];
+        dsn.cols = (d.rows || []).map(function (r) {
+          var o = {};
+          cols.forEach(function (c, i) { o[c] = r[i]; });
+          return o;
+        });
+        $('#d-cols').innerHTML = '<div class="sub-head">' + esc(dsn.sel) + ' · ' + dsn.cols.length + ' 列</div>' + colsTable();
+        drawParams();
+      }).catch(function (e) {
+        $('#d-cols').innerHTML = '<div class="notice error">' + esc(e.message) + '</div>';
+      });
+    }
+
+    $('#d-t').onchange = function () { dsn.sel = $('#d-t').value; loadCols(); };
+    $('#d-op').onchange = function () { dsn.op = $('#d-op').value; drawParams(); };
+    bind('d-reload', 'click', function () { loadCols(); toast('结构已刷新', 'ok'); });
+
+    bind('d-arun', 'click', async function () {
+      var q = alterSQL();
+      if (!q) { notice('参数不全：表名或列名不合法', 'error'); return; }
+      if (dsn.op === 'drop' && !window.confirm('删列会丢掉该列所有值，执行 ' + q + '？')) return;
+      try {
+        var t0 = performance.now();
+        var r = await runDDL(q, dsn.sel);
+        var ms = Math.round(performance.now() - t0);
+        $('#d-aout').innerHTML = '<div class="notice ok">已执行 · ' + ms + ' ms</div>' +
+          '<pre class="mono">' + esc(q) + '</pre>' + renderResult(r);
+        toast('改表完成', 'ok');
+        notice('');
+        tableCache.schema = {};
+        if (dsn.op === 'rtable') { dsn.sel = dsnId($('#d-tn').value); }
+        await fillTableSelect();
+      } catch (e) {
+        $('#d-aout').innerHTML = '';
+        notice(e.message, 'error');
+      }
+    });
+
+    bind('d-drop', 'click', async function () {
+      var want = dsnId($('#d-dt').value);
+      if (!want) { notice('先照抄表名再点删除', 'error'); return; }
+      try {
+        await runDDL('DROP TABLE ' + want, want);
+        toast('表 ' + want + ' 已删除', 'ok');
+        tableCache.schema = {};
+        $('#d-dt').value = '';
+        dsn.sel = '';
+        await fillTableSelect();
+      } catch (e) { notice(e.message, 'error'); }
+    });
+
+    function loadTables() { return fillTableSelect(); }
+
+    $('#d-name').value = dsn.table;
+    drawRows();
+    drawParams();
+    await fillTableSelect();
+    // 浏览器的表单恢复会在脚本跑完之后把上次输入塞回来：以输入框为准再同步一次，
+    // 否则会出现「框里写着表名、DDL 却说没填」这种自相矛盾的界面
+    setTimeout(function () {
+      var el = $('#d-name');
+      if (!el) return;
+      var v = el.value.trim();
+      if (v !== dsn.table) { dsn.table = v; syncSql(); }
+    }, 150);
+  };
+
   // ---------- 文档 ----------
   //
   // 两条路径必须分开，因为存储语义不同：
@@ -631,17 +965,20 @@
       '<div id="r-out" class="mt-16"><p class="empty">选一张表后查询。</p></div>' +
       '</section>' +
 
-      '<section class="section"><div class="section-head"><h2>写入 / 新增</h2>' +
-      '<p id="w-hint">SQL 表按列写（JSON 的键就是列名，主键缺省取 id 输入框）；REST 表整条覆盖写。</p></div>' +
+      '<section class="section"><div class="section-head"><h2>' + ic('edit') + '写入 / 编辑</h2>' +
+      '<p id="w-hint">SQL 表按列填：主键已存在就是 UPDATE，否则 INSERT。REST 表没有 schema，用下面「高级：整条 JSON」。</p></div>' +
       '<div class="bar">' +
       '<div class="f"><label for="w-table">表</label><input id="w-table" class="mono w170"></div>' +
       '<div class="f"><label for="w-id">主键 / id</label><input id="w-id" class="mono w170" placeholder="o013"></div>' +
       '<div class="f"><label for="w-ttl">TTL 秒（仅 REST）</label><input id="w-ttl" class="w96" placeholder="可选"></div>' +
-      '<button id="w-put">写入</button>' +
-      '<button class="danger" id="w-del">删除该条</button>' +
+      '<button class="ghost" id="w-form">' + ic('grid') + '按列填</button>' +
+      '<button id="w-put">' + ic('save') + '保存</button>' +
+      '<button class="danger" id="w-del">' + ic('trash') + '删除该条</button>' +
       '</div>' +
-      '<div class="field mt-16"><label for="w-doc">文档 JSON</label>' +
-      '<textarea id="w-doc" class="mono" rows="5">{"title":"hello","tag":"rag"}</textarea></div>' +
+      '<div id="w-fields" class="wform mt-16"><p class="empty">选一张表，这里会按它的列生成表单。</p></div>' +
+      '<details class="mt-16"><summary class="muted">高级：整条 JSON</summary>' +
+      '<div class="field mt-8"><textarea id="w-doc" class="mono" rows="5">{"title":"hello","tag":"rag"}</textarea></div>' +
+      '</details>' +
       '<div id="w-out"></div></section>' +
 
       '<section class="section"><div class="section-head"><h2>单条</h2>' +
@@ -649,6 +986,96 @@
       '<div id="r-detail"><p class="empty">还没有选中记录。</p></div></section>';
 
     var lastCursor = '';
+
+    // 列定义缓存：DESCRIBE 的 type 是引擎规范化后的名字（text/int/decimal/bool/json…）
+    var colCache = {};
+    var wFormTable = '';
+    async function describeCols(name) {
+      if (colCache[name]) return colCache[name];
+      var d = await sqlExec('DESCRIBE ' + name);
+      var cs = d.columns || [];
+      var rows = (d.rows || []).map(function (r) {
+        var o = {};
+        cs.forEach(function (c, i) { o[c] = r[i]; });
+        return o;
+      });
+      colCache[name] = rows;
+      return rows;
+    }
+
+    // 表单输入 → 引擎类型；转不成就在 errs 里说清楚是哪一列，不静默塞字符串
+    function coerce(col, t, raw) {
+      var k = String(t || '').toLowerCase();
+      if (/^(int|bigint|smallint|serial)$/.test(k)) {
+        if (!/^-?\d+$/.test(raw)) throw new Error(col + ' 要整数');
+        return Number(raw);
+      }
+      if (/^(double|real|float|decimal|numeric|money)$/.test(k)) {
+        if (!/^-?\d+(\.\d+)?([eE][-+]?\d+)?$/.test(raw)) throw new Error(col + ' 要数字');
+        return Number(raw);
+      }
+      if (/^(bool|boolean)$/.test(k)) return raw === 'true';
+      if (/^(json|jsonb)$/.test(k)) { try { return JSON.parse(raw); } catch (e) { return raw; } }
+      return raw;
+    }
+
+    function wField(c) {
+      var t = String(c.type || '').toLowerCase();
+      var need = String(c.constraints || '').indexOf('NN') >= 0 || c.key === 'PRI';
+      var attr = 'class="' + (t === 'json' || t === 'jsonb' ? 'mono' : 'mono') + '" data-col="' + esc(c.column) +
+        '" data-type="' + esc(t) + '"';
+      var label = '<label>' + esc(c.column) + ' <span class="muted">' + esc(c.type) + '</span>' +
+        (c.key === 'PRI' ? pill('PRI', 'info') : '') + (need ? pill('必填', 'warn') : '') + '</label>';
+      var body;
+      if (/^(bool|boolean)$/.test(t)) {
+        body = '<select ' + attr + '><option value="">—</option><option value="true">true</option><option value="false">false</option></select>';
+      } else if (/^(json|jsonb)$/.test(t)) {
+        body = '<textarea rows="2" ' + attr + ' placeholder="JSON"></textarea>';
+      } else {
+        body = '<input ' + attr + ' autocomplete="off" placeholder="' +
+          (need ? '必填' : '留空=NULL') + '">';
+      }
+      return '<div class="wfield" data-for="' + esc(c.column) + '">' + label + body + '</div>';
+    }
+
+    // preset: 已有记录（编辑时），把服务端值填回表单
+    async function renderWForm(name, preset) {
+      var host = $('#w-fields');
+      if (!host) return;
+      if (!name) { host.innerHTML = '<p class="empty">先选表。</p>'; return; }
+      if (!isSqlTable(name)) {
+        host.innerHTML = '<p class="muted">REST 表没有列定义，写入请用下面「高级：整条 JSON」。</p>';
+        return;
+      }
+      try {
+        var cols = await describeCols(name);
+        if (!cols.length) { host.innerHTML = '<p class="empty">这张表没有列。</p>'; return; }
+        wFormTable = name;
+        host.innerHTML = cols.map(wField).join('');
+        if (preset) {
+          cols.forEach(function (c) {
+            var el = host.querySelector('[data-col="' + c.column.replace(/"/g, '\\"') + '"]');
+            if (!el) return;
+            var v = preset[c.column];
+            if (v === null || v === undefined) return;
+            el.value = typeof v === 'object' ? JSON.stringify(v) : String(v);
+          });
+        }
+      } catch (e) {
+        host.innerHTML = '<div class="notice error">' + esc(e.message) + '</div>';
+      }
+    }
+
+    function formDoc() {
+      var doc = {}, errs = [];
+      $all('#w-fields [data-col]').forEach(function (el) {
+        var raw = el.value;
+        if (raw === '') return;
+        try { doc[el.getAttribute('data-col')] = coerce(el.getAttribute('data-col'), el.getAttribute('data-type'), raw); }
+        catch (e) { errs.push(e.message); }
+      });
+      return { doc: doc, errs: errs };
+    }
 
     async function fillTables() {
       try {
@@ -705,19 +1132,21 @@
           var id = b.getAttribute('data-edit');
           $('#w-table').value = name;
           $('#w-id').value = id;
+          var obj = {};
           try {
             if (isSql) {
               var r = await sqlExec('SELECT * FROM ' + name + ' WHERE ' + pk + ' = ' + sqlLit(id) + ' LIMIT 1');
               var row = (r.rows || [])[0] || [];
-              var obj = {};
               (r.columns || []).forEach(function (c, i) { obj[c] = row[i]; });
-              $('#w-doc').value = pretty(obj);
             } else {
               var rec = (after.records || []).filter(function (x) { return x.id === id; })[0];
-              $('#w-doc').value = pretty(rec ? rec.doc : {});
+              obj = rec ? rec.doc : {};
             }
+            $('#w-doc').value = pretty(obj);
+            await renderWForm(name, obj);
           } catch (e) { notice(e.message, 'error'); }
-          $('#w-doc').scrollIntoView({ block: 'center' });
+          var host = $('#w-fields');
+          (host && host.querySelector('[data-col]') ? host : $('#w-doc')).scrollIntoView({ block: 'center' });
         };
       });
       $all('#r-out [data-del]').forEach(function (b) {
@@ -742,6 +1171,7 @@
       var name = val('r-table');
       if (!name) { notice('先填表名', 'error'); return; }
       $('#w-table').value = name;
+      if (wFormTable !== name) renderWForm(name, null);
       var out = $('#r-out');
       out.innerHTML = '<p class="empty">读取中…</p>';
       var isSql = isSqlTable(name);
@@ -822,13 +1252,33 @@
 
     bind('r-go', 'click', function () { load(''); });
 
+    bind('w-form', 'click', function () {
+      var name = val('w-table') || val('r-table');
+      if (!name) { notice('先填表名', 'error'); return; }
+      renderWForm(name, null).then(function () { toast('表单已按列重建', 'ok'); });
+    });
+
+    bind('w-table', 'change', function () {
+      var name = val('w-table');
+      if (name && name !== wFormTable) renderWForm(name, null);
+    });
+
     bind('w-put', 'click', async function () {
       var name = val('w-table') || val('r-table');
       var id = val('w-id');
-      var doc;
-      try { doc = JSON.parse($('#w-doc').value); }
-      catch (e) { notice('文档不是合法 JSON', 'error'); return; }
       if (!name) { notice('填表名', 'error'); return; }
+      var doc;
+      var fieldHost = $('#w-fields');
+      var useForm = isSqlTable(name) && fieldHost && fieldHost.querySelector('[data-col]');
+      if (useForm) {
+        var fd = formDoc();
+        if (fd.errs.length) { notice(fd.errs.join('；'), 'error'); return; }
+        if (!Object.keys(fd.doc).length) { notice('表单还是空的，填至少一列', 'error'); return; }
+        doc = fd.doc;
+      } else {
+        try { doc = JSON.parse($('#w-doc').value); }
+        catch (e) { notice('文档不是合法 JSON', 'error'); return; }
+      }
       try {
         if (isSqlTable(name)) {
           var sc = await sqlSchema(name);
@@ -852,7 +1302,8 @@
             r = await sqlExec('INSERT INTO ' + name + ' (' + cols.join(', ') + ') VALUES (' + vals.join(', ') + ')');
             toast('已插入 ' + (r.affected || 1) + ' 行', 'ok');
           }
-          $('#w-out').innerHTML = '<pre class="mono">' + esc(pretty(r)) + '</pre>';
+          $('#w-out').innerHTML = '<p class="muted mono">' + esc(r.tag || '已执行') +
+            (r.affected != null ? ' · 影响 ' + r.affected + ' 行' : '') + '</p>';
         } else {
           if (!id) { notice('REST 表要填 id', 'error'); return; }
           var qs = new URLSearchParams();
@@ -886,6 +1337,7 @@
 
     await fillTables();
     if (val('r-table')) load('');
+    renderWForm(val('w-table'), null);
   };
 
   // ---------- 向量 ----------
@@ -1354,29 +1806,142 @@
     }
   };
 
-  // ---------- 备份快照 ----------
+  // ---------- 备份与恢复 ----------
+  //
+  // 三条链路都真在服务端跑：
+  //   GET  /v2/admin/snapshots      遍历 -backup-root，磁盘统计大小（不猜）
+  //   POST /v2/admin/snapshot/verify 还原到临时目录、真读一遍、删掉临时目录
+  //   POST /v2/admin/restore         还原到 -restore-root/<name>，产出切换命令
+  // 恢复不做就地覆盖：进程正打开自己的目录，就地写会把服务写坏。产出新目录 + 命令，
+  // 让「切过去」和「回退」都只是 mv 一次。
 
   views['ops/backup'] = function () {
     var body = $('#view-body');
     body.innerHTML =
-      '<section class="section"><div class="section-head"><h2>出一份快照</h2>' +
-      '<p>在线快照不阻塞写入；label 只允许字母数字与 <code>.</code> <code>_</code> <code>-</code>，同名目录存在时服务端拒绝覆盖。</p></div>' +
+      '<section class="section"><div class="section-head"><h2>' + ic('camera') + '出一份快照</h2>' +
+      '<p>在线快照不阻塞写入；label 只允许字母数字与 <code>.</code> <code>_</code> <code>-</code>，同名目录已存在时服务端拒绝覆盖。</p></div>' +
       '<div class="bar">' +
-      '<div class="f"><label for="b-label">label</label><input id="b-label" class="mono w220" placeholder="留空=UTC 时间戳"></div>' +
-      '<button id="b-run">创建快照</button>' +
+      '<div class="f"><label for="b-label">label</label><input id="b-label" class="mono w220" placeholder="留空=UTC 时间戳" autocomplete="off"></div>' +
+      '<button id="b-run">' + ic('camera') + '创建快照</button>' +
+      '<button class="ghost" id="b-refresh">' + ic('refresh') + '刷新列表</button>' +
       '</div>' +
       '<div id="b-out" class="mt-16"></div></section>' +
 
-      '<section class="section"><div class="section-head"><h2>恢复</h2>' +
-      '<p>恢复不在控制台做：它要求停止服务并指定加密密钥文件，做错了会把库写坏。</p></div>' +
-      '<pre class="mono">' + esc(
-        './lidbctl restore -from snapshots/snap-<label> -to /path/new-dir -enc-key-file ./enc.key\n' +
-        '# 校验：先 check 再 snapshot-verify，两步都过才算一份可用备份\n' +
-        './lidbctl check -dir snapshots/snap-<label> -enc-key-file ./enc.key\n' +
-        './lidbctl snapshot-verify -from snapshots/snap-<label> -enc-key-file ./enc.key'
-      ) + '</pre>' +
-      '<p class="muted">快照落在服务端 <code>-backup-root</code> 目录下；控制台拿不到目录列表，' +
-      '要看历史快照在服务器上 <code>ls</code> 该目录。</p></section>';
+      '<section class="section"><div class="section-head"><h2>' + ic('history') + '历史快照</h2>' +
+      '<p>列表由服务端遍历 <code>-backup-root</code> 得出，大小按磁盘实际文件统计。<code>valid</code> 只是快照清单自校验，' +
+      '要确认「这份备份真能读出来」必须跑一次校验。</p></div>' +
+      '<div id="b-list"><p class="empty pad12">读取中…</p></div>' +
+      '<div id="b-vout" class="mt-16"></div></section>' +
+
+      '<section class="section"><div class="section-head"><h2>' + ic('download') + '恢复</h2>' +
+      '<p>恢复把快照还原到 <strong>新目录</strong>，不动正在服务的目录，最后把切换与回退命令给你。' +
+      '整个过程只读旧目录，写失败会删掉半成品，不会留下半个库。</p></div>' +
+      '<div class="bar">' +
+      '<div class="f"><label for="b-rlabel">快照 label</label><input id="b-rlabel" class="mono w220" placeholder="选中行点「恢复」自动填" autocomplete="off"></div>' +
+      '<div class="f"><label for="b-rname">新目录名</label><input id="b-rname" class="mono w220" placeholder="restore-001" autocomplete="off"></div>' +
+      '<button id="b-restore">' + ic('download') + '执行恢复</button>' +
+      '</div>' +
+      '<p class="muted mt-8">目录建在服务端 <code>-restore-root</code> 下；同名存在返回 409，不覆盖既有数据。' +
+      '还原出来的库保留原加密属性，起服要带同一个 <code>-enc-key-file</code>。</p>' +
+      '<div id="b-rout" class="mt-16"></div></section>';
+
+    function statsRow(list, root) {
+      var total = 0, lastTs = 0;
+      list.forEach(function (x) {
+        total += x.bytes || 0;
+        var t = new Date(String(x.created_at || '')).getTime();
+        if (t > lastTs) lastTs = t;
+      });
+      return '<div class="runline">' +
+        '<div class="item"><span class="k">快照数</span><b>' + list.length + '</b></div>' +
+        '<div class="item"><span class="k">合计占用</span><b>' + fmtBytes(total) + '</b></div>' +
+        '<div class="item"><span class="k">最新</span><b>' + (lastTs ? esc(shortTime(lastTs)) : '—') + '</b></div>' +
+        '<div class="item"><span class="k">根目录</span><span class="mono muted">' + esc(root || '—') + '</span></div>' +
+        '</div>';
+    }
+
+    async function loadList() {
+      var host = $('#b-list');
+      host.innerHTML = '<p class="empty pad12">读取中…</p>';
+      $('#b-vout').innerHTML = '';
+      try {
+        var r = await api('/v2/admin/snapshots');
+        var list = r.snapshots || [];
+        if (!list.length) {
+          host.innerHTML = '<p class="empty pad12">还没有快照。上面创建第一份。</p>';
+          return;
+        }
+        var rows = list.map(function (x) {
+          return '<tr>' +
+            '<td class="mono nowrap">' + esc(x.label) + '</td>' +
+            '<td class="mono nowrap muted">' + esc(x.name) + '</td>' +
+            '<td class="nowrap">' + esc(shortTime(x.created_at)) + '</td>' +
+            '<td class="num">' + esc(x.shards) + '</td>' +
+            '<td class="num">' + fmtNum(x.files) + '</td>' +
+            '<td class="num">' + fmtBytes(x.bytes) + '</td>' +
+            '<td class="mono">' + esc((x.shard_ts || []).join(',')) + '</td>' +
+            '<td>' + (x.valid ? pill('清单完整', 'ok') : pill('清单异常', 'err')) + '</td>' +
+            '<td class="nowrap">' +
+            '<button class="rowbtn" data-verify="' + esc(x.label) + '">' + ic('check') + '校验</button> ' +
+            '<button class="rowbtn" data-restore="' + esc(x.label) + '">' + ic('download') + '恢复</button>' +
+            '</td></tr>';
+        });
+        host.innerHTML = statsRow(list, r.root) +
+          table(['label', '目录', '创建时间', { label: '分片', cls: 'num' }, { label: '文件', cls: 'num' },
+            { label: '大小', cls: 'num' }, '分片 ts', '状态', '操作'], rows, { stretch: 1 });
+
+        $all('#b-list [data-verify]').forEach(function (b) {
+          b.onclick = function () { verify(b.getAttribute('data-verify')); };
+        });
+        $all('#b-list [data-restore]').forEach(function (b) {
+          b.onclick = function () {
+            var label = b.getAttribute('data-restore');
+            $('#b-rlabel').value = label;
+            if (!$('#b-rname').value) {
+              var d = new Date(), p = function (n) { return n < 10 ? '0' + n : '' + n; };
+              $('#b-rname').value = 'restore-' + label.replace(/[^A-Za-z0-9_.-]/g, '') + '-' +
+                d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate());
+            }
+            $('#b-rlabel').scrollIntoView({ block: 'center' });
+            toast('已填入恢复表单，确认目录名后再执行', 'ok');
+          };
+        });
+      } catch (e) {
+        host.innerHTML = '<div class="notice error">' + esc(e.message) + '</div>' +
+          '<p class="muted">这个端点需要 admin 作用域的 Key，且服务端启动时要带 <code>-backup-root</code>。</p>';
+      }
+    }
+
+    async function verify(label) {
+      var out = $('#b-vout');
+      out.innerHTML = '<p class="empty">正在把 ' + esc(label) + ' 还原到临时目录并真读一遍…大库要几十秒。</p>';
+      var t0 = performance.now();
+      try {
+        var r = await api('/v2/admin/snapshot/verify', { method: 'POST', body: { label: label } });
+        var total = (r.tables || []).reduce(function (a, x) { return a + (x.records || 0); }, 0);
+        out.innerHTML =
+          '<div class="notice ok">' + esc(label) + ' 校验通过：' + (r.tables || []).length + ' 张表、' +
+          fmtNum(r.records != null ? r.records : total) + ' 条记录、' + fmtNum(r.elapsed_ms) + ' ms' +
+          (r.work_dir_removed ? '，临时目录已删除' : '') + '</div>' +
+          '<div class="runline">' +
+          '<div class="item"><span class="k">分片</span><b>' + esc(r.shards) + '</b></div>' +
+          '<div class="item"><span class="k">文件</span><b>' + fmtNum(r.files) + '</b></div>' +
+          '<div class="item"><span class="k">大小</span><b>' + fmtBytes(r.bytes) + '</b></div>' +
+          '<div class="item"><span class="k">分片 ts</span><b class="mono">' + esc((r.shard_ts || []).join(',')) + '</b></div>' +
+          '<div class="item"><span class="k">页面往返</span><b>' + Math.round(performance.now() - t0) + ' ms</b></div>' +
+          '</div>' +
+          table(['表', { label: '记录', cls: 'num' }], (r.tables || []).map(function (x) {
+            return '<tr><td class="mono">' + esc(x.table) + '</td><td class="num">' + fmtNum(x.records) + '</td></tr>';
+          }), { stretch: 0 });
+        out.scrollIntoView({ block: 'nearest' });
+        toast('校验通过', 'ok');
+        return r;
+      } catch (e) {
+        out.innerHTML = '<div class="notice error">校验失败：' + esc(e.message) + '</div>' +
+          '<p class="muted">校验失败说明这份快照现在读不出来，别拿它做恢复源；换上一份再试。</p>';
+        return null;
+      }
+    }
 
     bind('b-run', 'click', async function () {
       var label = val('b-label');
@@ -1385,21 +1950,61 @@
         var r = await api('/v2/admin/snapshot', { method: 'POST', body: label ? { label: label } : {} });
         var sn = r.snapshot || r;
         $('#b-out').innerHTML =
-          '<div class="notice ok">快照完成：' + esc(sn.dir || '') + '</div>' +
+          '<div class="notice ok">快照完成：' + esc(sn.dir || sn.name || '') + '</div>' +
           '<div class="stats">' +
           statCell('分片', fmtNum(sn.shards)) +
           statCell('文件', fmtNum(sn.files)) +
           statCell('大小', fmtBytes(sn.bytes)) +
           statCell('耗时', fmtNum(sn.elapsed_ms), 'ms') +
           '</div>' +
-          kv('目录', sn.dir, true) + kv('分片 ts', JSON.stringify(sn.shard_ts), true) +
-          kv('创建时间', shortTime(sn.created_at)) +
-          (sn.note ? kv('说明', sn.note) : '');
+          kv('目录', sn.dir, true) + kv('分片 ts', JSON.stringify(sn.shard_ts), true);
+        toast('快照已生成', 'ok');
+        $('#b-label').value = '';
+        loadList();
       } catch (e) {
         $('#b-out').innerHTML = '';
         notice(e.message, 'error');
       }
     });
+
+    bind('b-refresh', 'click', function () { loadList(); });
+
+    bind('b-restore', 'click', async function () {
+      var label = val('b-rlabel'), name = val('b-rname');
+      if (!label || !name) { notice('label 和新目录名都要填', 'error'); return; }
+      var btn = $('#b-restore');
+      btn.disabled = true;
+      var out = $('#b-rout');
+      out.innerHTML = '<p class="empty">恢复中…按快照大小几十秒到几分钟，别关页面。</p>';
+      try {
+        var r = await api('/v2/admin/restore', { method: 'POST', body: { label: label, name: name } });
+        var rs = r.restore || {};
+        var total = (rs.tables || []).reduce(function (a, x) { return a + (x.records || 0); }, 0);
+        out.innerHTML =
+          '<div class="notice ok">已还原：' + (rs.tables || []).length + ' 张表、' +
+          fmtNum(rs.records != null ? rs.records : total) + ' 条记录 · ' + fmtNum(rs.elapsed_ms) + ' ms</div>' +
+          kv('目标目录', rs.dir, true) +
+          kv('分片 ts', JSON.stringify(rs.shard_ts || []), true) +
+          '<div class="sub-head">切过去 / 回退，各一步</div>' +
+          '<ol class="steps">' + (r.next_steps || []).map(function (s) {
+            return '<li><code>' + esc(s) + '</code></li>';
+          }).join('') + '</ol>' +
+          table(['表', { label: '记录', cls: 'num' }], (rs.tables || []).map(function (x) {
+            return '<tr><td class="mono">' + esc(x.table) + '</td><td class="num">' + fmtNum(x.records) + '</td></tr>';
+          }), { stretch: 0 });
+        toast('恢复完成，按上面的步骤切换', 'ok');
+        loadList();
+      } catch (e) {
+        var hint = '';
+        if (e.status === 409) hint = '这个名字的目录已经存在，换一个名字（旧的没被动）。';
+        if (e.status === 404) hint = '服务端没配 -restore-root，或这个快照不在 -backup-root 里。';
+        out.innerHTML = '<div class="notice error">' + esc(e.message) + (hint ? ' — ' + esc(hint) : '') + '</div>';
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    loadList();
   };
 
   // ---------- 复制 ----------
@@ -1407,7 +2012,14 @@
   views['ops/repl'] = function () {
     var body = $('#view-body');
     body.innerHTML =
-      '<section class="section"><div class="section-head"><h2>复制状态</h2>' +
+      '<section class="section"><div class="section-head"><h2>' + ic('git-branch') + '本实例的高可用状态</h2>' +
+      '<p>来自 <code>GET /v2/ha/status</code>（admin）。<code>mode</code> 说明这台实例靠什么定主：' +
+      '<code>lease</code> 持租约可写 / <code>replica</code> 从库只读 / <code>election</code> 多主选举 / <code>standalone</code> 单机。</p></div>' +
+      '<div class="row"><button class="ghost sm" id="ha-refresh">' + ic('refresh') + '刷新</button>' +
+      '<span class="muted" id="ha-at"></span></div>' +
+      '<div id="ha-out" class="mt-16"><p class="empty">读取中…</p></div></section>' +
+
+      '<section class="section"><div class="section-head"><h2>' + ic('server') + '复制状态</h2>' +
       '<p>这个端点认 <code>X-Arc-Repl-Token</code>，不认业务 Key；令牌只存本标签页的 sessionStorage。</p></div>' +
       '<div class="bar">' +
       '<div class="f grow260"><label for="rp-token">复制令牌</label>' +
@@ -1424,6 +2036,49 @@
       '<div class="notice warn mt-16">写超时 ≠ 写失败：半同步超时返回错误时那条已经落盘，重试会写两次，要重试必须带 idem。</div></section>';
 
     $('#rp-token').value = state.replToken;
+
+    // HA 状态：mode 决定这台实例能不能写，租约剩余秒数是最该盯的数
+    var MODE_LABEL = { lease: '租约持有（可写）', replica: '从库（只读跟随）', election: '多主选举', standalone: '单机（无仲裁）' };
+    async function loadHA() {
+      var out = $('#ha-out');
+      try {
+        var h = await api('/v2/ha/status');
+        var mode = h.mode || '';
+        var rem = h.lease_remaining_secs;
+        var lost = !!h.lease_lost;
+        var leasePill;
+        if (lost) leasePill = pill('已丢失 · 拒写', 'err');
+        else if (rem == null) leasePill = pill('无租约', 'warn');
+        else leasePill = pill('剩 ' + rem + 's', rem <= 3 ? 'warn' : 'ok');
+        out.innerHTML =
+          '<div class="runline">' +
+          '<div class="item"><span class="k">模式</span><b>' + esc(MODE_LABEL[mode] || mode || '—') + '</b></div>' +
+          '<div class="item"><span class="k">租约</span>' + leasePill + '</div>' +
+          '<div class="item"><span class="k">租约有效期</span><b>' + (h.witness_ttl_secs ? h.witness_ttl_secs + 's' : '—') + '</b></div>' +
+          '<div class="item"><span class="k">仲裁</span><span class="mono">' + esc(h.witness || '未配置') + '</span></div>' +
+          '<div class="item"><span class="k">分片</span><b>' + esc(h.shards) + '</b></div>' +
+          '<div class="item"><span class="k">复制令牌</span>' + (h.replication_token ? pill('已启用', 'ok') : pill('未配置', 'warn')) + '</div>' +
+          '</div>' +
+          '<div class="kv-grid mt-16">' +
+          kv('监听地址', h.addr, true) + kv('数据目录', h.dir, true) +
+          kv('租约持有者', h.holder || '—', true) +
+          kv('租约到期', h.lease_expires ? shortTime(h.lease_expires) : '—') +
+          kv('上游主库', h.upstream || '—（本实例不跟随别人）', true) +
+          kv('复制 ID', h.replica_id || '—') +
+          kv('自动提升', h.auto_promote ? '开：滞后 ' + (h.promote_after_secs || 0) + 's 触发' : '关') +
+          '</div>' +
+          (lost ? '<div class="notice error mt-16">租约已丢：这台实例现在拒写。先确认仲裁进程活着（<code>lidbctl witness</code>），' +
+            '不要直接重启主库硬顶——那样会出现两个都能写的节点。</div>' : '');
+        $('#ha-at').textContent = '更新于 ' + shortTime(Date.now());
+      } catch (e) {
+        var hint = '';
+        if (e.status === 404) hint = '老版本没有这个端点，换 0.24.0 及以上的二进制。';
+        if (e.status === 403 || e.status === 401) hint = '需要 admin 作用域的 Key。';
+        out.innerHTML = '<div class="notice error">' + esc(e.message) + (hint ? ' — ' + esc(hint) : '') + '</div>';
+      }
+    }
+    bind('ha-refresh', 'click', loadHA);
+    loadHA();
 
     bind('rp-save', 'click', function () {
       state.replToken = $('#rp-token').value.trim();
@@ -1712,6 +2367,11 @@
 
       block('运维', [
         'POST /v2/admin/snapshot         admin，body {"label":?}，写入 -backup-root/snap-<label>',
+        'GET  /v2/admin/snapshots        admin，遍历 -backup-root 下的 snap-*，按磁盘统计 files/bytes',
+        'POST /v2/admin/snapshot/verify  admin，body {"label"}，还原到临时目录真读一遍，读完删掉',
+        'POST /v2/admin/restore          admin，body {"label","name"}，还原到 -restore-root/<name>，返回切换步骤',
+        'GET  /v2/server/info            read，版本/地址/数据目录/分片/启动时间/能力开关',
+        'GET  /v2/ha/status              admin，模式（lease/replica/election/standalone）/租约/持有者/仲裁',
         'GET  /v2/repl/status            X-Arc-Repl-Token，分片 head/半同步/从库游标',
         'GET  /v2/repl/wal               X-Arc-Repl-Token，拉 WAL 片段（从库用）',
         'GET  /v2/cluster/status         X-Arc-Cluster-Token，仅多主集群模式注册',
@@ -1735,6 +2395,114 @@
       kv('has_more', '是否还有下一段；false 时 next 不返回') +
       kv('policy_requires_sql', '带行/列策略的 Key 调 REST 列表端点会 403，必须走 SQL') +
       '</section>';
+  };
+
+  // ---------- 服务与集群 ----------
+
+  function fmtUptime(sec) {
+    if (sec == null) return '—';
+    var s = Math.max(0, Math.floor(sec));
+    var d = Math.floor(s / 86400); s -= d * 86400;
+    var h = Math.floor(s / 3600); s -= h * 3600;
+    var m = Math.floor(s / 60); s -= m * 60;
+    if (d) return d + ' 天 ' + h + ' 小时';
+    if (h) return h + ' 小时 ' + m + ' 分';
+    if (m) return m + ' 分 ' + s + ' 秒';
+    return s + ' 秒';
+  }
+
+  views['ops/server'] = async function () {
+    var body = $('#view-body');
+    body.innerHTML =
+      '<section class="section"><div class="section-head"><h2>' + ic('server') + '实例</h2>' +
+      '<p>来自 <code>GET /v2/server/info</code>。下面每个开关都是服务端按自己的启动参数回答的，不是页面猜的。</p></div>' +
+      '<div id="sv-info"><p class="empty pad12">读取中…</p></div></section>' +
+
+      '<section class="section"><div class="section-head"><h2>' + ic('git-branch') + '拓扑</h2>' +
+      '<p><code>9712</code> 就是数据端口（和 MySQL 的 <code>3306</code> 同级）：业务、SQL 客户端、控制台都打这一个口，' +
+      '控制台只是同端口下的静态目录，不是另一个「控制台端口」。</p></div>' +
+      '<div id="sv-topo" class="mt-16"><p class="empty">读取中…</p></div></section>' +
+
+      '<section class="section"><div class="section-head"><h2>' + ic('layers') + '能力与路径</h2>' +
+      '<p>缺哪个开关，就是启动参数没配那一项——不是页面没做。</p></div>' +
+      '<div id="sv-cap"></div></section>';
+
+    var info = null, ha = null, reps = [];
+    try { info = await api('/v2/server/info'); } catch (e) {
+      $('#sv-info').innerHTML = '<div class="notice error">' + esc(e.message) + '</div>';
+    }
+    try { ha = await api('/v2/ha/status'); } catch (e) { /* 老版本没有这个端点，拓扑里就只画本实例 */ }
+    if (state.replToken) {
+      try {
+        var rs = await api('/v2/repl/status', { headers: { 'X-Arc-Repl-Token': state.replToken } });
+        reps = Object.keys(rs.replicas || {}).map(function (id) {
+          var v = rs.replicas[id];
+          return { id: id, ts: v.ts, lag: v.lag_secs, stale: v.stale };
+        });
+      } catch (e) { /* 令牌不对就不画从库，不编造 */ }
+    }
+
+    if (info) {
+      $('#sv-info').innerHTML =
+        '<div class="stats">' +
+        statCell('版本', info.version || 'dev') +
+        statCell('已运行', fmtUptime(info.uptime_secs)) +
+        statCell('分片', fmtNum(info.shards)) +
+        statCell('启动于', shortTime(info.started_at)) +
+        '</div>' +
+        '<div class="kv-grid mt-16">' +
+        kv('监听地址', info.addr, true) +
+        kv('数据目录', info.dir, true) +
+        kv('备份根目录', info.backup_root || '未配置（快照不可用）', true) +
+        kv('恢复根目录', info.restore_root || '未配置（恢复不可用）', true) +
+        '</div>';
+
+      var caps = [
+        ['在线快照与列表', info.snapshot], ['快照校验', info.verify], ['控制台恢复', info.restore],
+        ['物理复制', info.replication], ['SQL 通道', info.sql]
+      ];
+      $('#sv-cap').innerHTML = '<div class="runline">' + caps.map(function (c) {
+        return '<div class="item"><span class="k">' + esc(c[0]) + '</span>' +
+          (c[1] ? pill('可用', 'ok') : pill('未配置', 'warn')) + '</div>';
+      }).join('') + '</div>' +
+        '<p class="muted mt-8">对应启动参数：<code>-backup-root</code>（快照与列表）、<code>-restore-root</code>（恢复与校验）、' +
+        '<code>-repl-token</code>（复制）、<code>-witness</code>（租约仲裁）。</p>';
+    }
+
+    // 拓扑只画服务端真报出来的东西：本实例、确认过的从库、配了的仲裁
+    var modeTxt = '';
+    if (ha) {
+      modeTxt = { lease: '租约持有 · 可写', replica: '从库 · 只读', election: '多主选举', standalone: '单机' }[ha.mode] || ha.mode;
+    }
+    var topo = [];
+    topo.push('<div class="node"><div class="nk">' + ic('database') + '本实例（主端口）</div>' +
+      '<div class="nv mono">' + esc(info ? info.addr : '—') + '</div>' +
+      '<div class="muted">' + esc(modeTxt || '状态未知') + '</div>' +
+      (ha && ha.lease_remaining_secs != null
+        ? '<div class="mt-8">租约剩余 <b>' + ha.lease_remaining_secs + 's</b></div>' : '') + '</div>');
+    if (reps.length) {
+      topo.push('<div class="arrow">' + ic('repeat') + '</div>');
+      reps.forEach(function (r) {
+        topo.push('<div class="node"><div class="nk">' + ic('hard-drive') + '从库</div>' +
+          '<div class="nv mono">' + esc(r.id) + '</div>' +
+          '<div>' + (r.stale ? pill('滞后', 'warn') : pill('跟随中', 'ok')) +
+          ' <span class="muted">lag ' + esc(r.lag) + 's</span></div>' +
+          '<div class="muted mt-8">已确认 ts ' + esc(r.ts) + '</div></div>');
+      });
+    } else {
+      topo.push('<div class="arrow">' + ic('repeat') + '</div>' +
+        '<div class="node dim"><div class="nk">' + ic('hard-drive') + '从库</div>' +
+        '<div class="muted">' + (state.replToken
+          ? '暂无从库确认（或令牌不对）'
+          : '去<a href="#/ops/repl">复制与高可用</a>填一次复制令牌，这里就会画出从库') + '</div></div>');
+    }
+    if (ha && ha.witness) {
+      topo.push('<div class="arrow">' + ic('shield') + '</div>');
+      topo.push('<div class="node"><div class="nk">' + ic('clock') + '租约仲裁</div>' +
+        '<div class="nv mono">' + esc(ha.witness) + '</div>' +
+        '<div class="muted">有效期 ' + esc(ha.witness_ttl_secs || 0) + 's · 到期未续即拒写</div></div>');
+    }
+    $('#sv-topo').innerHTML = '<div class="topo">' + topo.join('') + '</div>';
   };
 
   // ---------- 凭据面板 ----------
@@ -1819,10 +2587,14 @@
   // ---------- 主题 ----------
 
   function applyTheme(t) {
-    document.documentElement.setAttribute('data-theme', t === 'dark' ? 'dark' : 'light');
+    var dark = t === 'dark';
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
     localStorage.setItem(THEME_KEY, t);
+    // 按钮里已经是 <svg><use>，只换 href；写 textContent 会把图标整个冲掉
+    var use = document.querySelector('#theme-ic use');
+    if (use) use.setAttribute('href', 'assets/icons.svg#i-' + (dark ? 'sun' : 'moon'));
     var b = document.getElementById('btn-theme');
-    if (b) b.textContent = t === 'dark' ? '亮色' : '暗色';
+    if (b) b.setAttribute('aria-label', dark ? '切到亮色' : '切到暗色');
   }
 
   bind('btn-theme', 'click', function () {

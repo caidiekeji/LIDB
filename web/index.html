@@ -4,20 +4,21 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LIDB 管理台</title>
-  <link rel="stylesheet" href="assets/app.css">
+  <link rel="stylesheet" href="assets/app.css?v=0250">
 </head>
 <body>
   <div class="shell">
     <aside class="side">
       <div class="brand"><b>LIDB</b><span id="brand-ver">管理台</span></div>
       <nav class="nav" id="nav">
-        <div class="nav-group">运行</div>
-        <a href="#/overview" data-group="overview">概览</a>
-        <a href="#/sql/query" data-group="sql">SQL</a>
-        <a href="#/data/records" data-group="data">数据</a>
+        <div class="nav-group">数据库</div>
+        <a href="#/overview" data-group="overview"><svg class="ic"><use href="assets/icons.svg#i-activity"></use></svg>概览</a>
+        <a href="#/sql/query" data-group="sql"><svg class="ic"><use href="assets/icons.svg#i-terminal"></use></svg>SQL 与表</a>
+        <a href="#/data/records" data-group="data"><svg class="ic"><use href="assets/icons.svg#i-database"></use></svg>数据</a>
         <div class="nav-group">治理</div>
-        <a href="#/security/keys" data-group="security">安全</a>
-        <a href="#/ops/backup" data-group="ops">运维</a>
+        <a href="#/security/keys" data-group="security"><svg class="ic"><use href="assets/icons.svg#i-shield"></use></svg>安全</a>
+        <div class="nav-group">运维</div>
+        <a href="#/ops/backup" data-group="ops"><svg class="ic"><use href="assets/icons.svg#i-archive"></use></svg>备份与运维</a>
       </nav>
       <div class="side-foot">
         <p class="side-note" id="side-note">自研 LSM 引擎<br>SQL · 向量 · 复制</p>
@@ -29,8 +30,8 @@
         <span class="where" id="where">概览</span>
         <span class="sp"></span>
         <span class="cred" id="cred-state">未登录</span>
-        <button class="ghost sm" id="btn-cred">凭据</button>
-        <button class="ghost sm" id="btn-theme" title="切换明暗">暗色</button>
+        <button class="ghost sm" id="btn-cred"><svg class="ic"><use href="assets/icons.svg#i-key"></use></svg>凭据</button>
+        <button class="ghost sm icon-only" id="btn-theme" title="切换明暗" aria-label="切换明暗"><svg class="ic" id="theme-ic"><use href="assets/icons.svg#i-moon"></use></svg></button>
       </header>
       <div class="content" id="content"></div>
     </div>
@@ -61,6 +62,6 @@
   </dialog>
 
   <div id="toast-host"></div>
-  <script src="assets/app.js"></script>
+  <script src="assets/app.js?v=0250"></script>
 </body>
 </html>

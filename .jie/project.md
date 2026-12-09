@@ -4,4 +4,4 @@
 - constraints: 少卡片多留白；菜单按分类收口（5 组，组内二级 tab）；内容区 max-width 1280 居中；无第三方前端依赖；暗色全量重映射；CSP default-src 'self' 禁内联 style
 - backend_api: /v2 前缀，Authorization: Bearer 头鉴权
 - auth: Key 存 localStorage(lidb_token)，只在浏览器侧
-- scope: 运行（概览/SQL 台/表结构/数据）、治理（密钥/账户/向量）、运维（备份/复制/审计/指标/接口）共 12 视图；路由 #/group/sub，旧 hash 走 LEGACY 映射
+- scope: 运行（概览/SQL 台/表结构/表设计器/数据/向量）、治理（密钥/账户）、运维（备份与恢复/复制与高可用/审计/指标/服务与集群/接口）共 15 视图；路由 #/group/sub，旧 hash 走 LEGACY 映射；图标用 Feather（因 CSP 禁内联 style，sprite 走外部 assets/icons.svg + <use>）

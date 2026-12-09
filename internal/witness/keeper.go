@@ -3,6 +3,7 @@ package witness
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 )
 
@@ -13,6 +14,7 @@ import (
 // 此时旧主若重新拿到租约当回主库，两侧就各有一批对方没有的写，
 // 而事后没有任何办法判断哪一侧是对的。要恢复只能由人重建（或 -force-primary 明确承担）。
 type Keeper struct {
+	mu     sync.Mutex
 	C      *Client
 	OnLost func(err error)
 	Logf   func(format string, a ...any)
@@ -37,14 +39,18 @@ func (k *Keeper) AcquireInitial() (time.Time, error) {
 	if err != nil {
 		return time.Time{}, err
 	}
+	k.mu.Lock()
 	k.exp = exp
+	k.mu.Unlock()
 	k.logf("witness: lease acquired as %q until %s", k.C.Holder, exp.Format(time.RFC3339))
 	return exp, nil
 }
 
 // Run 续租直到 ctx 结束或租约丢失。丢租约后立即返回，不再重试。
 func (k *Keeper) Run(ctx context.Context) {
+	k.mu.Lock()
 	exp := k.exp
+	k.mu.Unlock()
 	if exp.IsZero() {
 		var err error
 		if exp, _, err = k.C.Acquire(); err != nil {
@@ -67,7 +73,9 @@ func (k *Keeper) Run(ctx context.Context) {
 		next, _, err := k.C.Acquire()
 		if err == nil {
 			exp = next
+			k.mu.Lock()
 			k.exp = next
+			k.mu.Unlock()
 			continue
 		}
 		// 还留着余量就再试一次：一次网络抖动不该让主库停写。
@@ -82,10 +90,16 @@ func (k *Keeper) Run(ctx context.Context) {
 }
 
 // Lost 报告租约是否已经丢失（丢失后本进程不应再当主库）。
-func (k *Keeper) Lost() bool { return k.lost }
+func (k *Keeper) Lost() bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.lost
+}
 
 func (k *Keeper) fail(err error) {
+	k.mu.Lock()
 	k.lost = true
+	k.mu.Unlock()
 	if errors.Is(err, ErrHeld) {
 		k.logf("witness: another node holds the lease (%v); stepping down", err)
 	} else {
@@ -94,4 +108,14 @@ func (k *Keeper) fail(err error) {
 	if k.OnLost != nil {
 		k.OnLost(err)
 	}
+}
+
+// Snapshot 返回当前租约的到期时间与「是否已判定丢失」，供接口层展示。
+//
+// 只是读两个字段，但必须持锁：Run 在另一条 goroutine 里改它们，
+// 而控制台每秒都可能来问一次——数据竞争在这里会变成随机的假状态。
+func (k *Keeper) Snapshot() (time.Time, bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.exp, k.lost
 }

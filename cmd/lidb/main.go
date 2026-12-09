@@ -92,6 +92,7 @@ func main() {
 	tlsCert := flag.String("tls-cert", envOr("LIDB_TLS_CERT", ""), "PEM certificate file; with -tls-key the listener serves HTTPS only")
 	tlsKey := flag.String("tls-key", envOr("LIDB_TLS_KEY", ""), "PEM private key file; must be given together with -tls-cert")
 	backupRoot := flag.String("backup-root", envOr("LIDB_BACKUP_ROOT", ""), "directory that online snapshots are written under (empty = POST /v2/admin/snapshot not served)")
+	restoreRoot := flag.String("restore-root", envOr("LIDB_RESTORE_ROOT", ""), "directory that restores (POST /v2/admin/restore) write new data dirs into (empty = restore endpoint not served; verify still works)")
 	metricsPublic := flag.Bool("metrics-public", envBool("LIDB_METRICS_PUBLIC", false), "serve /v2/metrics without an API key (default off: metrics need a read key)")
 	encKeyFile := flag.String("enc-key-file", envOr("LIDB_ENC_KEY_FILE", ""), "32-byte (or 64-hex) key file; encrypts SST/WAL/vector segments at rest")
 	auditKeyFile := flag.String("audit-key-file", envOr("LIDB_AUDIT_KEY_FILE", ""), "HMAC key for the tamper-evident audit chain (32 bytes / 64 hex, keep it outside the data dir)")
@@ -474,7 +475,89 @@ If you accept the data loss and only want automatic leader election, restart wit
 		log.Printf("audit mirror: %s", *auditMirror)
 	}
 
+	startedAt := time.Now()
+	// keeper 在下面（Listen 之后）才赋值：WithHA 的闭包捕获的是变量本身，
+	// 所以控制台在启动早期问到的状态就是「还没拿到租约」，而不是一个空指针。
+	var keeper *witness.Keeper
 	app := api2.New(store).WithCluster(coord).WithMetricsPublic(*metricsPublic).WithBackupRoot(*backupRoot)
+	app = app.WithServerInfo(api2.ServerInfo{
+		Version: version(), Addr: *addr, Dir: *dir, Shards: func() int {
+			if sh, ok := store.(interface{ Len() int }); ok {
+				return sh.Len()
+			}
+			return 1
+		}(),
+		StartedAt: startedAt,
+	})
+	// 恢复能力：用「和本进程一样的打开参数」去还原一份副本，然后把表清单读出来。
+	// 这是唯一能证明备份可用的方式——只数文件证明不了「打开不报错」。
+	if *backupRoot != "" {
+		restorer := func(from, to string) (api2.RestoreResult, error) {
+			opts := shard.Options{Dir: to, Count: 0, Engine: engOpts}
+			opts.Engine.Dir = to
+			opts.Engine.ReadOnlyReplica = false
+			opts.Engine.SyncAck = nil
+			opts.Engine.ReplRetain = nil
+			m, err := shard.RestoreTo(from, to, opts)
+			if err != nil {
+				return api2.RestoreResult{}, err
+			}
+			opts.Engine.Dir = to
+			sh, err := shard.Open(opts)
+			if err != nil {
+				return api2.RestoreResult{}, err
+			}
+			tables, terr := sh.Tables()
+			sh.Close()
+			if terr != nil {
+				return api2.RestoreResult{}, terr
+			}
+			res := api2.RestoreResult{Shards: m.Shards, ShardTs: m.ShardTs, Files: m.Files, Bytes: m.Bytes}
+			for _, t := range tables {
+				res.Tables = append(res.Tables, api2.TableCount{Table: t.Table, Records: t.Records})
+				res.Records += t.Records
+			}
+			return res, nil
+		}
+		app = app.WithRestoreRoot(*restoreRoot, restorer)
+	}
+	app = app.WithHA(func() any {
+		base := map[string]any{
+			"dir": *dir, "addr": *addr, "shards": func() int {
+				if sh, ok := store.(interface{ Len() int }); ok {
+					return sh.Len()
+				}
+				return 1
+			}(),
+			"replication_token": *replToken != "",
+			"witness":           *witnessURL,
+		}
+		if *replicaOf != "" {
+			base["mode"] = "replica"
+			base["upstream"] = *replicaOf
+			base["replica_id"] = *replicaID
+			base["auto_promote"] = *autoPromote
+			base["promote_after_secs"] = int(failoverAfter.Seconds())
+			return base
+		}
+		if keeper == nil {
+			if *nodeID != "" {
+				base["mode"] = "election"
+				base["node"] = *nodeID
+			} else {
+				base["mode"] = "standalone"
+			}
+			return base
+		}
+		exp, lost := keeper.Snapshot()
+		base["mode"] = "lease"
+		base["holder"] = leaseCfg.holder
+		base["witness_ttl_secs"] = int(witnessTTL.Seconds())
+		base["lease_expires"] = exp
+		base["lease_remaining_secs"] = int(time.Until(exp).Seconds())
+		base["lease_lost"] = lost
+		return base
+	})
 	if *replToken != "" {
 		if slots == nil {
 			log.Fatalf("-repl-token without a slot file: internal wiring error")
@@ -586,7 +669,8 @@ If you accept the data loss and only want automatic leader election, restart wit
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	if *witnessURL != "" && *replicaOf == "" {
-		leaseGuard(ctx, store, leaseCfg, &witness.Keeper{C: leaseCfg.client(), Logf: log.Printf})
+		keeper = &witness.Keeper{C: leaseCfg.client(), Logf: log.Printf}
+		leaseGuard(ctx, store, leaseCfg, keeper)
 	}
 	if *replicaOf != "" {
 		if *nodeID != "" {

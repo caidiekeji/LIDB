@@ -140,6 +140,14 @@ type App struct {
 
 	// guard 非空时拦截「一把抹掉整张表」的语句（无 WHERE 的 UPDATE/DELETE、DROP TABLE…）。
 	guard *GuardConfig
+
+	// info 是运行时身份（版本/端口/目录/能力开关），由 cmd 层注入。
+	info ServerInfo
+	// ha 返回高可用状态（单机 / 租约仲裁 / 从库跟随），由 cmd 层决定结构。
+	ha func() any
+	// restoreRoot 非空且 restorer 非空时开放「列快照 / 校验快照 / 还原到新目录」。
+	restoreRoot string
+	restorer    Restorer
 }
 
 // routeLatency 记录单条路由的请求数、总耗时与最坏耗时，
@@ -213,7 +221,17 @@ func (a *App) Routes() http.Handler {
 	if a.backupRoot != "" {
 		// 集群模式下只有主能出快照：从节点可能是落后的，让它出备份等于用备份掩盖滞后。
 		mux.HandleFunc("POST /v2/admin/snapshot", a.auth(engine.ScopeAdmin, a.fence(a.snapshotNow)))
+		// 列表只读目录，不需要 fence：从库也该能看见主库出的快照（同一块盘时）。
+		mux.HandleFunc("GET /v2/admin/snapshots", a.auth(engine.ScopeAdmin, a.listSnapshots))
 	}
+	if a.restorer != nil {
+		mux.HandleFunc("POST /v2/admin/snapshot/verify", a.auth(engine.ScopeAdmin, a.fence(a.verifySnapshot)))
+		if a.restoreRoot != "" {
+			mux.HandleFunc("POST /v2/admin/restore", a.auth(engine.ScopeAdmin, a.fence(a.restoreSnapshot)))
+		}
+	}
+	mux.HandleFunc("GET /v2/server/info", a.auth(engine.ScopeRead, a.serverInfo))
+	mux.HandleFunc("GET /v2/ha/status", a.auth(engine.ScopeAdmin, a.haStatus))
 
 	mux.HandleFunc("PUT /v2/tables/{table}/records/{id}", a.auth(engine.ScopeWrite, a.fence(a.putRecord)))
 	mux.HandleFunc("GET /v2/tables/{table}/records/{id}", a.auth(engine.ScopeRead, a.getRecord))

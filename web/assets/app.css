@@ -141,7 +141,8 @@ a:hover { text-decoration: underline; }
 .nav a {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-start;
+  gap: var(--space-8);
   color: var(--color-text-muted);
   padding: 7px var(--space-8);
   border-radius: var(--radius-4);
@@ -155,7 +156,7 @@ a:hover { text-decoration: underline; }
   border-left-color: var(--color-primary);
   font-weight: 600;
 }
-.nav a .n { font-size: var(--font-12); color: var(--color-text-muted); font-variant-numeric: tabular-nums; }
+.nav a .n { margin-left: auto; font-size: var(--font-12); color: var(--color-text-muted); font-variant-numeric: tabular-nums; }
 
 .side-foot { margin-top: auto; padding: var(--space-16) var(--space-8) 0; border-top: 1px solid var(--color-border); }
 .side-note { margin: 0; font-size: var(--font-12); line-height: 1.6; color: var(--color-text-muted); }
@@ -302,6 +303,34 @@ td.num, th.num, .num { font-variant-numeric: tabular-nums; text-align: right; }
 
 /* 长文本列：给上限宽度并把剩余宽度让给别的列（wrap 允许断行） */
 .tw td.detail { max-width: 300px; }
+
+
+/* ---------- 图标 ---------- */
+/* 统一盒子：1em 见方、随字号缩放，颜色永远继承文字色（currentColor）。
+   不写死 px，是为了让同一枚图标在按钮、导航、标题里都不需要单独调尺寸。 */
+.ic { width: 1em; height: 1em; flex: none; vertical-align: -0.15em; fill: none; stroke: currentColor; }
+.btn .ic, button .ic { margin-right: var(--space-4); }
+button.icon-only { padding-left: var(--space-8); padding-right: var(--space-8); }
+button.icon-only .ic { margin-right: 0; }
+.nav a .ic { width: 15px; height: 15px; margin-right: var(--space-8); opacity: .8; }
+.nav a.active .ic, .nav a:hover .ic { opacity: 1; }
+
+/* ---------- 运行态条（服务页/复制页共用） ---------- */
+.runline { display: flex; flex-wrap: wrap; gap: var(--space-8) var(--space-24); padding: var(--space-12) 0; }
+.runline .item { display: flex; align-items: center; gap: var(--space-8); }
+.runline .item .k { color: var(--color-text-muted); font-size: var(--font-12); }
+
+/* ---------- 设计器（表结构向导） ---------- */
+.cols { display: flex; flex-direction: column; gap: var(--space-8); }
+/* 表头与数据行必须共用同一套列宽，用 auto 会各行按自己内容算宽、上下错位 */
+.colrow { display: grid; grid-template-columns: minmax(120px, 1.6fr) 132px 84px 84px minmax(110px, 1fr) 44px; gap: var(--space-8); align-items: center; }
+.colrow .lab { display: none; }
+.section-head h2 .ic { margin-right: var(--space-8); opacity: .9; }
+.section-head h2 { display: flex; align-items: center; }
+.colrow input, .colrow select { width: 100%; }
+.colrow .tools { display: flex; gap: var(--space-4); }
+.dsn-preview { margin-top: var(--space-12); }
+.dsn-preview pre { margin: 0; }
 
 /* ---------- 状态点 / 胶囊 ---------- */
 .dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--color-ok); margin-right: 6px; vertical-align: 1px; }
@@ -472,3 +501,36 @@ dialog::backdrop { background: rgba(12, 16, 22, .36); }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
+
+/* ---------- 0.24.0：备份列表 / 拓扑 / 按列表单 / 表设计器 ---------- */
+
+/* kv 两列排：一行一条太浪费纵向，备份与实例页信息多 */
+.kv-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(430px, 1fr)); column-gap: var(--space-24); }
+.kv-grid .kv-val { word-break: break-all; }
+.kv-grid .kv-row { border-bottom: 1px solid var(--color-border); }
+
+/* 恢复后的切换步骤：长命令要能换行，不能撑破页面 */
+.steps { margin: var(--space-8) 0 0; padding-left: var(--space-24); display: grid; gap: var(--space-8); }
+.steps li { color: var(--color-text-muted); }
+.steps code, .steps li code { word-break: break-all; }
+
+/* 主 / 从 / 仲裁 三方拓扑 */
+.topo { display: flex; flex-wrap: wrap; align-items: stretch; gap: var(--space-12); }
+.topo .node { flex: 1 1 220px; min-width: 200px; border: 1px solid var(--color-border); border-radius: var(--radius-8); padding: var(--space-12) var(--space-16); background: var(--color-surface); }
+.topo .node.dim { opacity: .6; }
+.topo .nk { display: flex; align-items: center; gap: var(--space-4); font-size: var(--font-12); color: var(--color-text-muted); }
+.topo .nv { margin-top: var(--space-4); font-size: var(--font-15); font-weight: 600; word-break: break-all; }
+.topo .arrow { display: flex; align-items: center; color: var(--color-text-muted); flex: none; }
+
+/* 按列表单：列多时自动铺列，不堆成一条竖线 */
+.wform { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: var(--space-12); }
+.wform > .empty, .wform > .muted, .wform > .notice { grid-column: 1 / -1; }
+.wfield { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
+.wfield label { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4); font-size: var(--font-12); color: var(--color-text-muted); }
+.wfield input, .wfield select, .wfield textarea { width: 100%; }
+
+/* 表设计器：列编辑器网格与表头对齐 */
+.colrow.dsn-head { font-size: var(--font-12); color: var(--color-text-muted); padding: 0 0 var(--space-4); }
+.dsn-row { padding: var(--space-4) 0; }
+.colrow .chk { display: flex; align-items: center; gap: var(--space-4); white-space: nowrap; font-size: var(--font-12); color: var(--color-text-muted); }
+.colrow .chk input { width: auto; }
