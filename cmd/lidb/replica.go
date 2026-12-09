@@ -174,10 +174,13 @@ func replFetch(c *http.Client, base, token, id string, shardIdx int, after, appl
 	return recs, head.Head, nil
 }
 
+// replProbe 问主库「你现在到哪了」。
+//
+// 走 /v2/repl/status 而不是拉一条 WAL：拉 WAL 的请求在 after==head 时会挂成长轮询
+// （启动自检要多等 1s），而且 410 的 body 里没有 head 字段——把 410 当成功解析会得到
+// head=0，于是把「主库 WAL 已回收」误报成「本地领先主库」（实测踩到过）。
 func replProbe(c *http.Client, base, token, id string, shardIdx int, local uint64) (uint64, error) {
-	u := fmt.Sprintf("%s/v2/repl/wal?replica=%s&shard=%d&after=%d&applied=0&limit=1",
-		base, url.QueryEscape(id), shardIdx, local)
-	req, err := http.NewRequest(http.MethodGet, u, nil)
+	req, err := http.NewRequest("GET", base+"/v2/repl/status", nil)
 	if err != nil {
 		return 0, err
 	}
@@ -191,11 +194,17 @@ func replProbe(c *http.Client, base, token, id string, shardIdx int, local uint6
 	if resp.StatusCode == http.StatusUnauthorized {
 		return 0, fmt.Errorf("replica: primary rejected the replication token")
 	}
-	var out struct {
-		Head uint64 `json:"head"`
-	}
-	if err := json.Unmarshal(body, &out); err != nil {
+	if resp.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("replica: bad probe response (http %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
-	return out.Head, nil
+	var st struct {
+		HeadTs []uint64 `json:"head_ts"`
+	}
+	if err := json.Unmarshal(body, &st); err != nil {
+		return 0, fmt.Errorf("replica: bad probe response (http %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if shardIdx >= len(st.HeadTs) {
+		return 0, fmt.Errorf("replica: primary reports %d shard(s) but we need shard %d", len(st.HeadTs), shardIdx)
+	}
+	return st.HeadTs[shardIdx], nil
 }

@@ -130,28 +130,45 @@ func (d *DB) SnapshotTo(dst string) (SnapshotInfo, error) {
 			break
 		}
 	}
+	// 边界与清单必须在**仍握 writeMu** 时取：从刷完盘到放锁之间没有提交能插进来。
+	// 早先把取边界放在放锁之后，写者会在「flush 完成」与「读边界」之间继续推进
+	// man.LastTs，而这里又拿 man.LastTs 兜底，于是空库快照会自称包含到最新序号：
+	// 实测 shard 0 的目录里一个 SST 都没有，快照却写 last_ts=4，恢复后那 4 条凭空消失
+	// （TestShardSnapshotUnderWriteLoad 偶发失败的真因，与 -race 无关，是时序）。
+	d.mu.RLock()
+	ts := d.lastFlushedTs
+	manLastTs := d.man.LastTs
+	frozen := d.man
+	frozen.Levels = make([][]fileMeta, len(d.man.Levels))
+	for i := range d.man.Levels {
+		frozen.Levels[i] = append([]fileMeta(nil), d.man.Levels[i]...)
+	}
+	frozen.LastTs = ts
+	keyID := uint64(0)
+	if d.crypt != nil {
+		keyID = d.crypt.keyID
+	}
+	d.mu.RUnlock()
 	d.writeMu.Unlock()
 	d.flushMu.Unlock()
 	if flushErr != nil {
 		return info, fmt.Errorf("%w: %v", ErrBackpressure, flushErr)
 	}
-
-	// 冻结点的元数据：此后 compaction 被挡住，这份清单不会变。
-	// ts 用 lastFlushedTs 而不是 man.LastTs：man.LastTs 是「写入口的时钟」，
-	// 复制 SST 的这段时间里新写还在往里推，用它当标签会标出一个比副本内容更新的点
-	// （快照里找不到标称序号处写下的那行）。lastFlushedTs 才是「都已落进 SST」的边界。
-	d.mu.RLock()
-	ts := d.lastFlushedTs
-	if ts == 0 {
-		ts = d.man.LastTs
+	// 有提交却一条都没进 SST：这不是「空库」，是没有可标注的边界。
+	// 宁可直接失败，也不生成一个自称到了 manLastTs、实际什么都没有的副本。
+	if ts == 0 && manLastTs > 0 {
+		return info, fmt.Errorf("%w: engine LastTs=%d but no write has reached an SSTable; refusing to label an empty snapshot as up-to-date", ErrBackpressure, manLastTs)
 	}
+
+	// 复制文件只认上面那份冻结清单：bgMu 挡住后台维护，但写路径在内存表涨到
+	// 2× MemtableSize 时会自己同步 flush 一次做背压（afterCommit → flush），它不持 bgMu。
+	// 那些新 SST 的序号不在 frozen.Levels 里，复制期间冒出来也不会被抄进快照。
 	nums := make([]uint64, 0, 64)
-	for _, lvl := range d.man.Levels {
+	for _, lvl := range frozen.Levels {
 		for _, fm := range lvl {
 			nums = append(nums, fm.Num)
 		}
 	}
-	d.mu.RUnlock()
 	sort.Slice(nums, func(i, j int) bool { return nums[i] < nums[j] })
 
 	for _, num := range nums {
@@ -166,7 +183,8 @@ func (d *DB) SnapshotTo(dst string) (SnapshotInfo, error) {
 	// 源库的 MANIFEST 里 LastTs 是滚动前进的写时钟，抄过去会让副本自称包含还没写入的行。
 	// 生成版本把 LastTs 钉在 ts 上，副本的「自称」与「实物」完全一致。
 	// 它的存在同时是完整性标志：中途失败时目录里没有它，恢复的 Open 会明确报缺 MANIFEST。
-	if err := d.writeManifestTo(dst, ts); err != nil {
+	// 用冻结副本写，而不是再读一次 d.man：清单与上面复制的文件必须是同一份。
+	if err := d.writeManifestTo(dst, frozen, keyID); err != nil {
 		return info, err
 	}
 	if err := syncDir(dst); err != nil {
@@ -177,22 +195,10 @@ func (d *DB) SnapshotTo(dst string) (SnapshotInfo, error) {
 }
 
 // ensureEmptyDir 建目录，并要求它不存在或为空。
-// writeManifestTo 在 dst 生成一份 LastTs=ts 的 MANIFEST（加密库照样加密封装）。
-// 调用方必须保证 Levels 在写的过程中不变（快照路径持 bgMu）。
-func (d *DB) writeManifestTo(dst string, ts uint64) error {
-	d.mu.RLock()
-	m := d.man
-	lv := make([][]fileMeta, len(d.man.Levels))
-	for i := range d.man.Levels {
-		lv[i] = append([]fileMeta(nil), d.man.Levels[i]...)
-	}
-	keyID := uint64(0)
-	if d.crypt != nil {
-		keyID = d.crypt.keyID
-	}
-	d.mu.RUnlock()
-	m.Levels = lv
-	m.LastTs = ts
+// writeManifestTo 把调用方冻结好的 MANIFEST 写到 dst（加密库照样加密封装）。
+// m 必须是快照路径取到的副本：这里不再读 d.man，否则清单会和已复制的文件脱节。
+func (d *DB) writeManifestTo(dst string, m manifest, keyID uint64) error {
+	m.Levels = append([][]fileMeta(nil), m.Levels...)
 	data, err := json.Marshal(m)
 	if err != nil {
 		return err

@@ -75,6 +75,8 @@ func main() {
 		os.Exit(runPromote(args))
 	case "snapshot-verify":
 		os.Exit(runSnapshotVerify(args))
+	case "check":
+		os.Exit(runCheck(args))
 	case "version", "-version", "--version":
 		fmt.Printf("LIDB ctl %s %s/%s (%s)\n", version(), runtime.GOOS, runtime.GOARCH, runtime.Version())
 	case "-h", "--help", "help":
@@ -101,6 +103,7 @@ func usage() {
   lidbctl restore -from SNAP -to DIR              还原并打开验证（目标必须为空）
   lidbctl promote -dir DIR                把曾从属别处的目录提升为主库（先确认老主已停）
   lidbctl snapshot-verify -from SNAP              实证「这份备份真能恢复」：还原到临时目录、打开、核对序号
+  lidbctl check -dir DIR [-enc-key-file F]        结构体检：层内不重叠、SST 可读、清单与层结构一致
 `)
 	os.Exit(2)
 }

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 // 复制必须做到三件事：按 ts 原样吐出、从库按原 ts 落盘、缺一段就报 gap。
@@ -107,6 +108,59 @@ func TestReplGapIsRefused(t *testing.T) {
 	if r.LastTs() != 0 {
 		t.Fatalf("replica moved to ts=%d after a refused apply", r.LastTs())
 	}
+}
+
+// 整批一次 fsync：落后很多时从库必须能追上。这条测试钉住的是「每条记录一次 fsync」
+// 那个实现——实测它只能追到约 1000 行/秒（主库 7000+ 行/秒），落后会越追越远。
+func TestApplyReplicatedIsBatched(t *testing.T) {
+	dir := t.TempDir() + "/p"
+	// 槽水位钉在 1：让刷盘后仍保留全部 WAL（正是「从库落后、主库替它留着」的场景）。
+	primary, err := Open(dir, Options{MemtableSize: 1 << 20, SyncWrites: false,
+		ReplRetain: func() uint64 { return 1 }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer primary.Close()
+	// 2000 条记录 × 每条 2 个 op（数据 + 索引），模拟真实写入的 WAL 形状。
+	for i := 0; i < 2000; i++ {
+		if _, err := primary.Put(fmt.Sprintf("d|t|k%05d", i), []byte("0123456789abcdef")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := primary.WaitIdle(); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := primary.WALSince(0, 10000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) < 1500 {
+		t.Fatalf("only %d records available", len(recs))
+	}
+	replica, err := Open(t.TempDir()+"/r", Options{MemtableSize: 1 << 20, SyncWrites: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replica.Close()
+	start := time.Now()
+	for i := 0; i < len(recs); i += 512 {
+		end := i + 512
+		if end > len(recs) {
+			end = len(recs)
+		}
+		if _, err := replica.ApplyReplicated(recs[i:end]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	took := time.Since(start)
+	if replica.LastTs() != recs[len(recs)-1].Ts {
+		t.Fatalf("replica ts=%d, want %d", replica.LastTs(), recs[len(recs)-1].Ts)
+	}
+	// 逐条 fsync 时这里是秒级；整批一次不应该超过 2 秒（含 4 次 fsync）。
+	if took > 2*time.Second {
+		t.Fatalf("applying %d records took %s; the batch fsync is not effective", len(recs), took)
+	}
+	t.Logf("applied %d records in %s", len(recs), took)
 }
 
 // 没有复制槽时 WAL 必须照常回收：否则不开复制的实例会写满磁盘。

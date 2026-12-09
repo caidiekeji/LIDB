@@ -165,7 +165,54 @@ func TestShardSnapshotUnderWriteLoad(t *testing.T) {
 		t.Fatal("no write fell inside the snapshot window; test proved nothing")
 	}
 	if missing != 0 {
-		t.Fatalf("%d/%d writes at or before the snapshot point are missing", missing, checked)
+		// 诊断信息：边界、恢复库各片 ts、以及第一个缺失键的归属，
+		// 免得下次只看到「缺了一条」还要重新猜它属于哪片。
+		rts := make([]uint64, 0, m.Shards)
+		for i := 0; i < r.Len(); i++ {
+			rts = append(rts, r.ShardLastTs(i))
+		}
+		for i := 0; i < m.Shards; i++ {
+			d := snap + "/shard-00"
+			if m.Shards > 1 {
+				d = fmt.Sprintf("%s/shard-%02d", snap, i)
+			}
+			ents, _ := os.ReadDir(d)
+			names := make([]string, 0, len(ents))
+			for _, e := range ents {
+				names = append(names, e.Name())
+			}
+			raw, _ := os.ReadFile(d + "/MANIFEST")
+			t.Logf("shard %d dir=%v manifest=%s", i, names, string(raw))
+		}
+		src0 := dir + "/shard-00"
+		if ents, cerr := os.ReadDir(dir); cerr == nil {
+			names := make([]string, 0, len(ents))
+			for _, e := range ents {
+				names = append(names, e.Name())
+			}
+			t.Logf("source root dir=%v", names)
+			if _, serr := os.Stat(dir + "/shard-00"); serr == nil {
+				src0 = dir + "/shard-00"
+			}
+		}
+		if ents, cerr := os.ReadDir(src0); cerr == nil {
+			names := make([]string, 0, len(ents))
+			for _, e := range ents {
+				names = append(names, e.Name())
+			}
+			t.Logf("source shard0 dir=%v", names)
+			if raw, rerr := os.ReadFile(src0 + "/MANIFEST"); rerr == nil {
+				t.Logf("source shard0 manifest=%s", string(raw))
+			}
+		}
+		for _, w := range all {
+			if w.shard == 0 && w.ts <= 8 {
+				_, _, gerr := r.GetRecord("evt", w.id)
+				t.Logf("shard0 ts=%d %s get=%v", w.ts, w.id, gerr)
+			}
+		}
+		t.Fatalf("%d/%d writes at or before the snapshot point are missing; "+
+			"snapshot ts=%v restored ts=%v", missing, checked, m.ShardTs, rts)
 	}
 	t.Logf("verified %d writes across %d shards", checked, m.Shards)
 }

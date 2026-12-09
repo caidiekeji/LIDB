@@ -601,7 +601,12 @@ func (d *DB) WaitIdle() error {
 	if err := d.maybeCompact(); err != nil {
 		return err
 	}
-	return d.bgErr
+	// bgErr 受 d.mu 保护：flushImm 里是在持锁状态下改它的，
+	// 这里直接裸读会被 -race 抓成真实竞争（WaitIdle 与写路径的同步背压刷盘并发）。
+	d.mu.RLock()
+	err := d.bgErr
+	d.mu.RUnlock()
+	return err
 }
 
 // Get 读取最新可见版本。
@@ -959,6 +964,59 @@ func fileOverlaps(r *sstReader, inputs []*sstReader) bool {
 	return false
 }
 
+// overlappingClosure 返回下一层里必须一起参与本次压实的文件：
+// 先取与 inputs 相交的文件，再把被这段键区间「夹住」的文件一并纳入，直到区间不再扩张。
+//
+// 为什么必须做区间闭包：L0 里两个文件的键区间可以不连续（例如 63=[k00000..k00350]
+// 与 61=[k00762..k00799]），而下一层恰好在 [k00400..k00761] 上有若干文件。
+// 只按「与某个 input 相交」挑文件，这三段互不相交，可归并输出的新文件首末键却从
+// k00000 跨到 k00799 —— 新文件的键区间把下一层那几个文件整个盖住，层内出现区间重叠。
+// 读路径对 L1+ 假定层内不重叠（按区间定位单个文件），一旦重叠就只查到其中一个文件，
+// 表现为「重启后一批键凭空消失」。实测 TestReopenAfterCompaction 约 1/40 概率丢 78 个键。
+// RocksDB 的 Compaction 同样把 input_level+1 的全部重叠文件算作 inputs，理由一样。
+func overlappingClosure(inputs, next []*sstReader) []*sstReader {
+	if len(inputs) == 0 {
+		return nil
+	}
+	lo, hi := inputs[0].smallest, inputs[0].largest
+	if hi < lo {
+		lo, hi = hi, lo
+	}
+	for _, r := range inputs[1:] {
+		if r.smallest < lo {
+			lo = r.smallest
+		}
+		if r.largest > hi {
+			hi = r.largest
+		}
+	}
+	var out []*sstReader
+	taken := make(map[*sstReader]bool, len(next))
+	for {
+		grew := false
+		for _, r := range next {
+			if taken[r] {
+				continue
+			}
+			if r.largest < lo || hi < r.smallest {
+				continue
+			}
+			taken[r] = true
+			out = append(out, r)
+			if r.smallest < lo {
+				lo = r.smallest
+			}
+			if r.largest > hi {
+				hi = r.largest
+			}
+			grew = true
+		}
+		if !grew {
+			return out
+		}
+	}
+}
+
 // maybeCompact 逐层检查容量：L0 满则整层下沉，L1+ 超容量则每次只搬一个文件，
 // 与下一层的重叠文件做流式归并，避免把整层数据物化到内存。
 // levelScore 是一个层的「超限倍数」：>=1 表示该层需要压实。
@@ -1046,12 +1104,7 @@ func (d *DB) maybeCompact() error {
 			// L1+ 内部不重叠，挑与下一层重叠量最小的文件下沉，减少写放大。
 			inputs = []*sstReader{d.leastOverlapFile(lvl)}
 		}
-		var overlaps []*sstReader
-		for _, r := range d.levels[lvl+1] {
-			if fileOverlaps(r, inputs) {
-				overlaps = append(overlaps, r)
-			}
-		}
+		overlaps := overlappingClosure(inputs, d.levels[lvl+1])
 		d.mu.Unlock()
 
 		if err := d.compact(lvl, inputs, overlaps); err != nil {

@@ -159,6 +159,53 @@ func TestReplicaRefusesAhead(t *testing.T) {
 	}
 }
 
+// 从库落在主库已回收的 WAL 之后：必须说「需要重新 bootstrap」，
+// 不能因为 probe 拿不到 head 就报「本地领先」（那会把运维引向错误处理）。
+func TestReplicaReportsGapNotAhead(t *testing.T) {
+	primary, err := engine.Open(engine.Options{Dir: t.TempDir(), MemtableSize: 1 << 13})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer primary.Close()
+	for i := 0; i < 400; i++ {
+		put(t, primary, fmt.Sprintf("k%03d", i))
+	}
+	if err := primary.WaitIdle(); err != nil { // 刷盘会回收 WAL（没有复制槽）
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(api2.New(primary).WithReplication("tok", mustSlots(t)).Routes())
+	defer srv.Close()
+
+	// 从库：本地只有 5 条，远落后于主库（head=400 + 快照/索引写），且它需要的段已被回收。
+	dir := t.TempDir()
+	warm, err := engine.Open(engine.Options{Dir: dir, MemtableSize: 1 << 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		put(t, warm, fmt.Sprintf("o%d", i))
+	}
+	if err := warm.Close(); err != nil {
+		t.Fatal(err)
+	}
+	lag, err := engine.Open(engine.Options{Dir: dir, MemtableSize: 1 << 16, ReadOnlyReplica: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lag.Close()
+
+	err = runReplica(context.Background(), lag, srv.URL, "tok", "r1", 20*time.Millisecond)
+	if err == nil {
+		t.Fatal("runReplica accepted a replica that cannot catch up")
+	}
+	if contains(err.Error(), "AHEAD") {
+		t.Fatalf("misdiagnosed a WAL gap as a stale-primary conflict: %v", err)
+	}
+	if !contains(err.Error(), "re-bootstrap") {
+		t.Fatalf("error must tell the operator to re-bootstrap, got: %v", err)
+	}
+}
+
 func mustSlots(t *testing.T) *repl.Slots {
 	t.Helper()
 	s, err := repl.Open(filepath.Join(t.TempDir(), "s.json"), 1, time.Second, time.Hour)

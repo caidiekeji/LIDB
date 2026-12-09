@@ -331,6 +331,10 @@ func (e *Engine) Dir() string { return e.dir }
 // WaitIdle 等后台刷盘与压实排空。写入返回只代表已进 WAL，要确认落盘或校验压实结果时用它。
 func (e *Engine) WaitIdle() error { return e.db.WaitIdle() }
 
+// Verify 校验 LSM 结构（层内不重叠、SST 可读、MANIFEST 与层结构一致）。
+// 只读，可以对着线上副本跑；返回空切片表示通过。
+func (e *Engine) Verify() ([]arc.IntegrityIssue, error) { return e.db.Verify() }
+
 // Ready 报告引擎是否可写（后台刷盘失败时不可写）。
 func (e *Engine) Ready() error { return e.db.Ready() }
 

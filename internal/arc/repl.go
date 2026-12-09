@@ -190,47 +190,90 @@ func (d *DB) WaitAfter(after uint64, timeout time.Duration) uint64 {
 // 严格连续是这里唯一不能松的约束：ts 必须是 LastTs+1。已经不早于本地的不重复应用
 // （网络重试导致的重复推送是常态），中间的缺口直接报 ErrReplGap。
 func (d *DB) ApplyReplicated(recs []ReplRecord) (uint64, error) {
+	if len(recs) == 0 {
+		return 0, nil
+	}
+	// 注意锁的范围：整批 append/fsync/进内存都在 writeMu 内，但 afterCommit 必须放到
+	// writeMu 之外——它可能同步刷盘，而 flush 的第一件事就是拿 writeMu（自己等自己）。
+	// 实测：逐条调用时单条记录很小、几乎不会触发同步刷盘，这个死锁被掩盖了；
+	// 改成整批一次 fsync 之后，批量大小很容易越过刷盘阈值，测试立刻挂住。
+	lastTs, total, err := d.applyBatch(recs)
+	if err != nil {
+		return lastTs, err
+	}
+	d.afterCommit(total)
+	return lastTs, nil
+}
+
+// applyBatch 是 ApplyReplicated 的持锁部分：返回应用到哪、以及这一批进了多少字节。
+func (d *DB) applyBatch(recs []ReplRecord) (uint64, int, error) {
 	d.writeMu.Lock()
 	defer d.writeMu.Unlock()
-	applied := uint64(0)
-	for _, r := range recs {
-		d.mu.Lock()
-		last := d.man.LastTs
-		if r.Ts <= last {
-			d.mu.Unlock()
-			continue // 已应用过（重试/重复推送）
+
+	// 1) 先算出要应用的连续区间：重复推送（r.Ts <= 本地 LastTs）跳过，
+	//    中间出现跳号就整批拒绝（gap 之后的数据一律不信）。
+	d.mu.Lock()
+	last := d.man.LastTs
+	d.mu.Unlock()
+	start := 0
+	for start < len(recs) && recs[start].Ts <= last {
+		start++
+	}
+	if start == len(recs) {
+		return last, 0, nil // 全是重复推送
+	}
+	want := last + 1
+	for i := start; i < len(recs); i++ {
+		if recs[i].Ts != want {
+			return last, 0, fmt.Errorf("%w: want ts %d, got %d", ErrReplGap, want, recs[i].Ts)
 		}
-		if r.Ts != last+1 {
-			d.mu.Unlock()
-			return applied, fmt.Errorf("%w: want ts %d, got %d", ErrReplGap, last+1, r.Ts)
-		}
+		want++
+	}
+	batch := recs[start:]
+
+	// 2) 整批追加 WAL，只 fsync 一次。
+	//
+	// 这一步是「从库能不能追上」的全部：原来每条记录一次 fsync，
+	// 实测追平速度约 1000 行/秒（主库写入是 7000+ 行/秒），
+	// 也就是说落后只会越追越远。WAL 是顺序追加，一次 fsync 覆盖到最后一个
+	// offset 就等于保证了前面所有记录都已落盘，语义没有放宽。
+	w := d.wal
+	target := int64(0)
+	sizes := make([]int, 0, len(batch))
+	for _, r := range batch {
 		ops := make([]op, 0, len(r.Ops))
 		for _, o := range r.Ops {
 			ops = append(ops, op{key: o.Key, val: o.Val, del: o.Del})
 		}
-		w := d.wal
-		d.mu.Unlock()
-
-		target, err := w.append(r.Ts, ops)
+		off, err := w.append(r.Ts, ops)
 		if err != nil {
-			return applied, err
+			return last, 0, err
 		}
-		if err := w.syncAt(target); err != nil {
-			d.mu.Lock()
-			d.syncErr = err
-			d.syncFails++
-			d.mu.Unlock()
-			return applied, fmt.Errorf("%w: %v", ErrWALSyncFailed, err)
-		}
+		target = off
+		sizes = append(sizes, len(ops))
+	}
+	if err := w.syncAt(target); err != nil {
 		d.mu.Lock()
-		size := d.applyOps(r.Ts, ops)
+		d.syncErr = err
+		d.syncFails++
+		d.mu.Unlock()
+		return last, 0, fmt.Errorf("%w: %v", ErrWALSyncFailed, err)
+	}
+
+	// 3) 整批进内存表与索引（这一步在锁内，读者看到的要么是整批之前、要么是整批之后）。
+	d.mu.Lock()
+	total := 0
+	for _, r := range batch {
+		ops := make([]op, 0, len(r.Ops))
+		for _, o := range r.Ops {
+			ops = append(ops, op{key: o.Key, val: o.Val, del: o.Del})
+		}
+		total += d.applyOps(r.Ts, ops)
 		d.man.LastTs = r.Ts
 		d.sampleTsLocked(r.Ts)
-		d.mu.Unlock()
-		d.afterCommit(size)
-		applied = r.Ts
 	}
-	return applied, nil
+	d.mu.Unlock()
+	return batch[len(batch)-1].Ts, total, nil
 }
 
 // SetReadOnly 切换本地写闸门（从库模式）。apply 路径不走这道闸。
