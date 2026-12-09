@@ -56,6 +56,15 @@ func asReplTarget(store api2.Store) (replTarget, bool) {
 	return nil, false
 }
 
+// replAheadGrace 是「从库声称领先主库」允许持续多久。
+//
+// 正常情况下 after>head 只是「主库已把记录写进 WAL、内存表水位还没跟上」的瞬时错位
+// （两侧水位都由同一个 submitted 水位算，正常不会出现，但网络乱序、主库刚重启等
+// 边界仍可能报一次）。只有持续领先才说明这块盘属于另一个主库或被人写过——那时必须停。
+// 旧版本把 409 一律当 fatal，实测在 5 万条压测中从库追到 ts=199599 时被主库
+// 「head=199598」踢死，从库就这样在持续写入下自杀。
+var replAheadGrace = 30 * time.Second
+
 // runReplica 持续把主库的 WAL 拉到本地。任何「追不上」的状态都直接退出进程，
 // 不降级成「只写本地」——从库一旦开始接受本地写，它就不再是从库了。
 func runReplica(ctx context.Context, store api2.Store, upstream, token, id string, interval time.Duration) error {
@@ -88,6 +97,7 @@ func runReplica(ctx context.Context, store api2.Store, upstream, token, id strin
 	}
 	log.Printf("replica: %d shard(s) accepted, upstream %s, id %s", tgt.ReplShards(), base, id)
 
+	aheadSince := make([]time.Time, tgt.ReplShards())
 	for {
 		select {
 		case <-ctx.Done():
@@ -99,6 +109,20 @@ func runReplica(ctx context.Context, store api2.Store, upstream, token, id strin
 			after := tgt.ReplHead(i)
 			recs, head, err := replFetch(client, base, token, id, i, after, after, 512)
 			if err != nil {
+				if ae, ok := err.(aheadErr); ok {
+					if aheadSince[i].IsZero() {
+						aheadSince[i] = time.Now()
+					}
+					if waited := time.Since(aheadSince[i]); waited > replAheadGrace {
+						return fmt.Errorf("replica: shard %d local ts=%d has been AHEAD of primary ts=%d for %s; "+
+							"refusing to continue (this replica belonged to another primary, or was written locally): %s",
+							i, after, ae.primaryTs, waited.Round(time.Second), ae.msg)
+					}
+					log.Printf("replica: shard %d local ts=%d > primary head ts=%d, treating as transient (retrying)", i, after, ae.primaryTs)
+					time.Sleep(200 * time.Millisecond)
+					continue
+				}
+				aheadSince[i] = time.Time{}
 				if isFatalReplErr(err) {
 					return err
 				}
@@ -106,6 +130,7 @@ func runReplica(ctx context.Context, store api2.Store, upstream, token, id strin
 				time.Sleep(time.Second)
 				continue
 			}
+			aheadSince[i] = time.Time{}
 			if len(recs) > 0 {
 				if _, err := tgt.ReplApply(i, recs); err != nil {
 					return fmt.Errorf("replica: shard %d apply: %w", i, err)
@@ -134,6 +159,15 @@ func isFatalReplErr(err error) bool {
 	return ok
 }
 
+// aheadErr 是「这次 after 比主库报的 head 大」：默认当瞬时错位重试，
+// 只有持续超过 replAheadGrace 才升级成致命错误（见 runReplica）。
+type aheadErr struct {
+	msg       string
+	primaryTs uint64
+}
+
+func (e aheadErr) Error() string { return e.msg }
+
 // replFetch 拉一批记录。applied 与 after 分开传：重试时 after 不变、applied 也不变，
 // 只有真正落盘之后 applied 才前进（槽水位不会因为「拉到了但没存」而提前推进）。
 func replFetch(c *http.Client, base, token, id string, shardIdx int, after, applied uint64, limit int) ([]arc.ReplRecord, uint64, error) {
@@ -159,7 +193,11 @@ func replFetch(c *http.Client, base, token, id string, shardIdx int, after, appl
 		return nil, 0, fatalReplErr{msg: "replica fell behind the primary's WAL retention: " + string(body) +
 			"\nre-bootstrap: lidbctl snapshot (primary) + lidbctl restore (here), then restart this replica"}
 	case http.StatusConflict:
-		return nil, 0, fatalReplErr{msg: "primary refused: " + string(body)}
+		var pt struct {
+			PrimaryTs uint64 `json:"primary_ts"`
+		}
+		_ = json.Unmarshal(body, &pt)
+		return nil, 0, aheadErr{msg: "primary refused: " + string(body), primaryTs: pt.PrimaryTs}
 	default:
 		return nil, 0, fmt.Errorf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}

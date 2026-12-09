@@ -288,6 +288,10 @@ func (e *Engine) Close() error {
 
 func (e *Engine) LastTs() uint64 { return e.db.LastTs() }
 
+// SubmittedTs 是复制流的上界：已写进 WAL 的最大序号（≥ LastTs）。
+// 复制端点判「从库是否领先主库」必须用它，见 arc.DB.SubmittedTs。
+func (e *Engine) SubmittedTs() uint64 { return e.db.SubmittedTs() }
+
 // WALSince / ApplyReplicated / SetReadOnly 是物理复制在引擎层的三个入口。
 func (e *Engine) WALSince(after uint64, limit int) ([]arc.ReplRecord, error) {
 	return e.db.WALSince(after, limit)

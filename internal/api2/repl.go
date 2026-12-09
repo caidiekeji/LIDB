@@ -23,7 +23,10 @@ import (
 type replSource interface {
 	Shards() int
 	WALSince(shard int, after uint64, limit int) ([]arc.ReplRecord, error)
-	LastTs(shard int) uint64
+	// HeadTs 是「已写进 WAL 的最大序号」，不是 man.LastTs。
+	// 用 LastTs 判 after>head 会撞上「WAL 已有记录、内存表还没应用」的窗口，
+	// 把正在追平的从库判成 ahead 并让它退出（实测复现）。
+	HeadTs(shard int) uint64
 	WaitAfter(shard int, after uint64, timeout time.Duration) uint64
 }
 
@@ -33,7 +36,7 @@ func (r replEngine) Shards() int { return 1 }
 func (r replEngine) WALSince(_ int, after uint64, limit int) ([]arc.ReplRecord, error) {
 	return r.e.WALSince(after, limit)
 }
-func (r replEngine) LastTs(int) uint64 { return r.e.LastTs() }
+func (r replEngine) HeadTs(int) uint64 { return r.e.SubmittedTs() }
 func (r replEngine) WaitAfter(_ int, after uint64, timeout time.Duration) uint64 {
 	return r.e.WaitAfter(after, timeout)
 }
@@ -44,7 +47,7 @@ func (r replShards) Shards() int { return r.s.Len() }
 func (r replShards) WALSince(sh int, after uint64, limit int) ([]arc.ReplRecord, error) {
 	return r.s.WALSince(sh, after, limit)
 }
-func (r replShards) LastTs(sh int) uint64 { return r.s.ShardLastTs(sh) }
+func (r replShards) HeadTs(sh int) uint64 { return r.s.ShardSubmittedTs(sh) }
 func (r replShards) WaitAfter(sh int, after uint64, timeout time.Duration) uint64 {
 	return r.s.WaitAfter(sh, after, timeout)
 }
@@ -127,7 +130,7 @@ func (a *App) replWAL(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	head := a.replSrc.LastTs(shardIdx)
+	head := a.replSrc.HeadTs(shardIdx)
 	if after > head {
 		// 从库比主库新：这是「拿旧主库继续服务」或「从库被写脏」的信号，必须报出来。
 		writeJSON(w, http.StatusConflict, map[string]any{
@@ -141,7 +144,7 @@ func (a *App) replWAL(w http.ResponseWriter, r *http.Request) {
 		// 没有它，半同步的每笔写都要等一个完整的轮询间隔（实测 200ms → 每笔写 200ms）。
 		if hold := a.replHold; hold > 0 {
 			a.replSrc.WaitAfter(shardIdx, after, hold)
-			head = a.replSrc.LastTs(shardIdx)
+			head = a.replSrc.HeadTs(shardIdx)
 			recs, err = a.replSrc.WALSince(shardIdx, after, limit)
 		}
 	}
@@ -196,7 +199,7 @@ func (a *App) replStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	heads := make([]uint64, a.replSrc.Shards())
 	for i := range heads {
-		heads[i] = a.replSrc.LastTs(i)
+		heads[i] = a.replSrc.HeadTs(i)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"shards":       len(heads),

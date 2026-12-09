@@ -137,6 +137,13 @@ type DB struct {
 	// walTs 是「目录里每个 WAL 文件的最大提交序号」：复制槽据此决定删不删。
 	// 只在 Open 与刷盘清理时维护，受 d.mu 保护。
 	walTs map[string]uint64
+	// submitted 是「已经写进 WAL 的最大提交序号」。它比 man.LastTs 早一步：
+	// write 里先 w.append（记录已可被 WALSince 读到）再 applyOps 推进 man.LastTs，
+	// 两者之间有一个窗口。复制端点必须用 submitted 判「从库是否领先主库」——
+	// 用 man.LastTs 会在这个窗口里误判，把正在追平的从库踢成 fatal
+	// （实测：5 万条压测中从库追到 ts=199599 时主库 head 报 199598，从库直接退出）。
+	// 只增不减，由 writeMu 串行化推进。
+	submitted atomic.Uint64
 	// replicaRO 是从库写闸（1=只读）。用原子量而不是 opts：提升主库要在线生效。
 	replicaRO atomic.Bool
 	// immTs 是当前 imm 里最后一条提交的序号；lastFlushedTs 是最近一次成功刷盘的序号。
@@ -270,6 +277,8 @@ func Open(dir string, opts Options) (*DB, error) {
 	if maxTs > d.man.LastTs {
 		d.man.LastTs = maxTs
 	}
+	// 复制水位跟着 WAL 回放结果走：重启后复制端点报的 head 不能比盘上的记录小。
+	d.submitted.Store(d.man.LastTs)
 
 	// 装载各层 SSTable；manifest 未登记的文件（崩溃残留/压实中间产物）直接删除。
 	d.levels = make([][]*sstReader, len(d.opts.LevelSize)+1)
@@ -442,6 +451,9 @@ func (d *DB) write(ops []op) (uint64, error) {
 		d.writeMu.Unlock()
 		return 0, err
 	}
+	// 记录已经进了 WAL（WALSince 立刻就能读到），先把复制水位推到这里。
+	// 否则复制端点会用仍然落后的 man.LastTs 当 head，把追上来的从库判成「领先主库」。
+	d.submitted.Store(ts)
 
 	size := func() int {
 		d.mu.Lock()
@@ -619,6 +631,20 @@ func (d *DB) LastTs() uint64 {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	return d.man.LastTs
+}
+
+// SubmittedTs 返回「已经写进 WAL 的最大提交序号」，即复制流的上界。
+//
+// 它 ≥ LastTs：写路径先 append WAL 再 applyOps 推进 man.LastTs，这中间的窗口里
+// 记录已经在 WAL 中（能被 WALSince 读到、也能被从库应用），但 LastTs 还没走。
+// 任何「和 WAL 对比」的判断（复制端点判领先/落后、报 head）都必须用它；
+// 读快照、快照边界仍是 LastTs——那条路径要的是「内存表和 SST 里都有的边界」。
+func (d *DB) SubmittedTs() uint64 {
+	m := d.LastTs()
+	if s := d.submitted.Load(); s > m {
+		return s
+	}
+	return m
 }
 
 // view 返回一份可安全使用的读视图：文件读者已加引用，用完必须调用 releaseView。

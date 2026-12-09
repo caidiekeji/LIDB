@@ -57,3 +57,13 @@ func (s *Shards) ShardLastTs(shard int) uint64 {
 	}
 	return s.engines[shard].LastTs()
 }
+
+// ShardSubmittedTs 返回一片「已写进 WAL」的最大序号（≥ ShardLastTs）。
+// 复制端点用它判「从库是否领先主库」：用 ShardLastTs 会撞上
+// 「WAL 已有该 ts、man.LastTs 还没推进」的窗口，把追上来的从库判成领先。
+func (s *Shards) ShardSubmittedTs(shard int) uint64 {
+	if shard < 0 || shard >= len(s.engines) {
+		return 0
+	}
+	return s.engines[shard].SubmittedTs()
+}

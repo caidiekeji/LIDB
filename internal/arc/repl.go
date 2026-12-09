@@ -252,6 +252,9 @@ func (d *DB) applyBatch(recs []ReplRecord) (uint64, int, error) {
 		target = off
 		sizes = append(sizes, len(ops))
 	}
+	// 整批记录都已在 WAL 里：复制水位先推到底。从库被 promote 成主库时，
+	// 它报给下游的 head 必须包含这批，而不是等 man.LastTs 追上来。
+	d.submitted.Store(batch[len(batch)-1].Ts)
 	if err := w.syncAt(target); err != nil {
 		d.mu.Lock()
 		d.syncErr = err

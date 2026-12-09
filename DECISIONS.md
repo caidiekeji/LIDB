@@ -1111,3 +1111,41 @@ L0 里两个文件的键区间可以不连续（实测 `63=[k00000..k00350]` 与
 
 **顺带修的竞争**：`WaitIdle()` 里裸读 `d.bgErr`（`flushImm` 在持锁状态下写它），
 `-race` 判为真实数据竞争，改为持 `d.mu` 读。
+
+## ADR-055：复制端点的 head 必须是「已进 WAL 的水位」，从库对 ahead 只容忍瞬时错位（0.22.2）
+
+**问题**：0.22.1 定稿二进制做追平压测（本机主 9780 / 从 9781），主库连灌 15 万行时从库退出：
+
+```
+replica: shard 0 applied 36 record(s) up to ts=199599 (primary head 199598)
+replica stopped: primary refused: {"error":"replica is ahead of primary","primary_ts":199598,"replica_ts":199599}
+```
+
+**根因**：`arc.DB.write()` 的顺序是 `w.append(ts)` → `applyOps()`（内部才写 `man.LastTs = ts`）。
+`LastTs()` 返回 `man.LastTs`，所以「记录已经进 WAL、能被 `WALSince` 读到、能被从库应用」
+与「head 反映它」之间存在一个窗口。复制端点用 `LastTs` 当 head 判 `after > head`，
+从库恰好在这个窗口里请求，就会被判定为「领先主库」——而 409 在从库侧是 fatal。
+写入速率越高窗口越密，因此**主库持续写入时从库必然会被自己的复制流踢死**，
+这不是偶发，是拓扑里潜伏的定时炸弹。
+
+**决策**：
+- `arc.DB` 增加复制水位 `submitted`（原子量）：`write()` 在 `w.append` 成功后立刻推进，
+  `applyBatch`（从库应用）在整批 append 后推进，`Open` 回放 WAL 后按最大 ts 初始化；
+  新增 `SubmittedTs() = max(submitted, LastTs)`。
+- **凡是要和 WAL 比对的判断都用它**：`/v2/repl/wal` 的 ahead 判定、`/v2/repl/status` 的
+  `head_ts`、从库启动自检的 probe。`replSource` 接口方法名由 `LastTs` 改为 `HeadTs`，
+  让「这里要的不是读快照时钟」在类型层面就写死，避免下一个人又接回 `LastTs`。
+- **读快照与快照边界不动**：它们要的是「内存表和 SST 里都有的边界」，用 `SubmittedTs`
+  会让快照标签比内容新，正是 ADR-054 修掉的那类「备份看起来成功」。
+- 从库侧把 409 从 fatal 改成 `aheadErr`：200ms 退避重试，持续超过 `replAheadGrace=30s`
+  才升级为致命（真正的「这块盘属于另一个主库 / 被本地写过」）。启动自检的
+  `local > head` 保持立即拒绝——那是静态判定，不是追平中的水位错位。
+
+**为什么两端都改**：主库修掉的是根因，但任何一端升级不同步（滚动升级期间必然存在）
+都会让旧主库继续误报；从库容错让「一次错位」不再等于「进程退出」。两处都改才是
+用户要的「万无一失」，只改一处等于把可用性押在版本一致上。
+
+**验证**：`TestSubmittedTsCoversWAL`（40 批 × 100 键 × 4KB 把 applyOps 拷贝窗口拉长，
+观测线程只认 `WALSince` 真实可见的 ts，断言 `SubmittedTs()` 永不落后）；全量
+`go test ./internal/... ./cmd/...`、`-race`（arc/repl/api2/shard/lidb）全绿；
+压测复跑见交付报告。
