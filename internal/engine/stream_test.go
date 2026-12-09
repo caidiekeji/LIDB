@@ -125,8 +125,10 @@ func TestReindexTableStreamingMemory(t *testing.T) {
 	oldGC := debug.SetGCPercent(10)
 	defer debug.SetGCPercent(oldGC)
 
-	const n = 3000
-	const rowBytes = 8192 // 每行 8KB 正文：整表 ≈ 24MB
+	// 整表 32MB。行越大，按条数分页的一页越大：1000 行 × 32KB = 一页整表。
+	// 用这个量级，「有没有字节预算」在峰值上差一个数量级，采样抖动盖不住。
+	const n = 1000
+	const rowBytes = 32 << 10
 	blob := strings.Repeat("x", rowBytes)
 	for i := 0; i < n; i++ {
 		doc := fmt.Sprintf(`{"tag":"t%d","blob":%q}`, i%10, blob)
@@ -175,5 +177,51 @@ func TestReindexTableStreamingMemory(t *testing.T) {
 	}
 	if q, _ := e.QueryByField("big", "tag", "t3", 100); len(q) == 0 {
 		t.Fatal("重建后索引查询为空")
+	}
+}
+
+// 分页只按条数限流时，大正文表的单页内存与行大小成正比：1000 行 × 1MB 就是一页 1GB。
+// 这条用例把「字节预算」钉死：预算 64KB、每行 8KB 时一页最多 8 行，且游标能连续推进到全表读完。
+func TestListPageBudgetByBytes(t *testing.T) {
+	e := openEngine(t, t.TempDir())
+	const n = 40
+	const rowBytes = 8192
+	blob := strings.Repeat("y", rowBytes)
+	for i := 0; i < n; i++ {
+		doc := fmt.Sprintf(`{"blob":%q}`, blob)
+		if _, err := e.PutRecord("wide", fmt.Sprintf("r%03d", i), json.RawMessage(doc)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const budget = 64 << 10
+	after, seen, pages := "", 0, 0
+	for {
+		p, err := e.listPageBudget("wide", after, 1000, budget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pages++
+		bytes := 0
+		for _, r := range p.Records {
+			bytes += len(r.Doc)
+			seen++
+		}
+		if len(p.Records) > budget/rowBytes+1 {
+			t.Fatalf("页 %d 返回 %d 行 ≈ %d 字节，超出预算 %d", pages, len(p.Records), bytes, budget)
+		}
+		if pages > 200 {
+			t.Fatal("翻页不收敛")
+		}
+		if !p.More || len(p.Records) == 0 {
+			break
+		}
+		after = p.Records[len(p.Records)-1].ID
+	}
+	if seen != n {
+		t.Fatalf("按预算翻页读到 %d 行，期望 %d（漏读或重读）", seen, n)
+	}
+	if pages < 4 {
+		t.Fatalf("预算未生效：%d 行只用了 %d 页", n, pages)
 	}
 }

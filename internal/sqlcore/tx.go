@@ -128,6 +128,14 @@ func (t *txState) deferFK(table string) {
 // write 是唯一的写入口：自动提交时直接落库，事务里先进缓冲。
 func (s *Session) write(table, id string, doc json.RawMessage, expect int64) (uint64, error) {
 	del := doc == nil
+	// 事务里的写也要在「进缓冲」这一刻就过策略：只在 COMMIT 校验的话，
+	// 一句越权 INSERT 会先回一条成功、到提交才失败——中间隔着任意多条语句，
+	// 而调用方很可能已经把「插入成功」写进了业务日志。
+	if wc, ok := s.db.store.(writeChecker); ok {
+		if err := wc.CheckWrite(table, id, doc); err != nil {
+			return 0, err
+		}
+	}
 	if s.tx != nil {
 		// 同一事务里对同一行的多次写取最后一次，前置条件沿用第一次
 		for i := range s.tx.writes {
@@ -226,13 +234,16 @@ func (s *Session) commit() error {
 				})
 			}
 			_, _, supported, err := mt.BatchMulti(ops)
-			if supported {
-				if err != nil {
-					if errors.Is(err, ErrConflict) {
-						return fmt.Errorf("sql: transaction conflict, retry: %v", err)
-					}
-					return err
+			// 先把 error 处理掉再谈能力：interfaces 里「supported=false 且 err 非空」
+			// 是可以同时成立的（策略拒绝、参数非法都不代表后端不支持），
+			// 先判 supported 会把这类错误直接吞掉，落到逐表兜底分支上。
+			if err != nil {
+				if errors.Is(err, ErrConflict) {
+					return fmt.Errorf("sql: transaction conflict, retry: %v", err)
 				}
+				return err
+			}
+			if supported {
 				return nil
 			}
 		}
@@ -250,6 +261,12 @@ func (s *Session) commit() error {
 		}
 	}
 	return nil
+}
+
+// writeChecker 是「写入是否被策略允许」的可选能力（只有 PolicyStore 实现）。
+// SQL 的写缓冲一进来就校验它，不必等到 COMMIT。
+type writeChecker interface {
+	CheckWrite(table, id string, doc json.RawMessage) error
 }
 
 // multiTableWriter 是「一次事务写多张表」的可选能力。

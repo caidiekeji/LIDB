@@ -388,6 +388,24 @@ func (e *Engine) ListPage(table, idPrefix, after string, limit int) (Page, error
 	return e.scanRecordPage(table, head, start, end, limit)
 }
 
+// listPageBudget 与 ListPage 同参，但额外限制一页正文的累计字节数。
+// 管理类全表扫描（索引重建、集合重建）不能只按条数分页：1000 行 × 1MB 正文
+// 就是一页 1GB，比整表条数限制失效得多。maxBytes<=0 表示不限制。
+func (e *Engine) listPageBudget(table, after string, limit, maxBytes int) (Page, error) {
+	if !validName(table) {
+		return Page{}, fmt.Errorf("%w: bad table name", ErrInvalid)
+	}
+	limit = clampLimit(limit)
+	head := recPrefix + table + "|"
+	start := ""
+	if after != "" {
+		if c := idAfter(after); c > start {
+			start = c
+		}
+	}
+	return e.scanRecordPageAt(table, head, start, prefixEnd(head), limit, e.db.NewSnapshot(), maxBytes)
+}
+
 // ListPageAt 在指定提交序号上翻页（可重复读 / 时间旅行）。
 func (e *Engine) ListPageAt(table, idPrefix, after string, limit int, ts uint64) (Page, error) {
 	if !validName(table) {
@@ -408,7 +426,7 @@ func (e *Engine) ListPageAt(table, idPrefix, after string, limit int, ts uint64)
 	if idPrefix == "" && after != "" {
 		end = prefixEnd(head)
 	}
-	return e.scanRecordPageAt(table, head, start, end, limit, e.db.NewSnapshotAt(ts))
+	return e.scanRecordPageAt(table, head, start, end, limit, e.db.NewSnapshotAt(ts), 0)
 }
 
 // GetRecordAt 读指定提交序号上的版本。
@@ -662,12 +680,13 @@ func (e *Engine) CountRecords(table, idPrefix string) (int64, error) {
 
 // scanRecordPage 扫记录区间并在读路径过滤过期项。
 func (e *Engine) scanRecordPage(table, head, start, end string, limit int) (Page, error) {
-	return e.scanRecordPageAt(table, head, start, end, limit, e.db.NewSnapshot())
+	return e.scanRecordPageAt(table, head, start, end, limit, e.db.NewSnapshot(), 0)
 }
 
 // scanRecordPageAt 与 scanRecordPage 相同，只是读指定的快照（时间旅行 / 可重复读）。
-func (e *Engine) scanRecordPageAt(table, head, start, end string, limit int, snap *arc.Snapshot) (Page, error) {
+func (e *Engine) scanRecordPageAt(table, head, start, end string, limit int, snap *arc.Snapshot, maxBytes int) (Page, error) {
 	hasTTL := e.tableHasTTL(table)
+	used := 0
 	out := make([]Record, 0, limit)
 	from := head + start
 	if start == "" {
@@ -678,7 +697,16 @@ func (e *Engine) scanRecordPageAt(table, head, start, end string, limit int, sna
 		if need < 16 {
 			need = 16
 		}
-		kv, err := snap.Scan(from, end, need)
+		// 预算透传到库层：按条数要 1001 条会把 1001 个大 value 全部复制出来，
+		// 到 engine 层再截断已经晚了。
+		budget := 0
+		if maxBytes > 0 {
+			budget = maxBytes - used
+			if budget <= 0 {
+				budget = 1
+			}
+		}
+		kv, err := snap.ScanBudget(from, end, need, budget)
 		if err != nil {
 			return Page{}, err
 		}
@@ -699,6 +727,11 @@ func (e *Engine) scanRecordPageAt(table, head, start, end string, limit int, sna
 			if len(out) == limit {
 				return Page{Records: out, More: true}, nil
 			}
+			// 字节预算：已经攒够一页正文就收尾（至少留一行，保证游标能前进）。
+			if maxBytes > 0 && used+len(p.Value) > maxBytes && len(out) > 0 {
+				return Page{Records: out, More: true}, nil
+			}
+			used += len(p.Value)
 			out = append(out, Record{ID: id, Doc: json.RawMessage(p.Value), Ts: p.Ts})
 		}
 		from = idAfter(kv[len(kv)-1].Key)

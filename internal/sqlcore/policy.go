@@ -40,14 +40,31 @@ type PolicyStore struct {
 	depth   int
 }
 
-// BatchMulti 转发到底层：跨表原子提交不能被策略包装层挡掉。
-// PolicyStore 内嵌的是 Store 接口，未在接口里声明的方法不会自动提升，
-// 少了这层转发，带策略的会话会退化成「后端不支持跨表原子提交」。
+// BatchMulti 转发到底层的跨表原子提交，但**逐条过策略**。
+//
+// 这里是安全边界，不是性能优化点：单表写走 Put/Batch 两个已经带校验的入口，
+// 跨表事务却换了一条完全不同的提交路径。原来这里直接透传，
+// 于是带行策略（dept=3）或列掩码的 Key 只要把两条 INSERT 放进同一个
+// BEGIN…COMMIT 就能写到策略之外——比单表写更容易，因为它绕开了校验。
+// 校验必须在提交前全部做完：任何一条不满足就整笔拒绝，不能写一半。
 func (p *PolicyStore) BatchMulti(ops []engine.TableOp) (uint64, int, bool, error) {
-	if mt, ok := p.Store.(multiTableWriter); ok {
-		return mt.BatchMulti(ops)
+	// 先判能力、再校验：两者正交。把「策略拒绝」报成 supported=false 会让调用方
+	// 误以为后端不具备跨表原子能力，从而丢掉这个 error 去走逐表兜底——那就成了
+	// 「校验写了、错误被吞了」的假修复（实测：第一版正是这样，测试直接失败）。
+	mt, ok := p.Store.(multiTableWriter)
+	if !ok {
+		return 0, 0, false, nil
 	}
-	return 0, 0, false, nil
+	for _, t := range ops {
+		var doc json.RawMessage
+		if !t.Op.Del {
+			doc = t.Op.Doc
+		}
+		if err := p.CheckWrite(t.Table, t.Op.ID, doc); err != nil {
+			return 0, 0, false, err
+		}
+	}
+	return mt.BatchMulti(ops)
 }
 
 // SnapshotConsistent 同样要转发：否则「分片库拒绝 REPEATABLE READ」这条判断
@@ -80,13 +97,29 @@ func (s *PolicyStore) Get(table, id string) (Row, error) {
 	return r, nil
 }
 
-func (s *PolicyStore) Put(table, id string, doc json.RawMessage, expectTs int64) (uint64, error) {
+// CheckWrite 是策略校验的唯一实现：列 → 行，doc 为 nil 表示删除（先确认这行可见）。
+//
+// 三个写入口（Put / Batch / BatchMulti）与 SQL 事务的写缓冲都调它。
+// 复制三份的版本一定会漂移——第一份改对了、第二份忘了，就是一条绕过路径。
+func (s *PolicyStore) CheckWrite(table, id string, doc json.RawMessage) error {
+	if doc == nil {
+		// 删除也要先确认这行对自己可见；越权行按不存在处理（不泄漏存在性）。
+		_, err := s.Get(table, id)
+		return err
+	}
 	if err := s.P.CheckWriteColumns(table, doc); err != nil {
-		return 0, err
+		return err
 	}
 	// 行判定在这里自己做：表达式规则要执行器才判得出来（policy 包只存字符串）。
 	if !s.allowRow(table, doc) {
-		return 0, fmt.Errorf("%w: row %q of %q is outside your key policy", ErrForbidden, id, table)
+		return fmt.Errorf("%w: row %q of %q is outside your key policy", ErrForbidden, id, table)
+	}
+	return nil
+}
+
+func (s *PolicyStore) Put(table, id string, doc json.RawMessage, expectTs int64) (uint64, error) {
+	if err := s.CheckWrite(table, id, doc); err != nil {
+		return 0, err
 	}
 	return s.Store.Put(table, id, doc, expectTs)
 }
@@ -161,18 +194,8 @@ func (s *PolicyStore) DeleteAll(table string) (int, error) {
 
 func (s *PolicyStore) Batch(table string, ops []WriteOp) (int, error) {
 	for _, op := range ops {
-		if op.Del {
-			// 删除也要先确认这行可见（可能已被策略挡在外面）。
-			if _, err := s.Get(table, op.ID); err != nil {
-				return 0, err
-			}
-			continue
-		}
-		if err := s.P.CheckWriteColumns(table, op.Doc); err != nil {
+		if err := s.CheckWrite(table, op.ID, op.Doc); err != nil {
 			return 0, err
-		}
-		if !s.allowRow(table, op.Doc) {
-			return 0, fmt.Errorf("%w: row %q of %q is outside your key policy", ErrForbidden, op.ID, table)
 		}
 	}
 	return s.Store.Batch(table, ops)

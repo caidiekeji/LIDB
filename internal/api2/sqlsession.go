@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/caidiekeji/LIDB/internal/engine"
 	"github.com/caidiekeji/LIDB/internal/policy"
 	"github.com/caidiekeji/LIDB/internal/sqlcore"
 )
@@ -38,6 +39,21 @@ type sessionPool struct {
 	db   *sqlcore.DB
 	base sqlcore.Store // 策略会话从这层重新包，而不是复用已包过的 Store
 	now  func() time.Time
+}
+
+// abortSession 把该请求所在的事务标记为出错。语句在 authSQL 里就被拒（策略、守卫）
+// 时调用：它没有进 SQL 层，若不在这里置位，同一事务前面已经缓冲的写会在 COMMIT 时落盘。
+func (a *App) abortSession(body sqlRequest, meta engine.KeyMeta) {
+	id := sessionID(body.Session)
+	if id == "" {
+		return
+	}
+	e := a.sqlSessions.acquire(id + "|" + policyTag(meta.Policy))
+	e.mu.Lock()
+	if e.ss != nil {
+		e.ss.Abort()
+	}
+	e.mu.Unlock()
 }
 
 func newSessionPool() *sessionPool {

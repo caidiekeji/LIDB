@@ -42,10 +42,6 @@ type Options struct {
 	// 窗口内的版本一定还在，窗口外的版本可能已被回收。
 	// 0 表示不保留历史（只留 KeepVersions 个版本），负数等价于 0。
 	HistoryWindow time.Duration
-	// WriteGuard 在写锁内被调用；返回错误则拒绝这次写。
-	// 用途：集群写栅栏。「先判断是不是主，再写」之间存在窗口，旧主在这个窗口里
-	// 的写仍然会落盘；把判断放进写入临界区，窗口才真正消失。
-	WriteGuard func() error
 	// EncryptionKey 非空时整个实例静态加密（32 字节，AES-256-GCM）：
 	// SST 块/索引/布隆、WAL 记录、向量段全部密文落盘。
 	// 一旦启用，目录里的明文文件会让 Open 直接失败——必须先跑 `lidb -encrypt` 迁移。
@@ -131,8 +127,6 @@ type DB struct {
 	lastSampleAt int64
 	cursorMu     sync.Mutex
 	cursors      []changesCursor
-	// writeGuard 是写锁内的附加准入检查（集群栅栏），nil 表示不检查。
-	writeGuard func() error
 	// bottomGCAt 是上一次底层自回收的时间，用来限流：
 	// 底层全量重写有写放大，不能每次空闲都做一遍。
 	bottomGCAt time.Time
@@ -200,8 +194,7 @@ func Open(dir string, opts Options) (*DB, error) {
 		crypt = c
 	}
 	d := &DB{opts: opts, mem: newMemtable(), cache: newBlockCache(opts.BlockCacheSize), crypt: crypt,
-		writeGuard: opts.WriteGuard,
-		bgCh:       make(chan struct{}, 1), stopCh: make(chan struct{})}
+		bgCh: make(chan struct{}, 1), stopCh: make(chan struct{})}
 	if err := d.loadManifest(); err != nil {
 		return nil, err
 	}
@@ -431,11 +424,6 @@ func (d *DB) write(ops []op) (uint64, error) {
 //     然后在重启时一次性丢给 WAL 回放（RocksDB 同样把这类错误升级成只读）；
 //   - 内存表超过 4 倍阈值：后台已经跟不上，必须真背压，而不是无限吃内存。
 func (d *DB) admitWriteLocked() error {
-	if d.writeGuard != nil {
-		if err := d.writeGuard(); err != nil {
-			return err
-		}
-	}
 	if d.bgErr != nil {
 		return fmt.Errorf("%w: %v", ErrBackpressure, d.bgErr)
 	}

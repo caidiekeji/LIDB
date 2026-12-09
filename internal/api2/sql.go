@@ -223,12 +223,14 @@ func (a *App) authSQL(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if _, msg := a.guardSQL(meta, body.SQL); msg != "" {
+			a.abortSession(body, meta)
 			a.deny(w, req, http.StatusForbidden, "forbidden", msg, "sql.denied")
 			return
 		}
 		// 危险操作守卫在策略之后判：先回答「这条 Key 有没有资格碰这张表」，
 		// 再回答「这条语句是不是一把抹掉整张表」——顺序反了会把策略拒绝伪装成守卫拒绝。
 		if !a.guardDanger(w, req, body.SQL, meta) {
+			a.abortSession(body, meta)
 			return
 		}
 		next(w, req)

@@ -234,7 +234,8 @@ func (e *Engine) ReindexTable(table string) (int, error) {
 	n := 0
 	after := ""
 	for {
-		page, err := e.ListPage(table, "", after, 1000)
+		// 页大小同时受条数与字节双重约束：本函数只保留索引键，但页本身是正文。
+		page, err := e.listPageBudget(table, after, 1000, 2<<20)
 		if err != nil {
 			return 0, err
 		}

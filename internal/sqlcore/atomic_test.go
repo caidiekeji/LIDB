@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/caidiekeji/LIDB/internal/engine"
+	"github.com/caidiekeji/LIDB/internal/policy"
 	"github.com/caidiekeji/LIDB/internal/shard"
 )
 
@@ -147,4 +148,109 @@ func TestShardedCrossShardCommitRejected(t *testing.T) {
 			t.Fatalf("%s 不该被写入", id)
 		}
 	}
+}
+
+// 跨表事务走的是 BatchMulti——一条与 Put/Batch 完全不同的提交路径。
+// 那条路径上没有策略校验时，带行策略的 Key 只要把两条 INSERT 放进同一个事务
+// 就能写到策略之外（比单表写更容易）。这里把「写入被策略挡回」钉死。
+func TestBatchMultiHonorsRowPolicy(t *testing.T) {
+	base := newMemStore()
+	setup := New(base).Session()
+	mustExec(t, setup, `CREATE TABLE ta (id TEXT PRIMARY KEY, dept INT, owner TEXT)`)
+	mustExec(t, setup, `CREATE TABLE tb (id TEXT PRIMARY KEY, dept INT, owner TEXT)`)
+
+	pol := policy.Policy{Rows: []policy.RowRule{
+		{Table: "ta", Expr: "dept = 3 OR owner = 'me'"},
+		{Table: "tb", Expr: "dept = 3 OR owner = 'me'"},
+	}}
+	s := New(NewPolicyStore(base, pol)).Session()
+
+	// 越权行：dept=4 且 owner 不是我 → 整笔必须失败，且两张表都不能留下数据。
+	mustExec(t, s, `BEGIN`)
+	mustExec(t, s, `INSERT INTO ta (id,dept,owner) VALUES ('a1', 3, 'me')`)
+	_, err := s.Exec(`INSERT INTO tb (id,dept,owner) VALUES ('b1', 4, 'other')`, nil)
+	if err == nil {
+		t.Fatal("跨表事务写越权行应被策略拒绝")
+	}
+	if _, cerr := s.Exec(`COMMIT`, nil); cerr == nil {
+		t.Fatal("被策略拒绝后 COMMIT 不应成功")
+	}
+
+	check := New(base).Session()
+	checkRows(t, mustExec(t, check, `SELECT id FROM ta`), "")
+	checkRows(t, mustExec(t, check, `SELECT id FROM tb`), "")
+
+	// 同一事务改成合规行则应当成功，证明拒绝的原因是策略而不是路径不可用。
+	mustExec(t, s, `BEGIN`)
+	mustExec(t, s, `INSERT INTO ta (id,dept,owner) VALUES ('a2', 3, 'me')`)
+	mustExec(t, s, `INSERT INTO tb (id,dept,owner) VALUES ('b2', 3, 'me')`)
+	mustExec(t, s, `COMMIT`)
+	checkRows(t, mustExec(t, check, `SELECT id FROM ta`), "a2")
+	checkRows(t, mustExec(t, check, `SELECT id FROM tb`), "b2")
+}
+
+// 列级的同一条边界：被掩码/隐藏的列，跨表事务里也不能写。
+func TestBatchMultiHonorsColumnPolicy(t *testing.T) {
+	base := newMemStore()
+	setup := New(base).Session()
+	mustExec(t, setup, `CREATE TABLE ta (id TEXT PRIMARY KEY, note TEXT)`)
+	mustExec(t, setup, `CREATE TABLE tb (id TEXT PRIMARY KEY, card_no TEXT)`)
+
+	pol := policy.Policy{Cols: []policy.ColRule{
+		{Table: "ta", Columns: []string{"card_no"}, Mask: "keep:4"},
+		{Table: "tb", Columns: []string{"card_no"}, Mask: "keep:4"},
+	}}
+	s := New(NewPolicyStore(base, pol)).Session()
+
+	mustExec(t, s, `BEGIN`)
+	// 第一条只写合规列（note 不在掩码名单里）。
+	mustExec(t, s, `INSERT INTO ta (id,note) VALUES ('a1', 'ok')`)
+	_, err := s.Exec(`INSERT INTO tb (id,card_no) VALUES ('b1', '6222')`, nil)
+	if err == nil {
+		t.Fatal("跨表事务写掩码列应被策略拒绝")
+	}
+	// 越权的那条被拒后事务整体不能提交，ta 里的 a1 也不能留下。
+	if _, cerr := s.Exec(`COMMIT`, nil); cerr == nil {
+		t.Fatal("被策略拒绝后 COMMIT 不应成功")
+	}
+	check := New(base).Session()
+	checkRows(t, mustExec(t, check, `SELECT id FROM ta`), "")
+}
+
+// 语句在进入执行器之前被拒（API 层策略/守卫）也要把事务标脏：
+// 否则同一事务里已经被缓冲的写照常提交，而调用方拿到的是「这条被拒绝」——
+// 它会以为整笔没生效，实际上一半生效了。
+func TestAbortMarksTransactionFailed(t *testing.T) {
+	dir, err := os.MkdirTemp("", "lidb-sql-abort")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	eng, err := engine.Open(engine.Options{Dir: dir, MemtableSize: 1 << 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	db := New(EngineStore{S: eng})
+
+	s := db.Session()
+	mustExec(t, s, `CREATE TABLE tab (id TEXT PRIMARY KEY, n INT)`)
+	if _, err := s.Exec(`BEGIN`, nil); err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, s, `INSERT INTO tab (id,n) VALUES ('x', 1)`)
+	if s.TxStatus() != 'T' {
+		t.Fatalf("事务内状态应为 T，实际 %c", s.TxStatus())
+	}
+	s.Abort()
+	if s.TxStatus() != 'E' {
+		t.Fatalf("Abort 后状态应为 E，实际 %c", s.TxStatus())
+	}
+	if _, err := s.Exec(`COMMIT`, nil); err == nil {
+		t.Fatal("被标脏的事务不能提交成功")
+	}
+	cnt := mustExec(t, db.Session(), `SELECT COUNT(*) FROM tab`)
+	checkRows(t, cnt, "0")
+	// 事务外调用是空操作，不能把「没在事务里」变成错误。
+	db.Session().Abort()
 }

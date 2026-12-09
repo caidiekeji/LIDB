@@ -152,6 +152,16 @@ func (s *Session) TxStatus() byte {
 	return 'T'
 }
 
+// Abort 把当前事务标记为出错：后续语句一律拒绝、COMMIT 报错、只能 ROLLBACK。
+// 用于「语句在进入执行器之前就被拒」的路径（API 层的策略/守卫拒绝）——
+// 同一条越权语句走 SQL 层报错时事务会失败，走 API 层拒绝时也必须失败，
+// 否则调用方在两种拒绝下拿到的事务状态不同：前者整笔回滚，后者会把已缓冲的写照常提交。
+func (s *Session) Abort() {
+	if s.tx != nil {
+		s.tx.failed = true
+	}
+}
+
 // Exec 执行一条 SQL，参数按 $1..$n 或 ? 顺序绑定。
 func (s *Session) Exec(sql string, args []Value) (*Result, error) {
 	if s.tx != nil && s.tx.failed {

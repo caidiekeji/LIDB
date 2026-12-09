@@ -117,6 +117,15 @@ func (d *DB) EarliestTs() uint64 {
 // 实现为多源流式归并：内存表与各层文件各出一个迭代器，按内部键归并后
 // 每个 user key 取首个可见版本，内存占用与结果规模成正比，而不是与数据总量成正比。
 func (s *Snapshot) Scan(start, end string, limit int) ([]KV, error) {
+	return s.ScanBudget(start, end, limit, 0)
+}
+
+// ScanBudget 是带字节预算的 Scan：累计返回值字节达到 maxBytes 就收尾（至少返回一条，
+// 否则调用方拿不到推进游标会死循环）。limit<=0 / maxBytes<=0 表示对应维度不限。
+//
+// 为什么必须在库层限而不是调用方限：Scan 会把命中的每个 value 复制出来，调用方
+// 拿到结果时内存已经分配完了——按条数限流挡不住大 value（1000 条 × 1MB = 1GB）。
+func (s *Snapshot) ScanBudget(start, end string, limit, maxBytes int) ([]KV, error) {
 	if err := s.checkHistory(); err != nil {
 		return nil, err
 	}
@@ -145,6 +154,7 @@ func (s *Snapshot) Scan(start, end string, limit int) ([]KV, error) {
 	}
 
 	out := make([]KV, 0, 32)
+	got := 0
 	seen := ""
 	hasSeen := false
 	for mi.valid() {
@@ -161,7 +171,11 @@ func (s *Snapshot) Scan(start, end string, limit int) ([]KV, error) {
 		seen, hasSeen = e.k.user, true
 		if !e.del {
 			out = append(out, KV{Key: e.k.user, Value: append([]byte(nil), e.v...), Ts: e.k.ts})
+			got += len(e.v)
 			if limit > 0 && len(out) >= limit {
+				break
+			}
+			if maxBytes > 0 && got >= maxBytes {
 				break
 			}
 		}
