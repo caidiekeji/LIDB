@@ -25,6 +25,12 @@ type DocStore interface {
 	DeleteRange(table, idPrefix string, limit int) (int, uint64, error)
 }
 
+// ListPageDescStore 是可选能力：按主键降序取一页（「最新 N 条」列表）。
+// 引擎与分片层都实现了；内存测试 store 没实现时，SQL 层退回全表排序。
+type ListPageDescStore interface {
+	ListPageDesc(table, idPrefix, before string, limit int) (engine.Page, error)
+}
+
 // SnapStore 是可选能力：能按历史提交序号读（可重复读 / 时间旅行）。
 // 引擎与分片层都实现了它；内存测试 store 没实现时，隔离级别语法仍可用，
 // 但会退回「读最新」并在 BEGIN 时明确告知不支持。
@@ -205,6 +211,52 @@ func (s EngineStore) Count(table string) (int64, error) {
 		return src.CountRecords(table, "")
 	}
 	return 0, fmt.Errorf("count not supported by this store")
+}
+
+// ScanPagePrefix 从「主键以 prefix 开头」的第一条开始取一页。
+//
+// 引擎的 ListPage 本来就有 idPrefix 参数（REST 的游标列表一直在用），
+// 但 SQL 层此前一律传空串：`WHERE id LIKE 'post:1:%' ORDER BY id LIMIT 20`
+// 于是退化成「全表扫一遍再排序」。实测 12 万行 419ms，接上之后是 O(20)。
+func (s EngineStore) ScanPagePrefix(table, prefix, after string, limit int) ([]Row, bool, error) {
+	page, err := s.S.ListPage(table, prefix, after, limit)
+	if err != nil {
+		return nil, false, err
+	}
+	return toRows(page.Records), page.More, nil
+}
+
+// DescPageStore 是可选能力：按主键前缀逆序取一页。DescPageOK 报告底层是否真支持，
+// 让 SQL 层在选择执行路径前就能判定，而不是「先用后失败」。
+type DescPageStore interface {
+	ScanPagePrefixDesc(table, prefix, before string, limit int) ([]Row, bool, error)
+	DescPageOK() bool
+}
+
+// DescPageOK 报告底层 store 能否按主键降序取页。
+func (s EngineStore) DescPageOK() bool {
+	_, ok := s.S.(ListPageDescStore)
+	return ok
+}
+
+// errNoPrefixPath 表示底层 store 不支持按主键前缀取页；调用方据此退回全表扫。
+var errNoPrefixPath = errors.New("sql: store does not support prefix page scan")
+
+// errNoDesc 表示底层 store 不支持按主键降序取页；调用方据此退回全表排序。
+var errNoDesc = errors.New("sql: store does not support descending key scan")
+
+// ScanPagePrefixDesc 从「主键以 prefix 开头、且小于 before」的最大一条开始逆序取一页。
+// 对应「最新 N 条」这类列表：论坛新帖、笔记列表、订单列表的默认排序都是主键降序。
+func (s EngineStore) ScanPagePrefixDesc(table, prefix, before string, limit int) ([]Row, bool, error) {
+	ls, ok := s.S.(ListPageDescStore)
+	if !ok {
+		return nil, false, errNoDesc
+	}
+	page, err := ls.ListPageDesc(table, prefix, before, limit)
+	if err != nil {
+		return nil, false, err
+	}
+	return toRows(page.Records), page.More, nil
 }
 
 func (s EngineStore) ScanPage(table, after string, limit int) ([]Row, bool, error) {

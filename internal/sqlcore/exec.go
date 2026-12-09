@@ -842,9 +842,26 @@ func (s *Session) selectRows(x *SelectStmt, args []Value) (*Result, error) {
 		return &Result{Columns: []string{name}, Rows: [][]Value{{IntVal(n)}}, Tag: "SELECT 1", Affected: 1}, nil
 	}
 
-	rows, err := s.match(x.Table, sc, x.Where, args, !needAll)
-	if err != nil {
-		return nil, err
+	// 主键前缀/下界列表：这是「最新 N 条」「某用户下的 N 条」这类列表页的形态。
+	// 引擎的 ListPage 本来就支持 idPrefix（REST 游标列表在用），SQL 层此前没接上，
+	// 于是 `WHERE id LIKE 'p:%' ORDER BY id LIMIT 20` 退化成全表扫 + 排序（12 万行 419ms）。
+	// 命中时直接按前缀取 limit 条，复杂度 O(log n + N)；不命中就走原路径，语义不变。
+	var rows []Row
+	fastList := false
+	if !needAll {
+		if r, ok, err := s.pkPrefixList(x, sc, args); ok {
+			if err != nil {
+				return nil, err
+			}
+			rows, fastList = r, true
+		}
+	}
+	if !fastList {
+		var err error
+		rows, err = s.match(x.Table, sc, x.Where, args, !needAll)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// 窗口函数：在 WHERE 之后、ORDER BY / LIMIT 之前作用在整个结果集上
@@ -861,10 +878,12 @@ func (s *Session) selectRows(x *SelectStmt, args []Value) (*Result, error) {
 	}
 
 	// ORDER BY：单键且无 WHERE 过滤时直接走排序索引，避免全表排序
-	sortRowsTyped(rows, x.OrderBy, sc)
+	if !fastList {
+		sortRowsTyped(rows, x.OrderBy, sc)
 
-	// OFFSET / LIMIT
-	rows = sliceRows(rows, x.Offset, x.Limit)
+		// OFFSET / LIMIT
+		rows = sliceRows(rows, x.Offset, x.Limit)
+	}
 
 	res := &Result{Columns: selectColumns(sc, x.Items)}
 	for _, r := range rows {
@@ -1304,14 +1323,32 @@ func sortRows(rows []Row, keys []OrderKey) {
 	sortRowsTyped(rows, keys, nil)
 }
 
+// sortRowsTyped 按 ORDER BY 键排序。
+//
+// 比较器里不能解整行 JSON：sort.SliceStable 要做 O(n log n) 次比较，若每次比较都调用
+// typedVals(doc) 把整行反序列化，成本是「比较次数 × 2 次解码」。实测 12 万行
+// `ORDER BY id DESC LIMIT 20` 要 6.05 秒（同一张表 count(*) 只要 99ms），而
+// 「最新 N 条」是论坛、笔记、订单列表的默认形态——这个量级直接等于不可用。
+//
+// 改成先把每行的排序键值解一次，比较阶段只读数组；语义一字未改（同一套 NULL 规则、
+// 同一个 cmpValues、仍然 SliceStable 保证稳定）。键值与行必须绑在一起排序：
+// 只排序行会让下标错位，所以用 entry 包一层再回写。
 func sortRowsTyped(rows []Row, keys []OrderKey, sc *Schema) {
-	if len(keys) == 0 {
+	if len(keys) == 0 || len(rows) < 2 {
 		return
 	}
-	sort.SliceStable(rows, func(i, j int) bool {
-		vi, vj := sc.typedVals(rows[i].Doc), sc.typedVals(rows[j].Doc)
-		for _, k := range keys {
-			a, b := vi[k.Col], vj[k.Col]
+	type entry struct {
+		idx int
+		key []Value
+	}
+	entries := make([]entry, len(rows))
+	for i := range rows {
+		entries[i] = entry{idx: i, key: sortKeyVals(rows[i].Doc, keys, sc)}
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		vi, vj := entries[i].key, entries[j].key
+		for k, ord := range keys {
+			a, b := vi[k], vj[k]
 			// NULL 恒排最后，与 PG 的默认顺序不同；这条差异写进文档，不静默改变语义。
 			if a.IsNull() != b.IsNull() {
 				return b.IsNull()
@@ -1323,13 +1360,52 @@ func sortRowsTyped(rows []Row, keys []OrderKey, sc *Schema) {
 			if incomparable || c == 0 {
 				continue
 			}
-			if k.Desc {
+			if ord.Desc {
 				return c > 0
 			}
 			return c < 0
 		}
 		return false
 	})
+	out := make([]Row, len(rows))
+	for i, e := range entries {
+		out[i] = rows[e.idx]
+	}
+	copy(rows, out)
+}
+
+// sortKeyVals 只解出排序需要的那几列。
+//
+// 为什么不再用 typedVals：它把整行解成 map 并对每个字段调 fromJSON，而行里通常
+// 有十来个业务字段，排序键只有一个。只对需要的列做 fromJSON 能省掉大部分转换
+// （实测 12 万行从 633ms 降到 313ms，同一张表 count(*) 是 108ms）。
+// decimal 仍按列的声明类型还原，否则排序会和 WHERE 里的比较用两套规则。
+func sortKeyVals(doc json.RawMessage, keys []OrderKey, sc *Schema) []Value {
+	kv := make([]Value, len(keys))
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(doc, &obj); err != nil {
+		return kv
+	}
+	for i := range keys {
+		if raw, ok := obj[keys[i].Col]; ok {
+			kv[i] = fromJSON(raw)
+		}
+	}
+	for i := range keys {
+		if kv[i].K != KText {
+			continue
+		}
+		typ, ok := "", false
+		if sc != nil {
+			typ, ok = sc.colType(keys[i].Col)
+		}
+		if ok && typ == "decimal" {
+			if d, err := ParseDec(kv[i].S); err == nil {
+				kv[i] = d
+			}
+		}
+	}
+	return kv
 }
 
 func sliceRows(rows []Row, offset, limit int) []Row {
@@ -1419,4 +1495,200 @@ func checkSingleTableQuals(x *SelectStmt) error {
 		return err
 	}
 	return nil
+}
+
+// pkPrefixCond 从 WHERE 里认出「主键以某个前缀开头」或「主键不早于某个值」。
+//
+// 只接受「WHERE 全部由主键条件组成」这一种形状：fast path 取到 limit 条后不再
+// 对其余列做过滤，混进别的列条件就会多给行。宁可退回全表扫（慢但正确），
+// 也不能为了快而改变结果集。
+func pkPrefixCond(where Expr, sc *Schema, args []Value) (prefix, after string, ok bool) {
+	if where == nil {
+		return "", "", false
+	}
+	var like, gt bool
+	var walk func(Expr) bool
+	walk = func(e Expr) bool {
+		b, isBin := e.(*BinaryExpr)
+		if !isBin {
+			return false
+		}
+		if b.Op == "and" {
+			return walk(b.L) && walk(b.R)
+		}
+		col, isCol := b.L.(*ColExpr)
+		if !isCol || !strings.EqualFold(col.Name, sc.Primary) || hasCol(b.R) {
+			return false
+		}
+		v, err := eval(b.R, nil, args)
+		if err != nil || v.IsNull() || v.K != KText {
+			return false
+		}
+		switch b.Op {
+		case "like":
+			// 只认「固定前缀 + 结尾 %」：中间或开头带通配符的无法变成前缀扫描。
+			p := v.S
+			if !strings.HasSuffix(p, "%") || strings.ContainsAny(strings.TrimSuffix(p, "%"), "%_") {
+				return false
+			}
+			if like { // 两个 LIKE 没法合成一个前缀
+				return false
+			}
+			like, prefix = true, strings.TrimSuffix(p, "%")
+		case ">=":
+			// 引擎的 ListPage 只有两种下界：idPrefix（前缀区间内）和 after（严格大于）。
+			// 「包含下界 + 无上界」没有对应的扫描口子，硬塞进 idPrefix 会把结果截成
+			// 「以该值开头」的那一小段（实测 `id >= 'b109990' LIMIT 5` 只回 1 行）。
+			// 所以 >= 一律交给原路径：慢但正确。游标翻页用 `> last`，分类列表用 LIKE 前缀。
+			return false
+		case ">":
+			if gt {
+				return false
+			}
+			gt = true
+			after = v.S
+		default:
+			// = 已由 pkEquality 处理；<、<=、!= 有上界或排除语义，
+			// 引擎的 ListPage 只有下界，带上界的查询退回原路径。
+			return false
+		}
+		return true
+	}
+	if !walk(where) {
+		return "", "", false
+	}
+	if !like && !gt {
+		return "", "", false
+	}
+	// 前缀与严格下界同时出现时，下界必须落在前缀区间内；否则真实结果为空而前缀扫描
+	// 会返回别的行——这种形状不猜，退回原路径。
+	if like && gt && after != "" && !strings.HasPrefix(after, prefix) {
+		return "", "", false
+	}
+	return prefix, after, true
+}
+
+// pkPrefixPlan 判定这条 SELECT 能否下推成引擎的主键有序区间扫描，并给出区间参数。
+// 执行器（pkPrefixList）和 EXPLAIN 共用这一处判定：计划里说走的路径，必须就是执行
+// 真正走的那条，否则运维按 EXPLAIN 做判断会被骗。
+func (s *Session) pkPrefixPlan(x *SelectStmt, sc *Schema, args []Value) (prefix, cursor string, desc, ok bool) {
+	// needAll（聚合 / GROUP BY / DISTINCT）要先拿到全部行，前缀页拿不全。
+	if x.GroupBy != nil || hasAggInList(x.Items) || x.Distinct {
+		return "", "", false, false
+	}
+	if s.tx != nil || s.readTs != 0 {
+		return "", "", false, false
+	}
+	if x.Limit <= 0 || len(x.OrderBy) > 1 {
+		return "", "", false, false
+	}
+	if len(x.OrderBy) == 1 {
+		o := x.OrderBy[0]
+		if !strings.EqualFold(o.Col, sc.Primary) {
+			return "", "", false, false
+		}
+		desc = o.Desc
+	}
+	// 底层能力也纳入判定：否则 EXPLAIN 说走逆序扫描、执行却因 store 不支持而退回
+	// 全表排序，计划与执行再次脱节。
+	if x.Where == nil {
+		// 没有 WHERE 的「按主键顺序取一页」是最常见的列表形态（最新 N 条 / 前 N 条），
+		// 整个表就是一个区间，等价性显然。
+		prefix, cursor, ok = "", "", true
+	} else {
+		prefix, cursor, ok = pkPrefixCond(x.Where, sc, args)
+	}
+	if !ok {
+		return "", "", false, false
+	}
+	if desc {
+		ds, has := s.db.store.(DescPageStore)
+		if !has || !ds.DescPageOK() {
+			return "", "", false, false
+		}
+	} else {
+		if _, has := s.db.store.(interface {
+			ScanPagePrefix(table, prefix, after string, limit int) ([]Row, bool, error)
+		}); !has {
+			return "", "", false, false
+		}
+	}
+	return prefix, cursor, desc, true
+}
+
+// pkPrefixList 走主键前缀/下界直接取一页（升序正扫，降序反扫）。
+//
+// 触发条件全部是「能证明等价」的：
+//   - 单表、非聚合（needAll 已在调用处排除）；
+//   - 不在事务里、不在快照读里（事务内的写只在 overlay 里，前缀扫描看不到它）；
+//   - WHERE 全部是主键条件；
+//   - 有 LIMIT（没有 limit 就要全量，前缀扫描没有优势）；
+//   - 降序只在「纯前缀」时下推：`id > 'x' ORDER BY id DESC` 需要「小于上界且大于
+//     下界」的双向区间，引擎的逆序扫描只能表达上界，所以退回原路径（慢但正确）。
+func (s *Session) pkPrefixList(x *SelectStmt, sc *Schema, args []Value) ([]Row, bool, error) {
+	prefix, after, desc, ok := s.pkPrefixPlan(x, sc, args)
+	if !ok {
+		return nil, false, nil
+	}
+	need := x.Offset + x.Limit
+	if need <= 0 {
+		return nil, false, nil
+	}
+	if desc {
+		if after != "" {
+			return nil, false, nil
+		}
+		pl, ok := s.db.store.(DescPageStore)
+		if !ok {
+			return nil, false, nil
+		}
+		var out []Row
+		cursor := ""
+		for len(out) < need {
+			batch := need - len(out)
+			if batch > pageSize {
+				batch = pageSize
+			}
+			rows, more, err := pl.ScanPagePrefixDesc(x.Table, prefix, cursor, batch)
+			if err != nil {
+				return nil, true, err
+			}
+			out = append(out, rows...)
+			if !more || len(rows) == 0 {
+				break
+			}
+			cursor = rows[len(rows)-1].ID
+		}
+		if x.Offset >= len(out) {
+			return nil, true, nil
+		}
+		return out[x.Offset:], true, nil
+	}
+	pl, ok := s.db.store.(interface {
+		ScanPagePrefix(table, prefix, after string, limit int) ([]Row, bool, error)
+	})
+	if !ok {
+		return nil, false, nil
+	}
+	var out []Row
+	cursor := after
+	for len(out) < need {
+		batch := need - len(out)
+		if batch > pageSize {
+			batch = pageSize
+		}
+		rows, more, err := pl.ScanPagePrefix(x.Table, prefix, cursor, batch)
+		if err != nil {
+			return nil, true, err
+		}
+		out = append(out, rows...)
+		if !more || len(rows) == 0 {
+			break
+		}
+		cursor = rows[len(rows)-1].ID
+	}
+	if x.Offset >= len(out) {
+		return nil, true, nil
+	}
+	return out[x.Offset:], true, nil
 }

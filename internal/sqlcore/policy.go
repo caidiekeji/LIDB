@@ -138,6 +138,37 @@ func (s *PolicyStore) ScanPage(table, after string, limit int) ([]Row, bool, err
 	})
 }
 
+// ScanPagePrefix / ScanPagePrefixDesc：带策略的 Key 也要能享受主键区间下推。
+// 直接转发会绕过行策略，所以在 paged() 里逐行过 allowRow + 列掩码——与全表扫同一条过滤路径，
+// 不会出现「同一把 Key，翻页走快路径时看到别人的行」。
+func (s *PolicyStore) ScanPagePrefix(table, prefix, after string, limit int) ([]Row, bool, error) {
+	st, ok := s.Store.(interface {
+		ScanPagePrefix(table, prefix, after string, limit int) ([]Row, bool, error)
+	})
+	if !ok {
+		return nil, false, errNoPrefixPath
+	}
+	return s.paged(table, limit, func(cursor string, n int) ([]Row, bool, error) {
+		return st.ScanPagePrefix(table, prefix, cursor, n)
+	})
+}
+
+func (s *PolicyStore) ScanPagePrefixDesc(table, prefix, before string, limit int) ([]Row, bool, error) {
+	st, ok := s.Store.(DescPageStore)
+	if !ok || !st.DescPageOK() {
+		return nil, false, errNoDesc
+	}
+	return s.paged(table, limit, func(cursor string, n int) ([]Row, bool, error) {
+		return st.ScanPagePrefixDesc(table, prefix, cursor, n)
+	})
+}
+
+// DescPageOK 报告底层能否逆序取页（策略包装不改变这个能力）。
+func (s *PolicyStore) DescPageOK() bool {
+	st, ok := s.Store.(DescPageStore)
+	return ok && st.DescPageOK()
+}
+
 func (s *PolicyStore) ByField(table, field string, val Value, after string, limit int) ([]Row, bool, error) {
 	return s.paged(table, limit, func(cursor string, n int) ([]Row, bool, error) {
 		return s.Store.ByField(table, field, val, cursor, n)

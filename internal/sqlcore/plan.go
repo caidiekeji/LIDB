@@ -285,6 +285,32 @@ func (s *Session) explain(x *ExplainStmt, args []Value) (*Result, error) {
 		return nil, err
 	}
 	head := ctx.buildJoinPlan(p, sel, args)
+	// 主键前缀下推要如实写进计划：执行器命中 pkPrefixList 时根本不排序、也不全表
+	// 扫，若计划仍写 Sort + SeqScan，运维会据此误判"这张表缺索引"。
+	pushed := false
+	if len(p.steps) == 1 {
+		tab := ctx.tables[p.steps[0].tab]
+		if prefix, after, isDesc, ok := s.pkPrefixPlan(sel, tab.sc, args); ok && !(isDesc && after != "") {
+			pushed = true
+			line := fmt.Sprintf("RangeScan %s ON %s", tab.key, tab.sc.Primary)
+			if prefix != "" {
+				line = fmt.Sprintf("PrefixScan %s ON %s prefix=%q", tab.key, tab.sc.Primary, prefix)
+				if after != "" {
+					line += fmt.Sprintf(" AND %s > %q", tab.sc.Primary, after)
+				}
+			} else if after != "" {
+				line += fmt.Sprintf(" > %q", after)
+			} else {
+				line += "（整表主键区间）"
+			}
+			if isDesc {
+				line += " — 引擎按主键逆序取一页（无全表扫、无排序）"
+			} else {
+				line += " — 引擎按主键顺序取一页（无全表扫、无排序）"
+			}
+			head = []string{line}
+		}
+	}
 	// 顺序重排要写在计划里：这是优化器真的做了决定的地方
 	if len(p.steps) > 1 {
 		names := make([]string, len(p.steps))
@@ -320,7 +346,7 @@ func (s *Session) explain(x *ExplainStmt, args []Value) (*Result, error) {
 	if sel.Distinct {
 		head = append([]string{"Distinct"}, indentLines(head)...)
 	}
-	if len(sel.OrderBy) > 0 {
+	if len(sel.OrderBy) > 0 && !pushed {
 		parts := make([]string, len(sel.OrderBy))
 		for i, o := range sel.OrderBy {
 			dir := "ASC"

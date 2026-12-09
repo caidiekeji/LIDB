@@ -566,6 +566,18 @@ curl -s -X POST http://127.0.0.1:9712/v2/sql \
 解析器、执行器、优化器都是自研的；不支持的写法直接报错，不会静默返回错结果。`UPDATE` / `DELETE`
 不带 `WHERE` 也会被拒绝（要清空表请 `DROP TABLE`）。
 
+**列表页怎么写才快**（0.23.1 起，实测 12 万行）：
+
+- 主键有序翻页是**走的区间扫描**，毫秒级：`ORDER BY id [DESC] LIMIT n`、`WHERE id LIKE 'p:1:%' ORDER BY id [DESC] LIMIT n`、
+  `WHERE id > 'last' ORDER BY id LIMIT n`。`EXPLAIN` 会显示 `PrefixScan` / `RangeScan`，看到 `SeqScan` 就是没走。
+- 两类写下来不下推（结果对，但慢）：`id >= 'x'`（引擎只有前缀区间和严格大于，没有「含下界的无上界区间」）、
+  `WHERE id > 'x' ORDER BY id DESC`（逆序扫描只能表达上界）。
+- **按时间排序的列表，请把时间做进主键**：`post:<board>:<ts>:<seq>`、`note:<user>:<ts>:<id>`。
+  这样「某个板块最新 20 条」「某个用户最近笔记」都是前缀 + 逆序，毫秒级；
+  写成 `ORDER BY created_at DESC` 则是全表内存排序（12 万行约 0.44 秒，随行数线性涨）。
+- `ORDER BY <非主键列>` 不做排序索引下推，原因见 README「仍不支持」——索引里同值行的次序与稳定排序不同，
+  在 LIMIT 边界上会返回不同的行。
+
 **三件必须知道的事**：
 
 1. 一次请求只收一条语句。要跨请求的多语句事务，请求体里带同一个 `session` 字段（空闲 2 分钟回收，

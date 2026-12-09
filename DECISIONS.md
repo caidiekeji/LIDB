@@ -1261,3 +1261,67 @@ token 在 `witness.token`（0600），状态在 `witness.state`。主库带 `-wi
 `lidbctl snapshot health-023`（19 文件 32.9MB/1389ms）+ `lidbctl check` 1.179s 通过、
 仲裁者 GET 显示 holder 为生产主库。
 
+
+## ADR-059：SQL 列表页性能——排序键预计算 + 主键区间下推（0.23.1）
+
+**背景**：0.23.0 上线后在生产库（14 表 12.4 万行）实测「能不能上线」时发现，
+最普通的列表查询慢到不可用：`SELECT id FROM benchn ORDER BY k DESC LIMIT 20` **10.19s**，
+`... ORDER BY id DESC LIMIT 20` **6.05s**，而同表 `count(*)` 只要 99ms。三类目标业务
+（电商订单列表、论坛帖子列表、笔记列表）的首页都是「按某列倒序取 N 条」，这个形状不能上线。
+
+**根因一：比较器里做整行反序列化**。`internal/sqlcore/exec.go` 的 `sortRowsTyped` 把
+「取第 i 个排序键」写成 `sc.typedVals(doc)`——每次比较都 `json.Unmarshal` 整行；
+`sort.SliceStable` 在 12 万行上是 O(n log n)≈200 万次比较，等于 400 万次解码。
+修法：排序前把每行的排序键算一次存成 `entry{idx, key}`，比较只比已算好的值（只排行
+会让后面的下标错位，所以回写时按 idx）；新增 `sortKeyVals` 只对 ORDER BY 用到的列做
+`fromJSON`（decimal 仍按列类型还原，避免浮点/大整数比错）。
+实测：`ORDER BY id DESC LIMIT 20` 6053ms→**717ms**，`ORDER BY k DESC` 10192ms→**437ms**。
+
+**根因二：SQL 层从来没接上引擎已有的区间扫描**。引擎 `ListPage(table, idPrefix, after, limit)`
+一直支持按主键前缀取一页（REST 游标列表在用），`ListPageDesc(table, idPrefix, before, limit)`
+也早就实现了逆序翻页；SQL 层一律传空串、然后全表扫再排序。
+修法：`EngineStore.ScanPagePrefix` / `ScanPagePrefixDesc` + `Session.pkPrefixPlan` 判定，
+命中时跳过 `sortRowsTyped`/`sliceRows`。判定条件全部是「能证明等价」的：
+单表、非聚合/GROUP BY/DISTINCT、不在事务与快照读里（事务内的写只在 overlay，前缀扫看不到）、
+有 LIMIT、ORDER BY 为空或只有主键（升降序皆可）、WHERE 全为主键条件。
+
+**下推边界（宁可慢，不许错）**：
+- `id >= 'x'` **不下推**。引擎只有 `idPrefix`（前缀区间）和 `after`（严格大于）两种下界，
+  没有「包含下界 + 无上界」。实测硬塞进 idPrefix 会把结果截成「以该值开头」那一小段：
+  `id >= 'b109990' LIMIT 5` 只回 1 行。所以 `>=` 一律走原路径（818ms，结果正确 5 行）。
+- `ORDER BY id DESC` 只在**纯前缀**时下推；`id > 'x' ORDER BY id DESC` 需要双向区间，
+  逆序扫描只能表达上界，退回原路径。
+- `ORDER BY <非主键列>` 不下推排序索引（见下）。
+
+**EXPLAIN 必须和执行一致**。第一版只在执行器里加了下推，EXPLAIN 仍打印 `Sort + SeqScan`，
+运维看到会以为「这张表缺索引」。现在 `pkPrefixPlan` 是执行器与 EXPLAIN 共用的**唯一**判定，
+且把「底层 store 是否支持逆序扫描」也纳入（否则 memStore 场景下计划又说谎）。
+EXPLAIN 现在输出 `PrefixScan t ON id prefix="p:1:" — 引擎按主键顺序取一页（无全表扫、无排序）`、
+`RangeScan t ON id > "b100"`、`RangeScan t ON id（整表主键区间） — 引擎按主键逆序取一页`。
+回归 `TestExplainReflectsPkPrefixPushdown` 断言「命中时说 PrefixScan 且不出现 Sort/SeqScan」、
+「不命中时说 SeqScan+Sort」、「store 不支持降序时不许谎报」。
+
+**为什么不把 `ORDER BY k`（已声明排序键的列）也下推成排序索引扫描**：
+引擎 `QueryOrderedDesc` 能按排序索引翻页，但索引里的次序是「排序值 + id」，
+同值的行按 id 升序，逆序扫描时同值行变成 id 降序；而内存排序是稳定排序、同值行保持
+主键升序。ORDER BY 只约束了排序列，同值次序不确定，两种次序在 LIMIT 边界上会给出
+**不同的行**——分页时表现为某条记录既出现又消失。PG 也只在排序列唯一时才稳定，
+但这里没有唯一性约束可依赖，所以不做：0.45s 的慢是可接受的，错行不可接受。
+需要这种查询达到索引级速度时，正解是把序做成主键的一部分（如 `post:<board>:<ts>:<seq>`），
+那时走的是已经下推的主键区间扫描。
+
+**实测（12 万行 benchn，单机，3 次取后两次）**：
+| 查询 | 修前 | 修后 |
+|---|---|---|
+| `ORDER BY id DESC LIMIT 20` | 6053ms | **2.0ms** |
+| `ORDER BY id LIMIT 20` | — | **1.5ms** |
+| `WHERE id LIKE 'b10%' ORDER BY id LIMIT 20` | 419ms | **1.9ms** |
+| `WHERE id LIKE 'b10%' ORDER BY id DESC LIMIT 20` | — | **1.9ms** |
+| `WHERE id > 'b100' ORDER BY id LIMIT 20` | — | **1.2ms** |
+| `ORDER BY k DESC LIMIT 20`（非主键列） | 10192ms | **437ms** |
+| `count(*)` | 99ms | 61ms |
+
+正确性：`TestPkPrefixListMatchesFullScan` 对拍 15 种形状（含 4 种必须不许下推的：
+`>=`、DESC+下界、非主键条件、无 LIMIT、count）结果逐行一致；
+`TestPkPrefixListDoesNotScanWholeTable` 断言 `LIMIT 5` 时触碰行数 ≤10；
+`SELECT ... ORDER BY id DESC LIMIT 3 OFFSET 2` 实测回 `b99997,b99996,b99995`（OFFSET 语义正确）。
