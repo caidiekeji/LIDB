@@ -1,3 +1,5 @@
+2026-12-10 0.20.0 发布：commit 9282f87、tag v0.20.0、Release 475531926（六平台包 lidb-0.20.0-{linux,winows,darwin}×{amd64,arm64}，6 个资产 state=uploaded）
+2026-12-10 生产 9712 升级到 0.20.0：备份 data.bak-020、audit.anchor.bak-020（MANIFEST md5 一致），旧二进制存为 lidb-0.19.0；停服→换二进制→start.sh；14 张表逐表行数与升级前完全一致（合计 123888），audit verify ok=true checked=806 keyed=true，/v2/ready 200，httpcheck 228 项 0 失败，新指标 lidb_wal_sync_fails_total/lidb_wal_error 存在且为 0；17 个 SST 34MB 抽查无明文（6 字节以上中文命中 70 处，与随机数据期望值 72 一致，属字节巧合不是泄漏）
 2026-12-10 0.20.0 对抗性复审（对自己的产物再查一遍）修掉 4 项，每项都有「修复前实测 → 修复 → 反向验证」：
 ① P0 跨表事务绕过策略：`PolicyStore.BatchMulti` 直接透传底层 `Store.BatchMulti`，`Put`/`Batch` 走的行规则与列拒绝全被跳过。抽出唯一入口 `CheckWrite(table,id,doc)`（doc==nil 表示删除，先 `Get` 确认这行可见再判行策略），`Put`/`Batch`/`BatchMulti` 复用；`BatchMulti` 改「先判能力再校验」（原来把策略拒绝报成 `supported=false`+err，而 commit 先看 supported → 错误被吞、落回逐表兜底，校验等于没写）；`commit` 与 `BatchMulti` 两端都改错误优先
 ② 事务语义分裂：`guardSQL`/`guardDanger` 在 api2 层返回 403 时事务没标脏，实测「写 note 200 → 写被禁列 403 → COMMIT 200 且 note 落库」。新增 `Session.Abort()` + `App.abortSession`，两条 403 路径返回前把事务标脏；语义取「整笔回滚」（调用方只拿到 403，无法判断前面几条是否生效）
