@@ -617,6 +617,28 @@ sudo systemctl daemon-reload && sudo systemctl enable --now LIDB
 journalctl -u LIDB -f          # 看日志（含首次启动的 bootstrap key）
 ```
 
+### 没有 systemd 的机器：`scripts/supervisor-db.sh`
+
+单机/容器环境里常常没有 systemd，而**没人看护的进程迟早会不见了而你不知道**——
+0.22.0 升级时就撞到一次：生产进程在 01:24 之后消失，`out.log` 里没有 `stopped`（不是优雅退出），
+内核日志里也没有 OOM 记录，于是从「进程没了」到「人发现」之间没有任何信号。
+
+```bash
+cd /opt/lidb
+setsid nohup bash scripts/supervisor-db.sh >> supervisor-db.log 2>&1 &
+```
+
+每 5 秒检查一次（`CHECK_INTERVAL` 可改），判据是「`comm=lidb` 且命令行带 `-addr 0.0.0.0:9712`」，
+不匹配就调 `start.sh` 拉起来并记一行日志。两条硬规则：
+
+- **只认精确进程名 + 参数**：`pkill -f` 会连带杀掉命令行里含同一地址的从库、甚至自己的 shell（实测踩过）；
+- **进程在但 `/v2/health` 不答时只记日志、不杀**：它可能在刷盘或压实，
+  杀掉一个正在做正确事情的进程是更坏的故障。
+
+停库时先 `touch .supervisor-stop`，再停看护进程，否则它会把库立刻拉回来。
+
+实测：`kill -9` 生产进程（pid 21775）→ 5 秒后看护拉起新进程（pid 22007）→ `/v2/health` 200。
+
 ### Windows：注册成服务
 
 两种办法，选一个：
