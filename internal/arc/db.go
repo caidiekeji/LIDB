@@ -55,6 +55,18 @@ type Options struct {
 	// EncryptionOldKeys 是只读旧钥（在线轮换期间）：读时按文件头 keyID 挑，
 	// 写永远用 EncryptionKey。轮换完成、旧钥从参数里拿掉之后，库里就只剩一把钥。
 	EncryptionOldKeys [][]byte
+
+	// ReadOnlyReplica 让本地写入口直接拒绝（从库模式）：从库的数据只能来自 apply，
+	// 否则「从库比主库多一行」这种分裂在切换后无法解释。
+	ReadOnlyReplica bool
+	// SyncAck 在半同步复制模式下由上层提供：提交落盘后、返回调用方之前调用。
+	// 返回错误表示「这条提交已持久化，但副本没有确认」，上层应把它报给调用方
+	// （不能静默成功，也不能回滚——数据已经在 WAL 里了）。
+	SyncAck func(ts uint64) error
+	// ReplRetain 返回复制槽要求保留的最小 ts：flush 之后删旧 WAL 时，
+	// 只要文件里还有 ts 大于它的记录就必须留着——否则慢从库永远追不上（报 gap 重建）。
+	// nil 表示没有复制槽，按原逻辑立即删。主库可用 SetReplRetain 在运行期挂上。
+	ReplRetain func() uint64
 }
 
 func (o Options) norm() Options {
@@ -122,6 +134,11 @@ type DB struct {
 	// 避免磁盘持续故障时把 CPU 全烧在「重试-失败」上。
 	immRetryAt time.Time
 	flushFails uint64
+	// walTs 是「目录里每个 WAL 文件的最大提交序号」：复制槽据此决定删不删。
+	// 只在 Open 与刷盘清理时维护，受 d.mu 保护。
+	walTs map[string]uint64
+	// replicaRO 是从库写闸（1=只读）。用原子量而不是 opts：提升主库要在线生效。
+	replicaRO atomic.Bool
 	// immTs 是当前 imm 里最后一条提交的序号；lastFlushedTs 是最近一次成功刷盘的序号。
 	// 快照要用它来给副本贴「到了哪个点」的标签：写入口在换表时（持 writeMu + mu）取，
 	// 这是唯一没有并发写插入的瞬间；刷盘成功后落成 lastFlushedTs。
@@ -215,6 +232,9 @@ func Open(dir string, opts Options) (*DB, error) {
 		return nil, err
 	}
 	d.nextFile.Store(d.man.NextFile)
+	if opts.ReadOnlyReplica {
+		d.replicaRO.Store(true)
+	}
 
 	// 回放所有 WAL：崩溃可能发生在刷盘前后，全部回放可保证不丢数据。
 	// 两种后缀都要找：加密升级时目录里可能同时存在旧 .log 与新 .enc，
@@ -236,11 +256,13 @@ func Open(dir string, opts Options) (*DB, error) {
 	wals := append(plainWALs, encWALs...)
 	sort.Strings(wals)
 	var maxTs uint64
+	d.walTs = make(map[string]uint64, len(wals))
 	for _, p := range wals {
 		ts, err := replayWAL(p, d.mem, d.crypt)
 		if err != nil {
 			return nil, err
 		}
+		d.walTs[p] = ts
 		if ts > maxTs {
 			maxTs = ts
 		}
@@ -305,11 +327,18 @@ func Open(dir string, opts Options) (*DB, error) {
 			return nil, err
 		}
 	}
+	// 删旧 WAL：数据已经落成 SST（上面 flush 过），本地重放不需要它们了。
+	// 例外是复制槽：从库还没拿到的记录只存在于这些文件里，删了就是让从库去重建。
 	cur := d.wal.path
 	for _, p := range wals {
-		if p != cur {
-			_ = os.Remove(p)
+		if p == cur {
+			continue
 		}
+		if d.mustRetainWAL(d.walTs[p], d.replRetainFloor()) {
+			continue // 从库还需要这一段
+		}
+		_ = os.Remove(p)
+		delete(d.walTs, p)
 	}
 	d.bgWG.Add(1)
 	go d.maintenance()
@@ -440,6 +469,15 @@ func (d *DB) write(ops []op) (uint64, error) {
 		return ts, fmt.Errorf("%w: %v (this commit is visible to readers but not confirmed durable; the engine now rejects writes until restart)", ErrWALSyncFailed, err)
 	}
 
+	// 半同步复制：本地已持久化，但副本没确认时把这件事报给调用方。
+	// 数据不会回滚（已在 WAL 里），错误文案必须让调用方明白这一点，
+	// 否则它会以为「写失败了，重试安全」——重试会写两次。
+	if d.opts.SyncAck != nil {
+		if aerr := d.opts.SyncAck(ts); aerr != nil {
+			return ts, fmt.Errorf("%w: %v (this commit IS durable on the primary and visible to readers; retrying the same write will apply it twice)", ErrReplicaAckTimeout, aerr)
+		}
+	}
+
 	d.afterCommit(size)
 	return ts, nil
 }
@@ -449,6 +487,9 @@ func (d *DB) write(ops []op) (uint64, error) {
 //     然后在重启时一次性丢给 WAL 回放（RocksDB 同样把这类错误升级成只读）；
 //   - 内存表超过 4 倍阈值：后台已经跟不上，必须真背压，而不是无限吃内存。
 func (d *DB) admitWriteLocked() error {
+	if err := d.replicaGate(); err != nil {
+		return err
+	}
 	if d.syncErr != nil {
 		return fmt.Errorf("%w: %v", ErrWALSyncFailed, d.syncErr)
 	}
@@ -807,14 +848,53 @@ func (d *DB) flushImm(imm *memtable, ts uint64) error {
 	}
 	d.mu.Unlock()
 
+	// 复制槽要求保留的 WAL 不能删：从库还没拿到的记录只在这里。
+	// 判断按文件内最大 ts 做，保守但不会误删（宁可多留一段，也不让从库报 gap）。
+	floor := d.replRetainFloor()
+	d.mu.Lock()
 	for _, w := range stale {
+		maxTs := w.maxTs()
 		_ = w.close()
+		if d.mustRetainWAL(maxTs, floor) {
+			d.walTs[w.path] = maxTs // 留着给从库读
+			continue
+		}
 		_ = os.Remove(w.path)
+		delete(d.walTs, w.path)
 	}
+	d.mu.Unlock()
+	d.gcWAL(floor)
 	if err != nil {
 		d.scheduleRetry()
 	}
 	return err
+}
+
+// gcWAL 删掉已经全部落到复制槽水位以下的旧 WAL。
+// 每次刷盘都调一次：一是回收重启遗留的文件，二是从库追上之后把保留的段落掉。
+func (d *DB) gcWAL(floor uint64) {
+	if floor == 0 || len(d.walTs) == 0 {
+		return
+	}
+	d.mu.Lock()
+	cur := ""
+	if d.wal != nil {
+		cur = d.wal.path
+	}
+	var drop []string
+	for p, ts := range d.walTs {
+		if p == cur || ts > floor {
+			continue
+		}
+		drop = append(drop, p)
+	}
+	for _, p := range drop {
+		delete(d.walTs, p)
+	}
+	d.mu.Unlock()
+	for _, p := range drop {
+		_ = os.Remove(p)
+	}
 }
 
 // noteFatal 记录一个「必须拒绝写」的后台错误，并按指数退避排一次重试。

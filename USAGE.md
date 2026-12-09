@@ -802,12 +802,103 @@ curl -H 'X-Arc-Cluster-Token: s3cret' localhost:9712/v2/cluster/status
 数据复制走 `/v2/changes` 拉取或 `/v2/merge` 推送两条旁路（不是日志复制），
 冲突按 `(ts, origin)` LWW 合并。**「哪个节点是主」不保证永远一致，写之前要么问状态、要么按 409 改道。**
 
-### 只读副本
+### 日志复制：主从（0.22.0 起，真 HA）
+
+0.22.0 起有**物理 WAL 复制**：主库按提交序号（ts）把 WAL 记录吐给从库，从库按原 ts 落盘。
+从库的 `(ts, 数据)` 与主库逐条相同，所以提升（promote）之后不需要任何转换，也不需要
+「先追平再切」这种靠人判断的动作。
+
+> 与上一节 `-peers` 的区别：`-peers` 只有选主、没有复制（已做成启动即拦）。
+> 与 `./replica`（旁路逻辑复制）的区别：那个按 LWW 合并、丢事务边界，只适合跨版本追平；
+> 这里复制的是 WAL 本身，是给故障切换用的。
+
+**第一步：从库先建基线。** 空目录直接拉会拒绝启动（那不是「从头复制」，而是缺一截数据）：
+
+```bash
+# 主库在线快照（服务不停，0.21.0 起）
+./lidbctl snapshot -addr http://10.0.0.1:9712 -key <admin key> -label base
+# 还原到从库的目录（必须为空）
+./lidbctl restore -from ./snapshots/snap-base -to /data/r1
+```
+
+**第二步：主库开复制端点，从库跟随。**
+
+```bash
+# 主库：-repl-token 是复制专用密钥（不复用业务 Key：拿到它就能把全库拉走）
+./lidb -addr :9712 -dir /data/n1 -repl-token <repl secret>
+
+# 从库：只读，按主库的 ts 落盘
+./lidb -addr :9713 -dir /data/r1 -replica-of http://10.0.0.1:9712        -replica-id r1 -repl-token <repl secret>
+```
+
+从库会拒绝一切本地写（`read-only replica`），只接受 apply。起步自检：本地空而主库非空 → 报错要求
+先 bootstrap；本地比主库新 → 拒绝启动（它跟过别的主库）。
+
+**第三步：想看「从库追到哪」：**
+
+```bash
+curl -H 'X-Arc-Repl-Token: <repl secret>' localhost:9712/v2/repl/status
+# {"head_ts":[420],"replicas":{"r1#0":{"ts":420,"lag_secs":0,"stale":false}},
+#  "retain_floor":420,"sync_need":0,"sync_active":1}
+```
+
+主库据此保留 WAL：`retain_floor` 就是「所有活跃从库确认到的最小 ts」，删 WAL 不会越过它。
+从库落后超过 `-repl-stale-after`（默认 20s）就不再拖住水位——一个长期下线的从库不能让磁盘无限涨。
+
+**第四步：半同步（`-repl-sync N`）。** 要求 N 个从库确认后才返回：
+
+```bash
+./lidb -addr :9712 -dir /data/n1 -repl-token <s> -repl-sync 1 -repl-sync-timeout 2s
+```
+
+语义必须说清：超时返回的错误是 `replica did not acknowledge the commit in time`，
+**这条提交已经落盘且可读**，重试会写两次。这是半同步的固有代价——只能选「不等」（异步）
+或「等到死」（可用性归零），这里选明确失败。实测（本机三节点，need=2）：
+两个从库都在时写 18ms；停掉一个从库后写 2017ms 报错，且该行仍可 `SELECT` 到。
+
+写延迟由复制端点的**长轮询**决定，不是轮询间隔：从库追平后请求挂在主库
+（`-repl-hold`，默认 1s），主库下一次提交立刻返回。实测同一套配置：
+没有长轮询时每笔半同步写 200ms（= 轮询间隔），有长轮询后 13ms。
+
+`-repl-sync` 的启动闸门：主库启动时若**从未有从库注册过**槽，直接拒绝启动
+（否则每笔写都会失败，和「数据库坏了」无法区分）。从库注册过但此刻离线**不会**拦住启动——
+重启后从库一个轮询周期内就回来了。
+
+**第五步：切换（主库挂了）。** 旧的从库目录里有 `replica.state` 标记，**不带 `-promote` 起主库会被拒绝**
+（防双主是这类系统最贵的故障）：
+
+```bash
+# 1) 确认老主库已停（或已隔离），2) 清标记
+./lidbctl promote -dir /data/r1
+# 3) 起成主库（今后就是普通主库了）
+./lidb -addr :9713 -dir /data/r1 -repl-token <s>
+```
+
+实测演练（9750 主 + 9751/9762 两从，各 200/51 条）：写满 → `kill -9` 主 → 从库仍可读
+（53 条，含一条「未被确认但已提交」的写）→ `promote` → 新主可写且数据全在。
+
+**参数一览**
+
+| 参数 | 侧 | 作用 |
+| --- | --- | --- |
+| `-repl-token` | 两侧 | 复制端点密钥，同时是「从库认主库」的凭据 |
+| `-replica-of` | 从库 | 主库 URL；设置后本地写全部拒绝 |
+| `-replica-id` | 从库 | 槽名；默认取主机名，同一台机器重启后沿用自己的槽 |
+| `-repl-sync` / `-repl-sync-timeout` | 主库 | 半同步的副本数 / 单次等待上限 |
+| `-repl-stale-after` | 主库 | 多久没上报就不再计入 `-repl-sync`、不再拖住 WAL 水位 |
+| `-repl-hold` | 主库 | 复制端点长轮询上限（决定半同步写延迟） |
+| `-replica-poll` | 从库 | 空转时的轮询间隔（默认 50ms） |
+| `-promote` | 主库 | 离线清掉 `replica.state`（等价 `lidbctl promote`） |
+
+### 只读副本（旁路逻辑复制，0.19 及以前的做法）
 
 ```bash
 ./replica -upstream http://10.0.0.1:9712 -key <read key> -dir /data/replica -interval 2s
 ./replica -upstream http://10.0.0.1:9712 -key <read key> -dir /data/replica -once   # 一次性追平
 ```
+
+它按 `(ts, origin)` LWW 合并、不保留事务边界，所以**不能用来做故障切换**
+（切换后数据可能缺行/多行）。要 HA 用上一节的日志复制。
 
 ---
 

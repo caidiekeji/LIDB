@@ -132,7 +132,9 @@ go run ./tools/loadgen -url http://127.0.0.1:9712 -token $KEY -n 3000 -dim 64 -q
 | POST | `/v2/tables/{table}/verify-index?fix=1&limit=` | admin | 比对记录与字段索引、排序索引、TTL 两侧的派生键；`fix=1` 一次事务修完 |
 | POST | `/v2/collections/{name}/compact` | admin | 重建向量段（清墓碑与碎片），返回活条目与统计 |
 | GET | `/v2/collections/{name}/stats` | read | 段数、活跃段大小、活条目、墓碑、段字节 |
-| GET | `/v2/changes?since=&after=&limit=` | read | 增量变更流（含墓碑），供只读副本拉取；分片模式返回 501 |
+| GET | `/v2/changes?since=&after=&limit=` | read | 增量变更流（含墓碑），供只读副本拉取；分片模式按片导出 |
+| GET | `/v2/repl/wal?replica=&shard=&after=&applied=&limit=` | repl token | 主库吐 WAL 记录（长轮询；410=段已回收，409=从库领先） |
+| GET | `/v2/repl/status` | repl token | 各从库追到哪、槽水位、半同步需求 |
 | POST | `/v2/merge` | admin | 对端推送变更，按 `(ts,origin)` LWW 合并（集群内复制用） |
 | POST | `/v2/cluster/vote` · `/v2/cluster/heartbeat` · `GET /v2/cluster/status` | 集群密钥 | 选主用；不接受数据面 API Key |
 
@@ -314,7 +316,36 @@ CTE/递归 CTE/UNION/窗口帧/外键级联/ALTER/会话事务/隔离级别）�
 实测（2 核、2000 条 64 维、8 并发）：1 分片 1227 写/秒 + 5165 检索 QPS；4 分片 2779 写/秒 + 2886 检索 QPS。
 分片换来写并行，代价是检索扇出在多核不足时更慢——按机器核数和集合规模选，不要默认开。
 
-## 只读副本
+## 日志复制：主从（0.22.0 起，可做故障切换）
+
+```bash
+# 1) 从库先建基线（空目录直接拉会拒绝启动：那不是从头复制，而是缺一截）
+go run ./cmd/lidbctl snapshot -addr http://10.0.0.1:9712 -key $ADMIN_KEY -label base
+go run ./cmd/lidbctl restore -from ./snapshots/snap-base -to /data/r1
+
+# 2) 主库开复制端点，从库按主库的 ts 落盘
+go run ./cmd/lidb -addr :9712 -dir /data/n1 -repl-token $REPL_TOKEN
+go run ./cmd/lidb -addr :9713 -dir /data/r1 -replica-of http://10.0.0.1:9712 \
+       -replica-id r1 -repl-token $REPL_TOKEN
+
+# 3) 主库挂了：从库清标记、接管（不带 -promote 起主库会被拒，防双主）
+go run ./cmd/lidbctl promote -dir /data/r1
+go run ./cmd/lidb -addr :9713 -dir /data/r1 -repl-token $REPL_TOKEN
+```
+
+复制的是 WAL 本身：从库按 `ts == LastTs+1` **严格连续**应用（缺一段就报 gap 退出，绝不跳过去），
+拒绝本地写，所以从库的 `(ts, 数据)` 与主库逐条相同——提升后不需要转换。主库按每个从库的
+复制槽保留 WAL，从库落后超过 `-repl-stale-after` 就不再拖住水位。
+
+`-repl-sync N` 打开半同步：本地持久化之后等 N 个副本确认，超时返回
+`replica did not acknowledge the commit in time`——**这条提交已落盘且可读，重试会写两次**。
+写延迟靠复制端点的长轮询压到一次往返（实测 13ms，不开长轮询是 200ms = 轮询间隔）。
+
+实测（本机三节点）：`kill -9` 主库后从库读得到全部 53 条（含一条未 ack 但已提交的写），
+`promote` 后新主可写且 `SUM(v)=3559` 不变；`-repl-sync 2` 下停掉一个从库，写 2017ms 报错、
+该行仍可读。细节与参数表见 `USAGE.md` §5。
+
+## 只读副本（旁路逻辑复制，不能用于故障切换）
 
 ```bash
 # 一次性追平（初始化 / cron）
@@ -327,8 +358,9 @@ go run ./cmd/replica -upstream http://127.0.0.1:9712 -key $KEY -dir data/replica
 副本按 `/v2/changes` 拉「每键最新版本」并重放进本地引擎：记录、字段索引、HNSW 全部由引擎自己重建，
 不需要第二套索引逻辑；墓碑也在流里，删除会传播。checkpoint 存 `_replica.state`，重启从断点继续。
 
-边界：这条链路是「拉」，最终一致，不含共识；分片主库的变更流返回 501（没有全局有序 ts）；
-副本不复制 API Key，需要单独签发（通常只给 read）。
+边界：这条链路是「拉」、按 `(ts, origin)` LWW 合并，**不保留事务边界**，最终一致、不含共识；
+分片主库的变更流从 0.20.0 起按片导出（不是 501）；副本不复制 API Key，需要单独签发（通常只给 read）。
+要故障切换请用上一节的日志复制。
 
 ## 集群：自动选主 + 冲突合并
 

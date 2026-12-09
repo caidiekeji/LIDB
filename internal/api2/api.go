@@ -18,6 +18,7 @@ import (
 	"github.com/caidiekeji/LIDB/internal/cluster"
 	"github.com/caidiekeji/LIDB/internal/engine"
 	"github.com/caidiekeji/LIDB/internal/policy"
+	"github.com/caidiekeji/LIDB/internal/repl"
 	"github.com/caidiekeji/LIDB/internal/shard"
 	"github.com/caidiekeji/LIDB/internal/sqlcore"
 )
@@ -125,6 +126,14 @@ type App struct {
 	rl  *limiter
 	rls atomic.Uint64
 
+	// replTok / replSlots / replSrc 非空时开放复制端点（主库侧）。
+	replTok   string
+	replSlots *repl.Slots
+	replSrc   replSource
+	// replHold 是复制端点单次请求的最长等待（长轮询）：从库追平后请求挂在这里，
+	// 主库下一次提交立刻返回。默认 1s，0 表示不等待。
+	replHold time.Duration
+
 	// backupRoot 非空时开放 POST /v2/admin/snapshot，快照只能写进这个根目录下的子目录。
 	// 参数不许客户端给绝对路径：那等于把「任意写盘」开成 HTTP 接口。
 	backupRoot string
@@ -197,6 +206,10 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("GET /v2/audit/anchor", a.auth(engine.ScopeAdmin, a.verifyAnchor))
 	mux.HandleFunc("POST /v2/audit/anchor", a.auth(engine.ScopeAdmin, a.fence(a.anchorNow)))
 	mux.HandleFunc("GET /v2/locks", a.auth(engine.ScopeAdmin, a.listLocks))
+	if a.replSrc != nil {
+		mux.HandleFunc("GET /v2/repl/wal", a.replWAL)
+		mux.HandleFunc("GET /v2/repl/status", a.replStatus)
+	}
 	if a.backupRoot != "" {
 		// 集群模式下只有主能出快照：从节点可能是落后的，让它出备份等于用备份掩盖滞后。
 		mux.HandleFunc("POST /v2/admin/snapshot", a.auth(engine.ScopeAdmin, a.fence(a.snapshotNow)))

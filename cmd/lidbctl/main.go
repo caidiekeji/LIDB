@@ -71,6 +71,8 @@ func main() {
 		os.Exit(runSnapshot(args))
 	case "restore":
 		os.Exit(runRestore(args))
+	case "promote":
+		os.Exit(runPromote(args))
 	case "snapshot-verify":
 		os.Exit(runSnapshotVerify(args))
 	case "version", "-version", "--version":
@@ -97,6 +99,7 @@ func usage() {
   lidbctl snapshot -addr URL -key KEY [-label L]   在线导出一致快照（服务不停；写到服务端 -backup-root）
   lidbctl snapshot -dir DIR -to EMPTYDIR          离线导出（服务已停）
   lidbctl restore -from SNAP -to DIR              还原并打开验证（目标必须为空）
+  lidbctl promote -dir DIR                把曾从属别处的目录提升为主库（先确认老主已停）
   lidbctl snapshot-verify -from SNAP              实证「这份备份真能恢复」：还原到临时目录、打开、核对序号
 `)
 	os.Exit(2)

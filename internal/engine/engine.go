@@ -158,6 +158,12 @@ type Options struct {
 	// 0 表示用引擎默认值（3 个版本 / 24h）。
 	KeepVersions  int
 	HistoryWindow time.Duration
+	// ReadOnlyReplica 让本实例拒绝本地写（从库模式，只能通过复制应用数据）。
+	ReadOnlyReplica bool
+	// ReplRetain 由主库的复制槽提供：刷盘后删旧 WAL 时，文件里还有 ts 大于它就必须留着。
+	ReplRetain func() uint64
+	// SyncAck 在半同步模式下于提交落盘后调用，返回错误表示副本未确认（提交本身已持久化）。
+	SyncAck func(uint64) error
 }
 
 func (o Options) arcOptions() arc.Options {
@@ -176,6 +182,9 @@ func (o Options) arcOptions() arc.Options {
 		EncryptionOldKeys:  o.EncryptionOldKeys,
 		KeepVersions:       o.KeepVersions,
 		HistoryWindow:      o.HistoryWindow,
+		ReadOnlyReplica:    o.ReadOnlyReplica,
+		ReplRetain:         o.ReplRetain,
+		SyncAck:            o.SyncAck,
 	}
 }
 
@@ -277,8 +286,22 @@ func (e *Engine) Close() error {
 	return e.db.Close()
 }
 
-func (e *Engine) LastTs() uint64   { return e.db.LastTs() }
-func (e *Engine) Stats() arc.Stats { return e.db.Stats() }
+func (e *Engine) LastTs() uint64 { return e.db.LastTs() }
+
+// WALSince / ApplyReplicated / SetReadOnly 是物理复制在引擎层的三个入口。
+func (e *Engine) WALSince(after uint64, limit int) ([]arc.ReplRecord, error) {
+	return e.db.WALSince(after, limit)
+}
+func (e *Engine) ApplyReplicated(recs []arc.ReplRecord) (uint64, error) {
+	return e.db.ApplyReplicated(recs)
+}
+func (e *Engine) WaitAfter(ts uint64, timeout time.Duration) uint64 {
+	return e.db.WaitAfter(ts, timeout)
+}
+
+func (e *Engine) SetReadOnly(on bool) { e.db.SetReadOnly(on) }
+func (e *Engine) ReadOnly() bool      { return e.db.ReadOnly() }
+func (e *Engine) Stats() arc.Stats    { return e.db.Stats() }
 
 // SnapshotTo 把整库导出一份在线一致副本（不停写，见 arc.DB.SnapshotTo）。
 // 目录必须为空：备份覆盖别人的目录是最难查的事故之一。

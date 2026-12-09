@@ -1,6 +1,9 @@
 package arc
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // Tx 是一次 Update 内部的事务上下文：读的是「已提交的最新状态 + 自己未提交的写」，
 // 写只进缓冲区，fn 返回 nil 后由 Update 一次性提交。
@@ -109,7 +112,13 @@ func (d *DB) Update(fn func(tx *Tx) error) (uint64, error) {
 
 	// 与 write 一样：放开写锁后再 fsync，别的写者的提交会被同一次 fsync 覆盖（组提交）。
 	if err := w.syncAt(target); err != nil {
-		return ts, err
+		return ts, fmt.Errorf("%w: %v (this commit is visible to readers but not confirmed durable; the engine now rejects writes until restart)", ErrWALSyncFailed, err)
+	}
+	// 半同步与 write() 同一条语义：本地已持久化，副本没确认就把这件事报给调用方。
+	if d.opts.SyncAck != nil {
+		if aerr := d.opts.SyncAck(ts); aerr != nil {
+			return ts, fmt.Errorf("%w: %v (this commit IS durable on the primary and visible to readers; retrying the same write will apply it twice)", ErrReplicaAckTimeout, aerr)
+		}
 	}
 	d.afterCommit(size)
 	return ts, nil

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -30,6 +31,10 @@ type wal struct {
 	sync bool
 	c    *cipherBox
 	num  uint64
+
+	// maxTs 是这个文件里最大的一条提交序号：复制槽据此判断「删了会不会让从库追不上」。
+	// 用原子量是因为读它的是 flush 后清理路径，而写它的是 append 的临界区。
+	maxTS atomic.Uint64
 
 	mu     sync.Mutex // 保护文件写入与 off/synced/closed
 	off    int64      // 已写入字节数
@@ -69,6 +74,16 @@ const (
 
 // walPath 返回 WAL 文件名：加密模式用 .enc，明文模式沿用 .log。
 // walNumFromPath 从 wal-000123.log / wal-000123.enc 解析文件号。
+// maxTs 返回文件内最大提交序号。
+func (w *wal) maxTs() uint64 { return w.maxTS.Load() }
+
+// setMaxTs 用于「重开一个已有文件」时把已知上界补回去（回放时算出来的）。
+func (w *wal) setMaxTs(ts uint64) {
+	if ts > w.maxTS.Load() {
+		w.maxTS.Store(ts)
+	}
+}
+
 func walNumFromPath(path string) uint64 {
 	base := filepath.Base(path)
 	var n uint64
@@ -192,6 +207,11 @@ func (w *wal) append(ts uint64, ops []op) (int64, error) {
 	if err == nil && n != len(rec) {
 		// io.Writer 的契约不允许「短写 + nil 错误」，真遇上了按错误处理。
 		err = io.ErrShortWrite
+	}
+	if err == nil {
+		if cur := w.maxTS.Load(); ts > cur {
+			w.maxTS.Store(ts)
+		}
 	}
 	if err != nil {
 		if n > 0 {

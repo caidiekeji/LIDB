@@ -234,3 +234,55 @@ func humanBytes(n int64) string {
 	}
 	return fmt.Sprintf("%.1f%cB", float64(n)/float64(div), "KMGTPE"[exp])
 }
+
+// runPromote 把「曾经跟随别人的目录」提升为主库。
+//
+// 它只做一件事：删掉 replica.state。真正的写权限来自「启动时不带 -replica-of」，
+// 所以这里必须先确认服务已停——lsm 是单进程独占的，能打开目录就说明没人占着。
+// 打不开 = 服务还在跑，此时不能动标记（改了也不生效，还会让人以为已经切换了）。
+func runPromote(args []string) int {
+	fs := flag.NewFlagSet("promote", flag.ExitOnError)
+	dir := fs.String("dir", "", "数据库目录")
+	force := fs.Bool("force", false, "标记文件不存在时也返回成功")
+	_ = fs.Parse(args)
+	if *dir == "" {
+		fmt.Fprintln(os.Stderr, "promote 需要 -dir")
+		return 2
+	}
+	mark := filepath.Join(*dir, "replica.state")
+	b, err := os.ReadFile(mark)
+	if err != nil {
+		if os.IsNotExist(err) {
+			if *force {
+				fmt.Println("（没有从库标记，这个目录本来就是主库）")
+				return 0
+			}
+			fmt.Fprintf(os.Stderr, "%s 不存在：这个目录不是从库，无需 promote\n", mark)
+			return 1
+		}
+		fmt.Fprintf(os.Stderr, "读取标记失败: %v\n", err)
+		return 1
+	}
+	// 用「能不能拿到独占」判断服务是否还在跑：Open 会创建新 WAL 并做回放，
+	// 对一个正在被别的进程打开的目录，这本身就是错的。
+	opts, err := offlineOpts(*dir, "", 8)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
+	}
+	sh, err := shard.Open(opts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "目录打不开（服务是否还在跑？先停掉再 promote）: %v\n", err)
+		return 1
+	}
+	_ = sh.Close()
+	if err := os.Remove(mark); err != nil {
+		fmt.Fprintf(os.Stderr, "删除标记失败: %v\n", err)
+		return 1
+	}
+	fmt.Printf("已提升为主库：%s\n", *dir)
+	fmt.Printf("原从属信息：%s\n", strings.TrimSpace(string(b)))
+	fmt.Println("现在可以不带 -replica-of 启动（-promote 也已不再需要）。")
+	fmt.Println("提醒：确认老主库已停止并且不会再启动，否则两侧会各写一份。")
+	return 0
+}

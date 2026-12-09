@@ -25,6 +25,7 @@ import (
 	"github.com/caidiekeji/LIDB/internal/arc"
 	"github.com/caidiekeji/LIDB/internal/cluster"
 	"github.com/caidiekeji/LIDB/internal/engine"
+	"github.com/caidiekeji/LIDB/internal/repl"
 	"github.com/caidiekeji/LIDB/internal/shard"
 	"github.com/caidiekeji/LIDB/internal/sqlcore"
 )
@@ -62,6 +63,15 @@ func main() {
 	nodeID := flag.String("node", envOr("LIDB_NODE", ""), "cluster node id (empty = standalone, no election)")
 	peersFlag := flag.String("peers", envOr("LIDB_PEERS", ""), `other nodes as id=url pairs, comma separated (e.g. "n2=http://10.0.0.2:8081,n3=http://10.0.0.3:8081")`)
 	clusterTok := flag.String("cluster-token", envOr("LIDB_CLUSTER_TOKEN", ""), "shared secret for cluster endpoints (vote/heartbeat/status)")
+	replToken := flag.String("repl-token", os.Getenv("LIDB_REPL_TOKEN"), "shared secret for the replication endpoints (/v2/repl/*); empty = replication endpoint not served")
+	replSync := flag.Int("repl-sync", envInt("LIDB_REPL_SYNC", 0), "synchronous replication: require N replicas to have applied each commit before returning (0 = async)")
+	replSyncTO := flag.Duration("repl-sync-timeout", 2*time.Second, "how long a commit waits for replica acknowledgement before returning an error")
+	replHold := flag.Duration("repl-hold", time.Second, "how long /v2/repl/wal parks a replica that is already caught up (long poll); this is what keeps synchronous write latency near a round trip instead of a poll interval (0 = return immediately)")
+	replicaPoll := flag.Duration("replica-poll", 50*time.Millisecond, "replica: idle delay between polls when nothing was applied (0 = tight loop)")
+	replStale := flag.Duration("repl-stale-after", 20*time.Second, "a replica that has not polled for this long stops counting toward -repl-sync")
+	replicaOf := flag.String("replica-of", envOr("LIDB_REPLICA_OF", ""), "primary URL; this instance becomes a read-only replica that follows it")
+	replicaID := flag.String("replica-id", envOr("LIDB_REPLICA_ID", hostnameOr("replica")), "identity of this replica (used for its replication slot)")
+	promote := flag.Bool("promote", false, "offline: clear the replica marker so this dir can serve as a primary (stop the old primary first!)")
 	allowNoRepl := flag.Bool("allow-no-replication", envBool("LIDB_ALLOW_NO_REPLICATION", false),
 		"cluster mode has election but NOT data replication; without this flag -peers refuses to start")
 	electionTO := flag.Duration("election-timeout", 2*time.Second, "leader heartbeat timeout before starting an election")
@@ -165,6 +175,57 @@ func main() {
 		auditKey = k
 	}
 
+	// 从库标记：一个曾经跟随别人的目录，不允许悄悄变成主库。
+	// 「两个主」是这类系统最贵的故障（双写之后没有任何一侧的数据是完整的），
+	// 所以把它做成启动即拦，而不是靠文档叮嘱。
+	replicaMark := filepath.Join(*dir, "replica.state")
+	if _, statErr := os.Stat(replicaMark); statErr == nil {
+		if *replicaOf != "" && *promote {
+			log.Fatalf("-promote and -replica-of are mutually exclusive")
+		}
+		if *replicaOf == "" && !*promote {
+			log.Fatalf(`refusing to start: %s exists, so this directory was a replica.
+Starting it as a primary without -promote risks two writers on the same dataset
+(the old primary may still be alive). Confirm the old primary is stopped, then:
+  lidbctl promote -dir %s      # or restart with -promote
+`, replicaMark, *dir)
+		}
+		if *promote {
+			if err := os.Remove(replicaMark); err != nil {
+				log.Fatalf("promote: %v", err)
+			}
+			log.Printf("promote: replica marker cleared, this instance now accepts writes")
+		}
+	}
+	if *replicaOf != "" {
+		b, _ := json.Marshal(map[string]any{
+			"upstream": *replicaOf, "id": *replicaID, "since": time.Now().UTC(),
+		})
+		if err := os.WriteFile(replicaMark, b, 0o600); err != nil {
+			log.Fatalf("replica marker: %v", err)
+		}
+	}
+
+	// 复制槽要在 Open 之前准备好：Open 内部就会刷盘并决定删不删旧 WAL，
+	// 这时候必须已经知道从库追到哪了，否则重启瞬间就把从库要的段落删掉。
+	var slots *repl.Slots
+	if *replToken != "" || *replicaOf != "" {
+		s, err := repl.Open(filepath.Join(*dir, "repl.slots"), *replSync, *replSyncTO, *replStale)
+		if err != nil {
+			log.Fatalf("replication slots: %v", err)
+		}
+		slots = s
+		if *replSync > 0 && *replicaOf == "" && slots.Registered() == 0 {
+			log.Fatalf(`refusing to start: -repl-sync %d but no replica has ever registered.
+Every write would fail with "replica did not acknowledge" until a replica connects,
+which is indistinguishable from "the database is broken". Start the replica first,
+then the primary; or run without -repl-sync until it has caught up.
+(A registered but currently offline replica does NOT block startup: after a primary
+restart the replica reconnects within one poll interval, and only writes during that
+window can race the acknowledgement.)`, *replSync)
+		}
+	}
+
 	engOpts := engine.Options{
 		Dir:                *dir,
 		AuditKey:           auditKey,
@@ -178,6 +239,13 @@ func main() {
 		EncryptionOldKeys:  encOldKeys,
 		KeepVersions:       *keepVersions,
 		HistoryWindow:      historyDuration(*historyWindow),
+		ReadOnlyReplica:    *replicaOf != "",
+	}
+	if slots != nil {
+		engOpts.ReplRetain = slots.Floor
+		if *replSync > 0 && *replicaOf == "" {
+			engOpts.SyncAck = slots.Wait
+		}
 	}
 
 	// 单库与分片共用同一套接口层：Store 接口让 api2 不需要知道有没有分片。
@@ -216,8 +284,9 @@ func main() {
 		return
 	}
 
+	// 从库不能签发凭据：它的写入口是关的，凭据要从主库复制过来。
 	// -migrate 不签发 Key：迁移不该把「首次启动」的副作用带上
-	if !*migrate {
+	if !*migrate && *replicaOf == "" {
 		bootstrapKey(store)
 		bootstrapAdmin(store)
 	}
@@ -329,6 +398,12 @@ If you accept the data loss and only want automatic leader election, restart wit
 	}
 
 	app := api2.New(store).WithCluster(coord).WithMetricsPublic(*metricsPublic).WithBackupRoot(*backupRoot)
+	if *replToken != "" {
+		if slots == nil {
+			log.Fatalf("-repl-token without a slot file: internal wiring error")
+		}
+		app = app.WithReplication(*replToken, slots).WithReplicaHold(*replHold)
+	}
 	if *ratePerSec > 0 {
 		burst := *rateBurst
 		if burst <= 0 {
@@ -433,6 +508,19 @@ If you accept the data loss and only want automatic leader election, restart wit
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	if *replicaOf != "" {
+		if *nodeID != "" {
+			log.Fatalf("-replica-of and -node cannot be combined: election and physical replication are two different topologies, " +
+				"and running both means two writers on one dataset")
+		}
+		go func() {
+			if err := runReplica(ctx, store, *replicaOf, *replToken, *replicaID, *replicaPoll); err != nil {
+				// 追不上就退出：从库带着旧数据继续对外服务，比不服务危险得多。
+				log.Fatalf("replica stopped: %v", err)
+			}
+		}()
+		log.Printf("replica mode: following %s as %s (local writes disabled)", *replicaOf, *replicaID)
+	}
 	defer stop()
 
 	// 先 Listen 再打印：端口被占用时不该先喊「已在监听」。
@@ -529,6 +617,15 @@ func envBool(k string, def bool) bool {
 		return true
 	case "0", "false", "off", "no":
 		return false
+	}
+	return def
+}
+
+// hostnameOr 给 replica-id 一个稳定的默认值：同一台机器重启后沿用同一个槽，
+// 否则每次重启都多一个僵尸槽，把 WAL 保留水位越压越老。
+func hostnameOr(def string) string {
+	if h, err := os.Hostname(); err == nil && h != "" {
+		return h
 	}
 	return def
 }
