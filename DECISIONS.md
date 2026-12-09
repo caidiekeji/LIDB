@@ -679,9 +679,10 @@ votedFor 清空，同一 term 可以投第二票——两个节点各自以为�
    把 memtable 填满）。改为只判不写；`IssueSessionKey` 写 `#auth` 与 TTL 元数据，
    `SweepExpired` 按 `#auth` 分支把 `#auth|`、`#sess|owner|hash` 与两份元数据一起删。
    测试断言「过期后连续 5 次 `KeyInfo` 不产生任何写入，`LastTs` 不变」。
-2. **写栅栏下沉**：`arc.Options.WriteGuard` 在 `admitWriteLocked` 里检查（写事务临界区内），
-   `engine.SetWriteGuard` 在 `mutateG`/`BatchMulti` 的 `arc.Update` 闭包首行检查，
-   `Shards.SetWriteGuard` 广播到各分片，`api2` 映射 `ErrNotLeader` → 409 `not_leader`。
+2. **写栅栏下沉**：`engine.SetWriteGuard` 在 `mutateG`/`BatchMulti` 的 `arc.Update` 闭包首行
+   检查（已在 arc 写锁内），`Shards.SetWriteGuard` 广播到各分片，`api2` 映射
+   `ErrNotLeader` → 409 `not_leader`。栅栏**只有这一处**：`arc.Options.WriteGuard` 曾有同名字段
+   且只在 arc 自己的测试里被设置，生产代码零引用——复审时删除（见 ADR-037a）。
    关键细节：**副本重放（`ApplyChange`）必须走非栅栏路径**，否则从节点永远收不到主的数据
    （实测 merge 报 "this node is not the leader"）。
 3. **返回拷贝**：`Snapshot.GetVersioned` 与 `sstReader.getV` 返回 `append([]byte(nil), v...)`。
@@ -690,11 +691,67 @@ votedFor 清空，同一 term 可以投第二票——两个节点各自以为�
    `Scan(prefix, end, 0)`。用在 `restoreCollection`（向量集合重建）与 `ReindexTable`
    （二级索引重建）。`ReindexTable` 不再攒整表文档，只留「目标索引键集合」，
    最后用 `WriteBatchNils` 一次事务提交（原子，不出现「新键已写、旧键还在」的重复窗口）。
-   测试用 `debug.SetGCPercent(10)` + 采样堆峰值证明：3000 行 × 8KB 的表重建期间峰值增长
-   远小于整表正文；把 `recs` 累积加回去，同一条用例立刻失败（32MB > 12MB 阈值）。
+   测试用 `debug.SetGCPercent(10)` + 采样堆峰值证明：1000 行 × 32KB（整表 32MB）的表重建
+   期间峰值增长远小于整表正文；把分页换回只按条数的 `ListPage`，同一条用例稳定失败
+   （+45MB）。只按条数分页挡不住大正文表，这一层由 ADR-039 的字节预算补上。
 
 **代价**：
 
 - `-1` 关闭块缓存后重建索引会明显变慢（每次都要从磁盘解块）。
 - 已知内存下限：`restoreCollection` 仍持有「存活 id 集合」（短字符串），百万级约几十 MB；
   要再省就得把 IDs 也流式化，收益递减。
+
+### ADR-038：跨表事务必须同样过策略；语句在执行器之前被拒也要标脏事务
+
+**背景**（复审发现，0.20.0 内部）：`PolicyStore` 给单表写包了行/列策略校验，而跨表事务的
+`BatchMulti` 直接透传到底层——两条 INSERT 放进同一个 `BEGIN…COMMIT`，就绕开了单表写要过的
+`Put`/`Batch` 校验。这不是「校验覆盖不全」，是**换了一条提交路径就把安全边界跳过了**。
+
+同一轮还发现事务语义分裂：行策略拒绝发生在 SQL 执行器里（语句报错 → 事务 `failed`），
+而列策略与 DDL 守卫拒绝发生在 api2 的 `guardSQL`（语句没进执行器）→ 事务不知道自己该失败，
+同一事务里先前的写照常 COMMIT。实测：写 `note` 成功、写被禁列 `card_no` 得到 403、
+`COMMIT` 返回 200 且 `note` 已落库。
+
+**决定**：
+
+1. `CheckWrite(table, id, doc)` 成为策略校验的**唯一入口**（`doc==nil` 表示删除，先 `Get`
+   确认这行可见再判行策略），`Put`/`Batch`/`BatchMulti` 全部复用它，不允许任何写入路径自带一套。
+2. `BatchMulti` **先判能力、再校验**。原来把「策略拒绝」报成 `supported=false` + `err`，
+   而 `sqlcore/tx.go` 的 commit 先看 `supported` 再谈 `err`，于是错误被吞、落到逐表兜底分支
+   ——校验写了但等于没写。commit 与 BatchMulti 两端都改成「错误优先」。
+3. `Session.write` 在**进事务缓冲之前**校验：越权 INSERT 必须当场失败，不能先回成功、
+   到 COMMIT 才失败（调用方可能已经把「插入成功」写进业务日志）。
+4. api2 的两条拒绝路径（`guardSQL`、`guardDanger`）在返回 403 前调用 `Session.Abort()`，
+   把事务标脏：与 SQL 层报错同义——后续语句拒绝、COMMIT 报错、只能 ROLLBACK。
+   语义取「整笔回滚」而不是「语句级拒绝」，因为调用方拿到的只有 403，无法判断前面几条是否已生效。
+
+**代价**：事务里一次越权尝试会让整笔作废，调用方必须重做（PG 的行为也是这样）。
+
+**测试**：`TestBatchMultiHonorsRowPolicy`、`TestBatchMultiHonorsColumnPolicy`（后者第一条写
+合规列、第二条写掩码列，断言 INSERT 报错 + COMMIT 失败 + 表里无数据）、
+`TestAbortMarksTransactionFailed`；真机 9724 上按行策略/列策略/DDL 守卫三组各跑一遍
+「越权即整笔回滚」，并验证纯合规事务仍能提交。
+
+### ADR-039：分页必须按字节限流，且预算要传到库层
+
+**背景**（复审发现，0.20.0 内部）：`ReindexTable` 用 `ListPage(…, 1000)` 翻页，页大小只受
+条数约束。1000 行 × 32KB 正文就是一页 32MB；实测整表 32MB 的表重建期间堆峰值 +45MB。
+更关键的是 `Snapshot.Scan` 在返回前就 `append([]byte(nil), e.v...)` 逐条复制 value，
+所以在 engine 层「拿到结果再截断」根本来不及——内存已经分配完了。
+
+**决定**：
+
+1. `Snapshot.ScanBudget(start, end, limit, maxBytes)`：库层边归并边累计 value 字节，
+   到预算就收尾；**至少返回一条**，否则调用方没有推进游标、会死循环。`Scan` 委托
+   `ScanBudget(…, 0)`，语义不变。
+2. `Engine.listPageBudget(table, after, limit, maxBytes)`：条数与字节双重约束，
+   预算按「已用字节」逐轮透传给 `ScanBudget`。`ReindexTable` 用 2MB 预算。
+3. 用户 API 的 `ListPage` 仍只按条数（`limit` 是调用方明确要的条数，缩小它会改变契约），
+   所以这条只覆盖管理类全表遍历；服务端的响应聚合仍需调用方按 `limit` 自行控制。
+
+**代价**：一页返回的行数变得不确定（大行更少），依赖「一次拿满 1000 条」的管理代码需要按
+`More`/游标循环，不能假设页大小。`ReindexTable` 已经是循环写法。
+
+**测试**：`TestListPageBudgetByBytes`（预算 64KB、每行 8KB → 一页最多 8 行，且翻页能读全 40 行）；
+`TestReindexTableStreamingMemory` 加反向验证——把分页换回 `ListPage`、或把 `ScanBudget`
+换回 `Scan`（预算不传库层），用例都稳定失败。

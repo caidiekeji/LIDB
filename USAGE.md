@@ -309,7 +309,9 @@ lidbctl key add -name cs-ro -scope read -tables orders \
 | **跨表原子** | 同分片走一次 `arc.Update`（真原子）；跨分片明确拒绝 | 同分片多表事务要么全成要么全不成；跨分片返回 `cross_shard_tx` |
 | **隔离级别** | 分片库只支持 `READ COMMITTED` | 分片库上 `BEGIN ISOLATION LEVEL REPEATABLE READ` 直接报 `not supported on a sharded database`（此前是「接受但没真做」） |
 | **写栅栏** | 下沉到写事务临界区；副本重放不受栅栏限制 | 非主节点写返回 409 `not_leader`；从节点数据仍然能收（曾经因为栅栏挡在重放路径上收不到） |
-| **大表遍历** | 索引重建、向量集合重建改流式分页 | 百万行表重建索引不再吃 GB 内存；功能不变 |
+| **大表遍历** | 索引重建改流式分页，且分页同时受条数与字节预算（2MB）约束 | 百万行表重建索引不再吃 GB 内存；单页返回条数随行大小变化，调用方按 `More`/游标循环即可，功能不变 |
+| **跨表事务受策略约束** | `Put`/`Batch`/`BatchMulti` 共用同一个策略校验入口 | 带行策略/列掩码的 Key 把越权写放进 `BEGIN…COMMIT` 也会被拒（此前可以绕过） |
+| **越权即整笔回滚** | 策略与守卫拒绝会把事务标脏 | 事务内一次越权（403）后，`COMMIT` 返回 400 `transaction is aborted`，必须先 `ROLLBACK`；此前同一事务里先前缓冲的写照常提交 |
 
 新增的观测字段（`/v2/metrics` 与 `/v2/stats`）：
 
