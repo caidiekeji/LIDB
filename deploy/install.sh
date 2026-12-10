@@ -23,6 +23,17 @@ SRC=${SRC:-$(cd "$(dirname "$0")/.." && pwd)}
 
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
 
+# 发行包模式：GitHub Release 的包里带着交叉编译好的 lidb / lidbctl，但没有源码
+# （没有 go.mod）。下载下来的人不该先手工 install 一遍二进制再跑脚本——包里有就直接落位。
+# 判据同时要求「同目录有可执行二进制」和「上层没有源码」，仓库里跑不会误触发。
+PKG_DIR=$(cd "$(dirname "$0")" && pwd)
+if [ ! -f "$SRC/go.mod" ] && [ -x "$PKG_DIR/lidb" ] && [ -x "$PKG_DIR/lidbctl" ]; then
+  say "1/6 发行包模式：没有源码，用包内二进制覆盖 $PREFIX/bin"
+  mkdir -p "$PREFIX/bin"
+  install -m 755 "$PKG_DIR/lidb" "$PKG_DIR/lidbctl" "$PREFIX/bin/"
+  SKIP_BUILD=1
+fi
+
 # SKIP_BUILD=1：目标机没有 Go（或架构不同，要拷交叉编译好的二进制）时，
 # 跳过构建、直接用 $PREFIX/bin 里已有的 lidb / lidbctl。必须显式给，
 # 不能自动判断——重装时 $PREFIX/bin 里本来就是上一版二进制，自动跳过等于永远不更新。
@@ -125,7 +136,11 @@ fi
 
 say "5/6 守护方式"
 SERVICE_MODE=none
-if [ "$(id -u)" = "0" ] && command -v systemctl >/dev/null 2>&1 && systemctl is-system-running >/dev/null 2>&1; then
+# 判据是「有没有 systemd 在跑」，不是「系统health 不 healthy」：
+# `systemctl is-system-running` 在系统只是 degraded（很常见——某个跟本服务无关的
+# unit 失败过）时也返回非 0，拿它当判据会把一台正常有 systemd 的机器误判成容器，
+# 静默退化成 nohup，重启机器后数据库不会自己起来。看运行时目录才是准的。
+if [ "$(id -u)" = "0" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
   SERVICE_MODE=systemd
   cat > /etc/systemd/system/lidb.service <<EOF
 [Unit]
