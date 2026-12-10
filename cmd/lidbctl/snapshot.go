@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"bytes"
 	"encoding/json"
 	"flag"
@@ -31,10 +33,12 @@ func runSnapshot(args []string) int {
 	label := fs.String("label", "", "在线：快照标签（默认按 UTC 时间生成）")
 	encKey := fs.String("enc-key-file", "", "离线：数据目录的加密密钥文件")
 	cacheMB := fs.Int64("block-cache-mb", 64, "离线：块缓存（MiB）")
+	cacert := fs.String("cacert", "", "在线：追加信任的自签 CA（PEM）")
+	insecure := fs.Bool("insecure", false, "在线：跳过服务端证书校验（仅限本机调试）")
 	_ = fs.Parse(args)
 
 	if *addr != "" {
-		return snapshotOnline(*addr, *key, *label)
+		return snapshotOnline(*addr, *key, *label, *cacert, *insecure)
 	}
 	if *dir == "" || *to == "" {
 		fmt.Fprintln(os.Stderr, "snapshot 需要 -dir 与 -to（离线），或 -addr（在线）")
@@ -61,7 +65,7 @@ func runSnapshot(args []string) int {
 	return 0
 }
 
-func snapshotOnline(addr, key, label string) int {
+func snapshotOnline(addr, key, label, cacert string, insecure bool) int {
 	if key == "" {
 		fmt.Fprintln(os.Stderr, "在线快照需要 admin key（-key 或 $LIDB_KEY）")
 		return 2
@@ -78,7 +82,30 @@ func snapshotOnline(addr, key, label string) int {
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	// 自建内网几乎都是自签证书，127.0.0.1 又通常不在 SAN 里；不给这两个开关，
+	// 在线快照在真实部署上根本跑不起来（只能手工 curl）。
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if insecure || cacert != "" {
+		cfg := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: insecure}
+		if cacert != "" {
+			pool, perr := x509.SystemCertPool()
+			if perr != nil {
+				pool = x509.NewCertPool()
+			}
+			pem, rerr := os.ReadFile(cacert)
+			if rerr != nil {
+				fmt.Fprintf(os.Stderr, "读 CA 失败: %v\n", rerr)
+				return 1
+			}
+			if !pool.AppendCertsFromPEM(pem) {
+				fmt.Fprintf(os.Stderr, "CA 文件里没有可用证书: %s\n", cacert)
+				return 1
+			}
+			cfg.RootCAs = pool
+		}
+		tr.TLSClientConfig = cfg
+	}
+	resp, err := (&http.Client{Transport: tr}).Do(req)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "请求失败: %v\n", err)
 		return 1

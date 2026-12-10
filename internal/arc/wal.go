@@ -316,21 +316,36 @@ func (w *wal) close() error {
 
 // replayWAL 回放日志到内存表，返回最后提交序号与是否需要截断。
 func replayWAL(path string, mem *memtable, c *cipherBox) (lastTs uint64, err error) {
+	last, _, err := replayWALTo(path, mem, c, 0)
+	return last, err
+}
+
+// walSpan 是本次回放实际覆盖到的提交序号范围（只统计真正应用了的批次）。
+type walSpan struct{ Min, Max uint64; Batches int }
+
+// replayWALTo 回放到内存表，cutoff>0 时只应用「提交序号 <= cutoff」的批次
+// （PITR 用）：序号是单调提交序号，所以遇到超过 cutoff 的批次即可停止，
+// 后面即使还有记录也不应用——它们属于「未来」。
+//
+// 返回：最后应用到的序号、覆盖范围、错误。
+func replayWALTo(path string, mem *memtable, c *cipherBox, cutoff uint64) (lastTs uint64, span walSpan, err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return 0, nil
+			return 0, span, nil
 		}
-		return 0, err
+		return 0, span, err
 	}
 	defer f.Close()
 
 	data, err := io.ReadAll(bufio.NewReader(f))
 	if err != nil {
-		return 0, err
+		return 0, span, err
 	}
 	off := 0
 	good := 0
+	// stoppedByCutoff：因为越过 PITR 目标序号而主动停下（不是残尾，不能截断文件）
+	stoppedByCutoff := false
 	// 用 WAL 文件名里的号，不能用 numFromPath——那个只认 "sst-%06d.sst"，
 	// 对 wal-000002.enc 会返回 0，AAD 就和写入时对不上（解密必然失败）。
 	fileID := walNumFromPath(path)
@@ -338,18 +353,18 @@ func replayWAL(path string, mem *memtable, c *cipherBox) (lastTs uint64, err err
 	if len(data) >= walHeaderLen && string(data[:8]) == walHeaderMagic {
 		encrypted = true
 		if c == nil {
-			return 0, fmt.Errorf("%w: %s is encrypted", ErrEncryptionRequired, path)
+			return 0, span, fmt.Errorf("%w: %s is encrypted", ErrEncryptionRequired, path)
 		}
 		box, ok := c.pick(binary.LittleEndian.Uint64(data[8:16]))
 		if !ok {
-			return 0, fmt.Errorf("%w: %s", ErrWrongKey, path)
+			return 0, span, fmt.Errorf("%w: %s", ErrWrongKey, path)
 		}
 		c = box
 		off, good = walHeaderLen, walHeaderLen
 	} else if c != nil {
 		// 加密模式遇到明文 WAL：拒绝启动，避免「重放明文后以为自己是加密库」。
 		if len(data) > 0 {
-			return 0, fmt.Errorf("%w: %s", ErrEncryptionRequired, path)
+			return 0, span, fmt.Errorf("%w: %s", ErrEncryptionRequired, path)
 		}
 	}
 	bad := "" // 尾部停止的原因：short=长度越界（掉电半写），crc/decode=记录内容坏了
@@ -369,7 +384,7 @@ func replayWAL(path string, mem *memtable, c *cipherBox) (lastTs uint64, err err
 			plain, derr := c.open(payload, encAAD(fileID, int64(off)))
 			if derr != nil {
 				// 认证失败不是「残尾」，是数据被动过或密钥不对：不能当成正常截断吞掉。
-				return 0, fmt.Errorf("%s: %w", path, derr)
+				return 0, span, fmt.Errorf("%s: %w", path, derr)
 			}
 			payload = plain
 		}
@@ -378,21 +393,34 @@ func replayWAL(path string, mem *memtable, c *cipherBox) (lastTs uint64, err err
 			bad = "decode"
 			break
 		}
+		if cutoff > 0 && ts > cutoff {
+			// 已越过时间点：这条及之后的批次都不属于这次恢复。
+			// 注意不能把这里当成「残尾」去截断文件——这些记录是合法提交，只是「未来」。
+			stoppedByCutoff = true
+			break
+		}
 		for _, o := range ops {
 			mem.put(internalKey{user: o.key, ts: ts}, o.val, o.del)
 		}
 		if ts > lastTs {
 			lastTs = ts
 		}
+		if span.Batches == 0 || ts < span.Min {
+			span.Min = ts
+		}
+		if ts > span.Max {
+			span.Max = ts
+		}
+		span.Batches++
 		off += 8 + n
 		good = off
 	}
-	if good != len(data) {
+	if good != len(data) && !stoppedByCutoff {
 		// 坏了，但要先判断是「尾部残写」还是「中段损坏」。
 		// 中段损坏时截断会把后面那些已经 fsync 过、上层认为成功的提交一起删掉，
 		// 而且没有任何日志——之后所有「数据怎么少了」都查不出来。
 		if pos, ok := hasIntactRecordAfter(data, good, c, fileID); ok {
-			return lastTs, fmt.Errorf("%w: %s: 偏移 %d 处的记录损坏，但它之后偏移 %d 处仍有完整记录；"+
+			return lastTs, span, fmt.Errorf("%w: %s: 偏移 %d 处的记录损坏，但它之后偏移 %d 处仍有完整记录；"+
 				"这是中段损坏，不是尾部残写。拒绝自动截断（会丢掉已提交数据）。"+
 				"请备份该目录后人工确认：截掉 [%d,%d) 这段坏区再启动，或从备份/副本恢复",
 				ErrWALCorrupt, path, good, pos, good, pos)
@@ -404,10 +432,10 @@ func replayWAL(path string, mem *memtable, c *cipherBox) (lastTs uint64, err err
 			logf("arc: %s: 尾部记录校验失败（丢弃 %d 字节），该条提交可能已丢失", path, len(data)-good)
 		}
 		if err := os.Truncate(path, int64(good)); err != nil {
-			return lastTs, err
+			return lastTs, span, err
 		}
 	}
-	return lastTs, nil
+	return lastTs, span, nil
 }
 
 // logf 是诊断输出口。默认写标准库日志；测试可替换成收集器。

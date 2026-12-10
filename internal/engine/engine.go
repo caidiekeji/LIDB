@@ -158,6 +158,8 @@ type Options struct {
 	// 0 表示用引擎默认值（3 个版本 / 24h）。
 	KeepVersions  int
 	HistoryWindow time.Duration
+	// WALArchiveDir 非空时把轮转前的 WAL 归档到该目录（PITR 用，必须在数据目录之外）。
+	WALArchiveDir string
 	// ReadOnlyReplica 让本实例拒绝本地写（从库模式，只能通过复制应用数据）。
 	ReadOnlyReplica bool
 	// ReplRetain 由主库的复制槽提供：刷盘后删旧 WAL 时，文件里还有 ts 大于它就必须留着。
@@ -183,6 +185,7 @@ func (o Options) arcOptions() arc.Options {
 		KeepVersions:       o.KeepVersions,
 		HistoryWindow:      o.HistoryWindow,
 		ReadOnlyReplica:    o.ReadOnlyReplica,
+		WALArchiveDir:      o.WALArchiveDir,
 		ReplRetain:         o.ReplRetain,
 		SyncAck:            o.SyncAck,
 	}
@@ -1285,6 +1288,9 @@ type KeyMeta struct {
 	// Policy 是行级（等值）与列级（拒绝）策略，在 SQL 执行器的 Store 层生效
 	// （见 sqlcore.PolicyStore）。集合名与表名共用 Tables 白名单。
 	Policy policy.Policy `json:"policy,omitempty"`
+	// Roles 是这把 Key 绑定的角色（sqlcore 的 GRANT 主体）。空表示不启用表级判定，
+	// 沿用 Scope/Tables 的粗粒度边界——升级到角色的库不会因为「没配角色」突然全线 42501。
+	Roles []string `json:"roles,omitempty"`
 	// AllowDDL 表示允许建表/删表/改表/建索引。默认只给 admin：
 	// 一个 write Key 能 DROP TABLE 等于它能毁掉整个库。
 	AllowDDL bool `json:"allow_ddl,omitempty"`
@@ -1331,6 +1337,7 @@ func hashToken(tok string) string {
 type KeySpec struct {
 	Name     string
 	Scope    string
+	Roles    []string      // 绑定到 sqlcore 的 GRANT 角色（空 = 不启用表级判定）
 	Tables   []string      // 空 = 全库
 	AllowDDL bool          // 仅对非 admin 作用域有意义
 	TTL      time.Duration // 0 = 永不过期（会话 Key 由 IssueSessionKey 管）
@@ -1503,7 +1510,7 @@ func (e *Engine) IssueKeyEx(sp KeySpec) (string, error) {
 	}
 	tok := hex.EncodeToString(raw)
 	meta := KeyMeta{
-		Name: sp.Name, Scope: scope, Created: e.db.LastTs(),
+		Name: sp.Name, Scope: scope, Created: e.db.LastTs(), Roles: normalizeTables(sp.Roles),
 		Tables: normalizeTables(sp.Tables), AllowDDL: sp.AllowDDL || scope == ScopeAdmin,
 		Policy: normalizePolicy(sp.Policy, sp.Tables),
 	}

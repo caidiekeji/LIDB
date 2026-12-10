@@ -13,6 +13,8 @@ set -euo pipefail
 
 PREFIX=${PREFIX:-/opt/lidb}
 DATA=${DATA:-/var/lib/lidb}
+# WAL 归档目录必须在数据目录之外：放里面会被备份/快照一并拷走，PITR 反而绕不出来。
+ARCHIVE=${ARCHIVE:-$DATA-archive}
 ETC=${ETC:-/etc/lidb}
 PORT=${PORT:-9712}
 PROTO=${PROTO:-9729}
@@ -59,7 +61,8 @@ for f in "$ETC/audit.anchor" "$ETC/audit.mirror.log"; do
   chmod 600 "$f"
   [ "$(id -u)" = "0" ] && chown "$USER_NAME":"$USER_NAME" "$f" || true
 done
-mkdir -p "$DATA-backups"
+mkdir -p "$DATA-backups" "$ARCHIVE"
+[ "$(id -u)" = "0" ] && chown "$USER_NAME":"$USER_NAME" "$ARCHIVE" || true
 [ "$(id -u)" = "0" ] && chown "$USER_NAME":"$USER_NAME" "$DATA-backups" || true
 
 say "4/6 TLS 证书"
@@ -82,6 +85,7 @@ ARGS=(
   -audit-anchor "$ETC/audit.anchor"
   -audit-mirror "$ETC/audit.mirror.log"
   -backup-root "$DATA-backups"
+  -wal-archive "$ARCHIVE"
   -tls-cert "$ETC/tls.crt" -tls-key "$ETC/tls.key"
   -require-hardening
 )
@@ -106,7 +110,7 @@ RestartSec=2
 LimitNOFILE=65536
 # 只允许写数据目录、备份目录、日志目录和 /etc/lidb
 ProtectSystem=strict
-ReadWritePaths=$DATA $DATA-backups $PREFIX/logs $ETC
+ReadWritePaths=$DATA $DATA-backups $ARCHIVE $PREFIX/logs $ETC
 NoNewPrivileges=true
 PrivateTmp=true
 

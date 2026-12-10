@@ -67,6 +67,14 @@ type Options struct {
 	// 只要文件里还有 ts 大于它的记录就必须留着——否则慢从库永远追不上（报 gap 重建）。
 	// nil 表示没有复制槽，按原逻辑立即删。主库可用 SetReplRetain 在运行期挂上。
 	ReplRetain func() uint64
+
+	// WALArchiveDir 非空时，每次 WAL 轮转、在删除旧文件前把它复制到该目录（PITR 的归档）。
+	WALArchiveDir string
+	// PITRCutoff > 0 表示这次 Open 是「恢复到一个时间点」：
+	// 只应用提交序号 <= PITRCutoff 的批次，跳过之后的一切。
+	PITRCutoff uint64
+	// PITRArchiveDir 配合 PITRCutoff 使用：本地 WAL 回放完之后，再按序应用这里的归档。
+	PITRArchiveDir string
 }
 
 func (o Options) norm() Options {
@@ -150,6 +158,7 @@ type DB struct {
 	submitted atomic.Uint64
 	// replicaRO 是从库写闸（1=只读）。用原子量而不是 opts：提升主库要在线生效。
 	replicaRO atomic.Bool
+	pitrReport *PITRReport
 	// immTs 是当前 imm 里最后一条提交的序号；lastFlushedTs 是最近一次成功刷盘的序号。
 	// 快照要用它来给副本贴「到了哪个点」的标签：写入口在换表时（持 writeMu + mu）取，
 	// 这是唯一没有并发写插入的瞬间；刷盘成功后落成 lastFlushedTs。
@@ -266,10 +275,18 @@ func Open(dir string, opts Options) (*DB, error) {
 	}
 	wals := append(plainWALs, encWALs...)
 	sort.Strings(wals)
+	cutoff := opts.PITRCutoff
+	if cutoff > 0 && d.man.LastTs > cutoff {
+		// 基线本身已经比目标新：SST 里已经有「未来」的版本，回放救不回来。
+		// 这时只能换更早的基线快照，不能假装成功。
+		return nil, fmt.Errorf("pitr: 目标序号 %d 早于基线目录已落盘的最后提交 %d；"+
+			"请换一份更早的快照作为基线（sequence=%d 之后的数据在 SST 里，撤不掉）",
+			cutoff, d.man.LastTs, cutoff)
+	}
 	var maxTs uint64
 	d.walTs = make(map[string]uint64, len(wals))
 	for _, p := range wals {
-		ts, err := replayWAL(p, d.mem, d.crypt)
+		ts, _, err := replayWALTo(p, d.mem, d.crypt, cutoff)
 		if err != nil {
 			return nil, err
 		}
@@ -277,6 +294,22 @@ func Open(dir string, opts Options) (*DB, error) {
 		if ts > maxTs {
 			maxTs = ts
 		}
+	}
+	if cutoff > 0 && opts.PITRArchiveDir != "" {
+		// 基线的边界是「MANIFEST 落盘的序号」与「本地 WAL 回放到的序号」中更大的那个：
+		// 快照目录通常没有 WAL（快照前已刷盘），只看 WAL 会把基线当 0，缺口判定就失效。
+		baseTs := d.man.LastTs
+		if maxTs > baseTs {
+			baseTs = maxTs
+		}
+		rep, err := d.replayArchive(opts.PITRArchiveDir, cutoff, baseTs)
+		if err != nil {
+			return nil, err
+		}
+		if rep.AppliedTs > maxTs {
+			maxTs = rep.AppliedTs
+		}
+		d.pitrReport = &rep
 	}
 	if maxTs > d.man.LastTs {
 		d.man.LastTs = maxTs
@@ -894,6 +927,7 @@ func (d *DB) flushImm(imm *memtable, ts uint64) error {
 			d.walTs[w.path] = maxTs // 留着给从库读
 			continue
 		}
+		d.archiveWAL(w.path)
 		_ = os.Remove(w.path)
 		delete(d.walTs, w.path)
 	}

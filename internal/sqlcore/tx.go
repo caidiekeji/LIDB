@@ -156,10 +156,36 @@ func (s *Session) write(table, id string, doc json.RawMessage, expect int64) (ui
 		})
 		return 0, nil
 	}
-	if del {
-		return s.db.store.Del(table, id, expect)
+	// 全文索引要按「旧值删词、新值加词」维护，所以先在写之前把旧文档读出来。
+	// 只在真的建了全文索引时才多这一次读：没有 FTS 的表零成本。
+	var oldDoc json.RawMessage
+	hasFTS := false
+	if cols, err := s.ftsColumns(table); err == nil && len(cols) > 0 {
+		hasFTS = true
+		if old, err := s.get(table, id); err == nil {
+			oldDoc = old.Doc
+		}
 	}
-	return s.db.store.Put(table, id, doc, expect)
+	var ts uint64
+	var err error
+	if del {
+		ts, err = s.db.store.Del(table, id, expect)
+	} else {
+		ts, err = s.db.store.Put(table, id, doc, expect)
+	}
+	if err != nil {
+		return ts, err
+	}
+	if hasFTS {
+		if sc, serr := s.loadSchema(table); serr == nil {
+			if ferr := s.ftsSync(table, sc, id, oldDoc, doc); ferr != nil {
+				// 数据写成功了、索引没跟上：这是「搜索结果少一条」而不是「数据丢一行」。
+				// 报错让调用方知道需要重建索引，但不回滚已提交的数据。
+				return ts, fmt.Errorf("sql: row written but fulltext index update failed (%v); rebuild with CREATE FULLTEXT INDEX to repair", ferr)
+			}
+		}
+	}
+	return ts, nil
 }
 
 // savepoint 建立一个保存点。同名保存点按 SQL 标准覆盖旧的。
@@ -212,6 +238,52 @@ func (s *Session) commit() error {
 	if len(s.tx.writes) == 0 {
 		return nil
 	}
+	// 事务路径也要维护全文索引：否则 BEGIN;INSERT;COMMIT 写进去的行永远搜不到。
+	// 旧文档必须在提交前读——提交之后它已经被覆盖了。
+	fts := s.planFTS()
+	if err := s.commitWrites(); err != nil {
+		return err
+	}
+	for _, t := range fts {
+		if err := s.ftsSync(t.table, t.sc, t.id, t.old, t.new); err != nil {
+			return fmt.Errorf("sql: transaction committed but fulltext index update failed (%v); rerun CREATE FULLTEXT INDEX to repair", err)
+		}
+	}
+	return nil
+}
+
+// ftsPlan 是「提交后要补的全文索引改动」。
+type ftsPlan struct {
+	table, id string
+	old, new  []byte
+	sc        *Schema
+}
+
+// planFTS 在提交前收集受影响的全文索引改动（只收集有全文索引的表）。
+func (s *Session) planFTS() []ftsPlan {
+	var out []ftsPlan
+	for _, w := range s.tx.writes {
+		cols, err := s.ftsColumns(w.table)
+		if err != nil || len(cols) == 0 {
+			continue
+		}
+		sc, err := s.loadSchema(w.table)
+		if err != nil {
+			continue
+		}
+		// 注意不能用 s.get：它会把事务缓冲叠上来，读到的就是新值，
+		// 「旧词要删掉」这件事就永远不会发生（表现为更新后旧词仍能搜到）。
+		var old []byte
+		if cur, err := s.db.store.Get(w.table, w.op.ID); err == nil {
+			old = cur.Doc
+		}
+		out = append(out, ftsPlan{table: w.table, id: w.op.ID, old: old, new: w.op.Doc, sc: sc})
+	}
+	return out
+}
+
+// commitWrites 只负责把缓冲落到存储上。
+func (s *Session) commitWrites() error {
 	// 保持表出现顺序
 	var order []string
 	groups := map[string][]WriteOp{}

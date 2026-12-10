@@ -444,6 +444,92 @@ func (e *Engine) Batch(table string, ops []Op, conds []Cond, idem string, idemTT
 	return e.mutate(table, ops, conds, idem, idemTTL, false)
 }
 
+// errPrepareAbort 是 Prepare 用来「检查完就回滚」的内部哨兵，绝不外泄。
+var errPrepareAbort = errors.New("engine: prepare abort")
+
+// Prepare 只做校验、不落盘：把整批写会拒绝的条件全部判一遍，然后把事务主动回滚。
+//
+// 它的存在是为了让跨分片写能有一个真正的「预提交」阶段：多分片场景下，
+// 如果第一片已经落盘、第二片才发现「删除的记录不存在 / 本节点不是主 / 文档非法」，
+// 那就出现了无法撤销的半提交——引擎没有 undo，一旦进了 WAL 就只能前滚。
+// 预提交把这个窗口压到「只可能因为 I/O 或崩溃而失败」，而这类失败由协调记录重放兜住。
+//
+// 注意：校验之间不存在写，所以判过的条件在真正提交时仍可能被别人改掉（不是隔离）。
+// 跨分片批写本来就不提供隔离，这一点写在接口说明里，不用 Prepare 假装解决。
+func (e *Engine) Prepare(table string, ops []Op, conds []Cond) error {
+	if !validName(table) {
+		return fmt.Errorf("%w: bad table name", ErrInvalid)
+	}
+	if len(ops) == 0 && len(conds) == 0 {
+		return fmt.Errorf("%w: empty batch", ErrInvalid)
+	}
+	if len(ops) > MaxBatchOps {
+		return fmt.Errorf("%w: batch has %d ops (max %d)", ErrInvalid, len(ops), MaxBatchOps)
+	}
+	for _, op := range ops {
+		if !validID(op.ID) {
+			return fmt.Errorf("%w: bad record id %q", ErrInvalid, op.ID)
+		}
+		if !op.Del && (len(op.Doc) == 0 || !json.Valid(op.Doc)) {
+			return fmt.Errorf("%w: doc of %q is not valid JSON", ErrInvalid, op.ID)
+		}
+		if op.TTL < 0 || op.TTL > 10*365*24*3600 {
+			return fmt.Errorf("%w: ttl of %q out of range", ErrInvalid, op.ID)
+		}
+	}
+	// 同一批里重复删除同一个 id：真正提交时第二次会拿到 ErrNotFound，
+	// 预提交也得按同样顺序判，否则「预提交通过、提交失败」的窗口又回来了。
+	seenDel := make(map[string]bool, len(ops))
+	_, err := e.db.Update(func(tx *arc.Tx) error {
+		if err := e.checkGuard(); err != nil {
+			return err
+		}
+		for _, c := range conds {
+			if !validID(c.ID) {
+				return fmt.Errorf("%w: bad record id %q", ErrInvalid, c.ID)
+			}
+			actual, err := e.condActual(tx, table, c.ID)
+			if err != nil {
+				return err
+			}
+			if c.Ts < 0 {
+				if actual == 0 {
+					return fmt.Errorf("%w: %s/%s expected to exist, actual 0", ErrConflict, table, c.ID)
+				}
+				continue
+			}
+			if actual != c.Ts {
+				return fmt.Errorf("%w: %s/%s expected ts %d, actual %d", ErrConflict, table, c.ID, c.Ts, actual)
+			}
+		}
+		for _, op := range ops {
+			_, _, gerr := tx.Get(recKey(table, op.ID))
+			exists := gerr == nil
+			if gerr != nil && !errors.Is(gerr, arc.ErrNotFound) {
+				return gerr
+			}
+			if op.Del {
+				if !exists || seenDel[op.ID] {
+					return fmt.Errorf("%w: delete %s/%s: record does not exist", arc.ErrNotFound, table, op.ID)
+				}
+				seenDel[op.ID] = true
+				continue
+			}
+			// 预提交阶段把文档也解码一遍：类型不对的 doc（比如顶层是数组）
+			// 在真正写入时才会由索引代码报错，提前一步挡住。
+			var probe map[string]json.RawMessage
+			if err := json.Unmarshal(op.Doc, &probe); err != nil {
+				return fmt.Errorf("%w: doc of %q is not a JSON object: %v", ErrInvalid, op.ID, err)
+			}
+		}
+		return errPrepareAbort
+	})
+	if errors.Is(err, errPrepareAbort) {
+		return nil
+	}
+	return err
+}
+
 // parseIdem 解析幂等键的值：`<ts>|<expiry>`；老格式只有 ts（视为永不过期）。
 func parseIdem(v []byte) (ts uint64, expiry int64, ok bool) {
 	s := string(v)

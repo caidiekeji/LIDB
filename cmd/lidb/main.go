@@ -99,6 +99,7 @@ func main() {
 	requireHardening := flag.Bool("require-hardening", os.Getenv("LIDB_REQUIRE_HARDENING") == "1",
 		"refuse to start unless fsync/at-rest encryption/audit key+anchor/TLS are all in place and key files live outside the data dir")
 	tlsKey := flag.String("tls-key", envOr("LIDB_TLS_KEY", ""), "PEM private key file; must be given together with -tls-cert")
+	walArchive := flag.String("wal-archive", envOr("LIDB_WAL_ARCHIVE", ""), "把轮转前的 WAL 归档到这里（PITR 用；必须在数据目录之外，如 /var/lib/lidb-archive）")
 	backupRoot := flag.String("backup-root", envOr("LIDB_BACKUP_ROOT", ""), "directory that online snapshots are written under (empty = POST /v2/admin/snapshot not served)")
 	restoreRoot := flag.String("restore-root", envOr("LIDB_RESTORE_ROOT", ""), "directory that restores (POST /v2/admin/restore) write new data dirs into (empty = restore endpoint not served; verify still works)")
 	metricsPublic := flag.Bool("metrics-public", envBool("LIDB_METRICS_PUBLIC", false), "serve /v2/metrics without an API key (default off: metrics need a read key)")
@@ -312,6 +313,13 @@ window can race the acknowledgement.)`, *replSync)
 		}
 	}
 
+	if *walArchive != "" {
+		absDir, _ := filepath.Abs(*dir)
+		absArch, _ := filepath.Abs(*walArchive)
+		if absArch == absDir || strings.HasPrefix(absArch+string(filepath.Separator), absDir+string(filepath.Separator)) {
+			log.Fatalf("-wal-archive 不能放在数据目录里（%s 在 %s 之下）：目录一旦损坏或被清理，归档会跟着一起丢", absArch, absDir)
+		}
+	}
 	engOpts := engine.Options{
 		Dir:      *dir,
 		AuditKey: auditKey,
@@ -325,6 +333,7 @@ window can race the acknowledgement.)`, *replSync)
 		VecSegSize:         *vecSeg,
 		EncryptionKey:      encKey,
 		EncryptionOldKeys:  encOldKeys,
+		WALArchiveDir:      *walArchive,
 		KeepVersions:       *keepVersions,
 		HistoryWindow:      historyDuration(*historyWindow),
 		ReadOnlyReplica:    *replicaOf != "",

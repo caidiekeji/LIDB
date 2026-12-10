@@ -5,6 +5,27 @@ type (
 	// Stmt 是任何一条语句：DDL / DML / SELECT / 事务控制。
 	Stmt interface{ stmt() }
 
+	// 角色与授权（见 authz.go）。Privs 是权限词，已规范化为内部名。
+	CreateRoleStmt struct {
+		Name        string
+		IfNotExists bool
+	}
+	DropRoleStmt struct {
+		Name     string
+		IfExists bool
+	}
+	GrantStmt struct {
+		Privs    []string // 表级授权：SELECT/INSERT/...
+		Table    string   // 表级授权的对象（"" 表示这是 GRANT roleA TO roleB）
+		ToRole   string   // 表级授权：受益角色
+		FromRole string   // 角色继承：被继承的角色
+		ToMember string   // 角色继承：继承者
+		Revoke   bool
+	}
+	ShowGrantsStmt struct {
+		Role string
+	}
+
 	CreateTableStmt struct {
 		Name    string
 		IfNotExists bool          // CREATE TABLE IF NOT EXISTS：表在就静默成功，不报错也不改结构
@@ -17,6 +38,18 @@ type (
 		Name     string
 		IfExists bool
 	}
+	// CreateFulltextStmt 是 CREATE FULLTEXT INDEX [name] ON t (col)（Drop=true 时是 DROP）。
+	CreateFulltextStmt struct {
+		Table string
+		Col   string
+		Drop  bool
+	}
+	// MatchExpr 是 MATCH(col) AGAINST('词 ...')：执行前被改写成 __lidb_id IN (...)。
+	MatchExpr struct {
+		Col   string
+		Query string
+	}
+
 	CreateIndexStmt struct {
 		Name        string
 		Table       string
@@ -206,6 +239,12 @@ func (*DropDBStmt) stmt()       {}
 func (*ShowDBsStmt) stmt()      {}
 func (*UseDBStmt) stmt()        {}
 func (*ShowTablesStmt) stmt()   {}
+func (*CreateRoleStmt) stmt()   {}
+func (*DropRoleStmt) stmt()     {}
+func (*GrantStmt) stmt()        {}
+func (*ShowGrantsStmt) stmt()   {}
+func (*CreateFulltextStmt) stmt() {}
+func (*MatchExpr) expr()          {}
 
 // 表达式
 type (

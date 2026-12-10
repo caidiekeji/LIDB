@@ -143,7 +143,28 @@ func (p *sessionPool) baseStore() sqlcore.Store {
 // open 在持锁状态下拿到（必要时创建）真实会话。
 // pol 非空时用「策略包着的 Store」新建一个专属 DB，避免与共享会话互相污染。
 func (p *sessionPool) open(s *sqlSession, pol *policy.Policy) *sqlcore.Session {
+	return p.openAs(s, pol, sqlcore.Identity{})
+}
+
+// openAs 是带身份的 open：有角色时给这条会话一个专属 DB（身份不能挂在共享 DB 上）。
+func (p *sessionPool) openAs(s *sqlSession, pol *policy.Policy, id sqlcore.Identity) *sqlcore.Session {
 	if s.ss != nil {
+		return s.ss
+	}
+	// 身份非空（哪怕只是有名字、没有角色）就给独立 DB：requireAdmin 靠 Name 判断
+	// 「这是一把具体的 Key，不是 CLI 直连」，少了它 write Key 就能建角色。
+	if id.Name != "" || !id.Empty() {
+		base := p.baseStore()
+		if base == nil {
+			return nil
+		}
+		var st sqlcore.Store = base
+		if pol != nil && !pol.Empty() {
+			st = sqlcore.NewPolicyStore(base, *pol)
+		}
+		db := sqlcore.New(st)
+		db.SetIdentity(id)
+		s.ss = db.Session()
 		return s.ss
 	}
 	var db *sqlcore.DB

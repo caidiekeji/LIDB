@@ -137,7 +137,7 @@ func (a *App) execSQL(ctx context.Context, body sqlRequest, params []sqlcore.Val
 		e := a.sqlSessions.acquire(sessionKey(id, meta, fp), fp)
 		e.mu.Lock()
 		defer e.mu.Unlock()
-		ss := a.sqlSessions.open(e, pol)
+		ss := a.sqlSessions.openAs(e, pol, identityOf(meta))
 		if ss == nil {
 			return nil, errSQLDisabled
 		}
@@ -155,6 +155,13 @@ func (a *App) execSQL(ctx context.Context, body sqlRequest, params []sqlcore.Val
 		// 每条语句一个新 DB：DB 只是一个 Store 指针，开销可以忽略，
 		// 但策略因此天然按请求隔离，不会串到别的 Key。
 		db = sqlcore.New(sqlcore.NewPolicyStore(a.sql.Store(), *pol))
+	}
+	if id := identityOf(meta); id.Name != "" || !id.Empty() {
+		// 有名字/角色就单独一个 DB：身份不能挂在共享 DB 上，否则两个 Key 会互相借权限。
+		if db == a.sql {
+			db = sqlcore.New(a.sql.Store())
+		}
+		db.SetIdentity(id)
 	}
 	sess := db.Session()
 	sess.SetDB(body.DB)
@@ -255,5 +262,15 @@ func (a *App) authSQL(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		next(w, req)
+	}
+}
+
+// identityOf 把 Key 的元数据翻译成 SQL 身份：admin 是超级用户（不受表级授权约束），
+// 带角色的 Key 走 GRANT 判定，都不带则沿用旧行为（Key 自己的 tables 白名单）。
+func identityOf(meta engine.KeyMeta) sqlcore.Identity {
+	return sqlcore.Identity{
+		Name:  meta.Name,
+		Roles: meta.Roles,
+		Admin: meta.Scope == engine.ScopeAdmin,
 	}
 }

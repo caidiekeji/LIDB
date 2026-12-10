@@ -106,7 +106,8 @@ func (s *Schema) colType(name string) (string, bool) {
 
 // DB 是 SQL 入口：一个 DB 对应一个引擎（或分片集合）。
 type DB struct {
-	store Store
+	store    Store
+	identity Identity
 }
 
 // New 构造一个 SQL 入口。store 为空会 panic——调用方必须给。
@@ -138,6 +139,8 @@ type Session struct {
 	ctes map[string]*cteTable
 	// dbname 是会话当前库；空串等同 DefaultDB（表名不带前缀）。USE 与 HTTP 的 db 参数都落在这里。
 	dbname string
+	// identity 是这条会话的身份（Key 名 + 角色 + 是否 admin），权限判定用。
+	identity Identity
 	// stop 是当前语句的取消探针（ExecContext 设置，语句结束清空）。
 	// 只在读路径的循环里轮询：写路径一旦开始提交就不能原地中断，
 	// 否则会留下半截修改——要可中断的批量写，用 BEGIN/COMMIT 包起来。
@@ -161,7 +164,7 @@ func (s *Session) CurrentDB() string {
 }
 
 func (d *DB) Session() *Session {
-	s := &Session{db: d}
+	s := &Session{db: d, identity: d.identity}
 	// 策略表达式要执行器才能编译（函数、子查询）。编译器绑定到本会话：
 	// 子查询因此跑在同一个事务快照、同一份策略之下，不会越权也不会读到别的时间点。
 	if ps, ok := d.store.(*PolicyStore); ok {
@@ -264,6 +267,40 @@ func isTxControl(st Stmt) bool {
 }
 
 func (s *Session) execStmt(st Stmt, args []Value) (*Result, error) {
+	// 表级权限在分发之前判：拦在「语句开始执行」这一步，不给半执行留窗口。
+	if err := s.authorize(st); err != nil {
+		return nil, err
+	}
+	// 全文检索谓词在执行前一次性解析成主键集合：执行期不碰索引，代价可预期。
+	switch x := st.(type) {
+	case *SelectStmt:
+		if x.Where != nil && len(collectMatches(x.Where)) > 0 {
+			if len(x.Joins) > 0 || x.FromSub != nil {
+				return nil, fmt.Errorf("sql: MATCH is only supported on a single table (join/subquery not supported yet)")
+			}
+			w, err := s.rewriteMatches(x.Where, x.Table)
+			if err != nil {
+				return nil, err
+			}
+			x.Where = w
+		}
+	case *UpdateStmt:
+		if collectMatches(x.Where) != nil {
+			w, err := s.rewriteMatches(x.Where, x.Table)
+			if err != nil {
+				return nil, err
+			}
+			x.Where = w
+		}
+	case *DeleteStmt:
+		if collectMatches(x.Where) != nil {
+			w, err := s.rewriteMatches(x.Where, x.Table)
+			if err != nil {
+				return nil, err
+			}
+			x.Where = w
+		}
+	}
 	switch x := st.(type) {
 	case *CreateDBStmt:
 		return s.createDatabase(x)
@@ -275,6 +312,19 @@ func (s *Session) execStmt(st Stmt, args []Value) (*Result, error) {
 		return s.useDatabase(x)
 	case *ShowTablesStmt:
 		return s.showTables(x)
+	case *CreateFulltextStmt:
+		if x.Drop {
+			return s.dropFulltext(x)
+		}
+		return s.createFulltext(x)
+	case *CreateRoleStmt:
+		return s.createRole(x)
+	case *DropRoleStmt:
+		return s.dropRole(x)
+	case *GrantStmt:
+		return s.grantPrivs(x)
+	case *ShowGrantsStmt:
+		return s.listGrants(x.Role)
 	case *BeginStmt:
 		if s.tx != nil {
 			// 与 PG 一致：已经在事务里再发 BEGIN 只给警告，不报错（客户端会自己包 BEGIN）
@@ -692,6 +742,17 @@ func (s *Session) insertBatch(table string, sc *Schema, ops []WriteOp) (*Result,
 		}
 		affected += int64(n)
 	}
+	if cols, err := s.ftsColumns(table); err == nil && len(cols) > 0 {
+		for _, op := range ops {
+			if op.Del || op.Doc == nil {
+				continue
+			}
+			if err := s.ftsSync(table, sc, op.ID, nil, op.Doc); err != nil {
+				return &Result{Tag: fmt.Sprintf("INSERT 0 %d", affected), Affected: affected},
+					fmt.Errorf("sql: rows written but fulltext index update failed (%v); rerun CREATE FULLTEXT INDEX to repair", err)
+			}
+		}
+	}
 	return &Result{Tag: fmt.Sprintf("INSERT 0 %d", affected), Affected: affected}, nil
 }
 
@@ -797,6 +858,16 @@ func (s *Session) buildRow(sc *Schema, vals map[string]Value) (string, json.RawM
 		return "", nil, err
 	}
 	return id, doc, nil
+}
+
+// withRowID 把主键塞进行值表：全文检索改写后要按 __lidb_id 过滤，
+// 而这层过滤发生在「已经有行」之后，所以 id 必须在求值环境里可见。
+func withRowID(vals map[string]Value, id string) map[string]Value {
+	if vals == nil {
+		vals = map[string]Value{}
+	}
+	vals["__lidb_id"] = TextVal(id)
+	return vals
 }
 
 func (s *Session) update(x *UpdateStmt, args []Value) (*Result, error) {
@@ -1248,7 +1319,7 @@ func (s *Session) match(table string, sc *Schema, where Expr, args []Value, canS
 			if err != nil {
 				return nil, err
 			}
-			vals := sc.typedVals(r.Doc)
+			vals := withRowID(sc.typedVals(r.Doc), r.ID)
 			t, known, err := evalBool(where, vals, args)
 			if err != nil {
 				return nil, err
@@ -1326,7 +1397,7 @@ func (s *Session) scanAll(table string, where Expr, args []Value, canStopEarly b
 		rows = s.overlay(table, rows)
 		for _, r := range rows {
 			if where != nil {
-				t, known, err := evalBool(where, sc.typedVals(r.Doc), args)
+				t, known, err := evalBool(where, withRowID(sc.typedVals(r.Doc), r.ID), args)
 				if err != nil {
 					return nil, err
 				}

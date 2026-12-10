@@ -24,6 +24,19 @@ import (
 // 崩在任何一步：重启时 Open 扫 #tx|，把没完成的协调记录重放一遍（靠幂等 token 保证不重复），
 // 再补写幂等结果并删除协调记录。
 //
+// 0.21.0 起补上了**预提交阶段**，把上面这套「redo-only 前滚」补成两阶段：
+//
+//	阶段一 prepare：对每一片的每个 op 做「校验但不落盘」（engine.Prepare），
+//	                能在这时被拒绝的错误（删不存在的记录、本节点非主、文档非法、
+//	                TTL 越界……）一律在这时拒绝，此时数据一条都没写。
+//	阶段二 commit： 写协调记录 → 逐片执行 → 写幂等结果 → 删协调记录，
+//	                这一段只剩「I/O 或崩溃」会失败，而这类失败由协调记录重放兜住。
+//
+// 所以失败语义从「可能一半生效」收紧为：**能被判定的错误一定一条都不生效**；
+// 只有进程崩溃这类情况会出现「部分已落盘、重启后补完」，且结果仍是全部生效。
+// 没有 undo：引擎的写一旦进了 WAL 就不再回滚，因此阶段二之后的失败只能前滚，
+// 这是设计选择，不是遗漏。
+//
 // 语义边界（写进接口行为，不做静默降级）：
 //   - 只保证「最终全部生效或一条都不生效」，**不提供隔离**：执行期间别的请求可能读到中间状态；
 //   - 不支持 if 前置条件：条件只能在单分片内原子判定，跨片判定必然有竞态窗口，
@@ -116,6 +129,10 @@ func (s *Shards) batchCrossShard(table string, groups []txGroup, token string) (
 	for _, g := range groups {
 		all = append(all, g.Ops...)
 	}
+	// 阶段一：预提交校验。任何一片校验不过，整体一条不写，协调记录也不必留。
+	if err := s.prepareCrossShard(table, all); err != nil {
+		return engine.BatchResult{}, fmt.Errorf("cross-shard transaction aborted in prepare phase, nothing was written: %w", err)
+	}
 	rec := txRecord{ID: id, Table: table, Token: token, Groups: []txGroup{{Ops: all}}, Created: time.Now().Unix()}
 	raw, err := json.Marshal(rec)
 	if err != nil {
@@ -139,6 +156,32 @@ func (s *Shards) batchCrossShard(table string, groups []txGroup, token string) (
 		return engine.BatchResult{Ts: ts, Applied: applied}, err
 	}
 	return engine.BatchResult{Ts: ts, Applied: applied}, nil
+}
+
+// prepareCrossShard 是两阶段提交的第一阶段：逐片做「只校验、不落盘」的预检查。
+//
+// 不写任何持久状态是刻意的：预提交通过后崩溃，等价于「这个事务没开始」，
+// 没有需要回滚的东西；预提交失败更简单——直接返回，数据一条没动。
+func (s *Shards) prepareCrossShard(table string, ops []engine.Op) error {
+	if len(ops) == 0 {
+		return nil
+	}
+	buckets := make(map[int][]engine.Op, len(s.engines))
+	order := make([]int, 0, len(s.engines))
+	for _, op := range ops {
+		i := s.shardIndex(table, op.ID)
+		if _, ok := buckets[i]; !ok {
+			order = append(order, i)
+		}
+		buckets[i] = append(buckets[i], op)
+	}
+	sort.Ints(order)
+	for _, i := range order {
+		if err := s.engines[i].Prepare(table, buckets[i], nil); err != nil {
+			return fmt.Errorf("shard %d: %w", i, err)
+		}
+	}
+	return nil
 }
 
 // applyTxRecord 重放协调记录：把记录里的 ops 按**当前**分片数重新路由后逐片执行。

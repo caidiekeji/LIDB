@@ -405,6 +405,35 @@ CTE/递归 CTE/UNION/窗口帧/外键级联/ALTER/会话事务/隔离级别）�
 实测（2 核、2000 条 64 维、8 并发）：1 分片 1227 写/秒 + 5165 检索 QPS；4 分片 2779 写/秒 + 2886 检索 QPS。
 分片换来写并行，代价是检索扇出在多核不足时更慢——按机器核数和集合规模选，不要默认开。
 
+## 时间点恢复（PITR，0.30.0 起）
+
+```bash
+lidb -dir /var/lib/lidb -wal-archive /var/lib/lidb-archive ...   # 归档目录必须在数据目录之外
+lidbctl snapshot -addr https://127.0.0.1:9712 -key $ADMIN -insecure -label daily
+lidbctl pitr -base <快照目录> -to /tmp/recovered -ts <提交序号> -archive <归档目录> -enc-key-file enc.key
+```
+
+回到「提交序号 ≤ N」那一刻，>N 的写入丢弃；归档有缺口就报错退出，不产出半成品目录。
+序号不是墙钟时间，需要自己从审计或 `/v2/health` 反推。
+
+## 全文检索（0.30.0 起）
+
+```sql
+CREATE FULLTEXT INDEX ON goods (title, description);
+SELECT id FROM goods WHERE MATCH(title) AGAINST('华为 手机') LIMIT 20;
+```
+
+倒排表实现，中文二元切分，多词取交集；单行写、批量 INSERT、事务提交三条路径都会维护索引。
+没有相关度排序，不能与 join 同用——它是过滤器，不是搜索引擎。
+
+## 角色与 GRANT（0.30.0 起）
+
+```sql
+CREATE ROLE analyst;  GRANT SELECT ON goods TO analyst;  GRANT analyst TO ops;
+```
+
+只有 admin 能改；签发 Key 时带 `roles` 即按角色判权，越权返回 403，`REVOKE` 立刻生效。
+
 ## 结构体检：`lidbctl check`（0.22.1 起）
 
 ```bash

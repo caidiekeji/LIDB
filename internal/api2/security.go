@@ -305,6 +305,7 @@ func (a *App) issueKey(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Name       string        `json:"name"`
 		Scope      string        `json:"scope"`
+		Roles      []string      `json:"roles"`
 		Tables     []string      `json:"tables"`
 		AllowDDL   bool          `json:"allow_ddl"`
 		TTLSeconds int64         `json:"ttl_seconds"`
@@ -319,7 +320,7 @@ func (a *App) issueKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	spec := engine.KeySpec{
-		Name: body.Name, Scope: body.Scope, Tables: body.Tables, AllowDDL: body.AllowDDL,
+		Name: body.Name, Scope: body.Scope, Roles: body.Roles, Tables: body.Tables, AllowDDL: body.AllowDDL,
 		Policy: body.Policy,
 	}
 	if body.TTLSeconds > 0 {
@@ -339,7 +340,7 @@ func (a *App) issueKey(w http.ResponseWriter, r *http.Request) {
 	})
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"key": tok, "scope": meta.Scope, "name": body.Name,
-		"tables": meta.Tables, "allow_ddl": meta.AllowDDL, "policy": meta.Policy,
+		"tables": meta.Tables, "roles": meta.Roles, "allow_ddl": meta.AllowDDL, "policy": meta.Policy,
 		"policy_rows": len(meta.Policy.Rows), "policy_cols": len(meta.Policy.Cols),
 		"fingerprint": engine.KeyFingerprint(engine.TokenHash(tok)),
 	})

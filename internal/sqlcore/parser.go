@@ -376,6 +376,10 @@ func (p *Parser) parseStmt() (Stmt, error) {
 		return p.parseUpdate()
 	case "delete":
 		return p.parseDelete()
+	case "grant":
+		return p.parseGrant(false)
+	case "revoke":
+		return p.parseGrant(true)
 	case "create":
 		return p.parseCreate()
 	case "drop":
@@ -443,6 +447,16 @@ func (p *Parser) parseStmt() (Stmt, error) {
 				return nil, err
 			}
 			return &DescribeStmt{Table: tbl}, nil
+		case "grants":
+			st := &ShowGrantsStmt{}
+			if p.acceptKw("for") {
+				r, err := p.ident()
+				if err != nil {
+					return nil, err
+				}
+				st.Role = r
+			}
+			return st, nil
 		case "databases", "schemas":
 			return &ShowDBsStmt{}, nil
 		case "tables":
@@ -498,6 +512,59 @@ func (p *Parser) parseStmt() (Stmt, error) {
 }
 
 func (p *Parser) parseCreate() (Stmt, error) {
+	// CREATE FULLTEXT INDEX [name] ON t (col)
+	if strings.EqualFold(p.peekAt(1).Text, "fulltext") {
+		p.i += 2
+		if err := p.expectKw("index"); err != nil {
+			return nil, err
+		}
+		if !p.acceptKw("on") {
+			// 允许写索引名：CREATE FULLTEXT INDEX idx ON t(c)
+			if _, err := p.ident(); err != nil {
+				return nil, err
+			}
+			if err := p.expectKw("on"); err != nil {
+				return nil, err
+			}
+		}
+		tbl, err := p.tableRef()
+		if err != nil {
+			return nil, err
+		}
+		if err := p.expectPunct("("); err != nil {
+			return nil, err
+		}
+		col, err := p.ident()
+		if err != nil {
+			return nil, err
+		}
+		if err := p.expectPunct(")"); err != nil {
+			return nil, err
+		}
+		return &CreateFulltextStmt{Table: tbl, Col: col}, nil
+	}
+	// CREATE ROLE 与建表/建索引/建库是同一层的关键字，但语义完全不同，先分流。
+	if p.peekAt(1).Kind == TokKeyword || p.peekAt(1).Kind == TokIdent {
+		if strings.EqualFold(p.peekAt(1).Text, "role") {
+			p.i += 2
+			st := &CreateRoleStmt{}
+			if p.acceptKw("if") {
+				if err := p.expectKw("not"); err != nil {
+					return nil, err
+				}
+				if err := p.expectKw("exists"); err != nil {
+					return nil, err
+				}
+				st.IfNotExists = true
+			}
+			name, err := p.ident()
+			if err != nil {
+				return nil, err
+			}
+			st.Name = name
+			return st, nil
+		}
+	}
 	p.next() // create
 	if p.acceptKw("database") || p.acceptKw("schema") {
 		st := &CreateDBStmt{}
@@ -891,6 +958,51 @@ func (p *Parser) parseCreateIndexBody(name string, ifNotExists bool) (Stmt, erro
 }
 
 func (p *Parser) parseDrop() (Stmt, error) {
+	if strings.EqualFold(p.peekAt(1).Text, "fulltext") {
+		p.i += 2
+		if err := p.expectKw("index"); err != nil {
+			return nil, err
+		}
+		if !p.acceptKw("on") {
+			if _, err := p.ident(); err != nil {
+				return nil, err
+			}
+			if err := p.expectKw("on"); err != nil {
+				return nil, err
+			}
+		}
+		tbl, err := p.tableRef()
+		if err != nil {
+			return nil, err
+		}
+		if err := p.expectPunct("("); err != nil {
+			return nil, err
+		}
+		col, err := p.ident()
+		if err != nil {
+			return nil, err
+		}
+		if err := p.expectPunct(")"); err != nil {
+			return nil, err
+		}
+		return &CreateFulltextStmt{Table: tbl, Col: col, Drop: true}, nil
+	}
+	if (p.peekAt(1).Kind == TokKeyword || p.peekAt(1).Kind == TokIdent) && strings.EqualFold(p.peekAt(1).Text, "role") {
+		p.i += 2
+		st := &DropRoleStmt{}
+		if p.acceptKw("if") {
+			if err := p.expectKw("exists"); err != nil {
+				return nil, err
+			}
+			st.IfExists = true
+		}
+		name, err := p.ident()
+		if err != nil {
+			return nil, err
+		}
+		st.Name = name
+		return st, nil
+	}
 	p.next() // drop
 	if p.acceptKw("database") || p.acceptKw("schema") {
 		st := &DropDBStmt{}
@@ -2010,6 +2122,39 @@ func (p *Parser) parsePrimary() (Expr, error) {
 		fallthrough
 	case TokIdent:
 		name := t.Text
+		// MATCH(col) AGAINST('词')：全文检索谓词
+		if strings.EqualFold(name, "match") && p.peekAt(1).Kind == TokPunct && p.peekAt(1).Text == "(" {
+			p.i++
+			if err := p.expectPunct("("); err != nil {
+				return nil, err
+			}
+			col, err := p.ident()
+			if err != nil {
+				return nil, err
+			}
+			if err := p.expectPunct(")"); err != nil {
+				return nil, err
+			}
+			if !p.isKw("against") {
+				return nil, p.errf("expected AGAINST after MATCH(col)")
+			}
+			p.i++
+			if err := p.expectPunct("("); err != nil {
+				return nil, err
+			}
+			qt, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			lit, ok := qt.(*LitExpr)
+			if !ok || lit.V.K != KText {
+				return nil, p.errf("AGAINST expects a text literal")
+			}
+			if err := p.expectPunct(")"); err != nil {
+				return nil, err
+			}
+			return &MatchExpr{Col: col, Query: lit.V.S}, nil
+		}
 		p.i++
 		if p.peek().Kind == TokPunct && p.peek().Text == "(" {
 			p.i++
@@ -2107,4 +2252,95 @@ func isClauseKw(s string) bool {
 		return true
 	}
 	return false
+}
+
+// parseGrant 解析 GRANT/REVOKE 的两种形状：
+//
+//	GRANT priv[, priv] ON table TO role      表级授权
+//	GRANT roleA TO roleB                     角色继承
+//
+// 两种形状靠有没有 ON 区分；ON 的后面既可能是表名也可能是 *（全库）。
+func (p *Parser) parseGrant(revoke bool) (Stmt, error) {
+	p.i++ // GRANT / REVOKE
+	st := &GrantStmt{Revoke: revoke}
+	// 先读一串权限词或角色名，读到 ON 或 TO 为止。
+	var words []string
+	readWords := func() error {
+		for {
+			t := p.peek()
+			if t.Kind != TokIdent && t.Kind != TokKeyword {
+				return p.errf("expected privilege or role name")
+			}
+			w := t.Text
+			if strings.EqualFold(w, "on") || strings.EqualFold(w, "to") || strings.EqualFold(w, "from") {
+				return nil
+			}
+			words = append(words, w)
+			p.i++
+			if p.acceptPunct(",") {
+				continue
+			}
+			if p.peek().Kind == TokPunct && p.peek().Text == "," {
+				p.i++
+				continue
+			}
+			return nil
+		}
+	}
+	if err := readWords(); err != nil {
+		return nil, err
+	}
+	if len(words) == 0 {
+		return nil, p.errf("GRANT needs at least one privilege or role")
+	}
+	if p.acceptKw("on") {
+		// 表级授权：GRANT SELECT ON t TO r
+		if p.peek().Kind == TokOp && p.peek().Text == "*" { // 全库通配：ON *
+			p.i++
+			st.Table = "*"
+		} else {
+			tbl, err := p.tableRef()
+			if err != nil {
+				return nil, err
+			}
+			st.Table = tbl
+		}
+		if revoke {
+			if !p.acceptKw("from") {
+				return nil, p.errf("expected FROM <role>")
+			}
+		} else if !p.acceptKw("to") {
+			return nil, p.errf("expected TO <role>")
+		}
+		role, err := p.ident()
+		if err != nil {
+			return nil, err
+		}
+		privs, err := normalizePrivs(words)
+		if err != nil {
+			return nil, err
+		}
+		st.Privs = privs
+		st.ToRole = role
+		return st, nil
+	}
+	// 角色继承：GRANT r1 TO r2 / REVOKE r1 FROM r2
+	if len(words) != 1 {
+		return nil, p.errf("role inheritance takes exactly one role on each side")
+	}
+	if revoke {
+		if !p.acceptKw("from") {
+			return nil, p.errf("expected FROM <role> for REVOKE")
+		}
+	} else if !p.acceptKw("to") {
+		return nil, p.errf("expected TO <role>")
+	}
+	member, err := p.ident()
+	if err != nil {
+		return nil, err
+	}
+	st.FromRole = words[0]
+	st.ToMember = member
+	st.Privs = []string{"role"}
+	return st, nil
 }

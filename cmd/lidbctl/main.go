@@ -69,6 +69,8 @@ func main() {
 		os.Exit(runAudit(args))
 	case "snapshot":
 		os.Exit(runSnapshot(args))
+	case "pitr":
+		os.Exit(runPITR(os.Args[2:]))
 	case "restore":
 		os.Exit(runRestore(args))
 	case "promote":

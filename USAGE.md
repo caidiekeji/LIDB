@@ -370,6 +370,95 @@ curl -s -H "Authorization: Bearer $K" -d '{"sql":"SELECT id,card_no FROM orders"
 # → 只有 dept=3 / owner=me 的行，卡号形如 6222-****-****-1111
 ```
 
+### 0.30.0 起：PITR、全文检索、角色与 GRANT、跨分片两阶段提交
+
+这一版补的是「电商/内容场景实际会用到、而之前只能拿外部系统拼」的四件事。
+四条都有单测 + 真机端到端验证，不是接口预留。
+
+#### 1) PITR：按提交序号回到过去某一刻
+
+```bash
+# 1. 启动时给出归档目录（必须在数据目录之外）
+lidb -dir /var/lib/lidb -wal-archive /var/lib/lidb-archive ...
+
+# 2. 基线：任意一次在线快照
+lidbctl snapshot -addr https://127.0.0.1:9712 -key $ADMIN -insecure -label daily
+
+# 3. 回到某个提交序号（序号取自 /v2/health 的 ts 或快照报告里的 shard_ts）
+lidbctl pitr -base /var/lib/lidb-backups/snap-daily \
+             -to /tmp/recovered -ts 62166 \
+             -archive /var/lib/lidb-archive -enc-key-file /etc/lidb/enc.key
+# → 恢复完成：目标序号 62166，实际应用 62166（基线 62166，读了 37 个归档文件、60858 个批次）
+```
+
+| 项 | 行为 |
+|---|---|
+| **语义** | 「序号 ≤ N 的批次全要，> N 的一律丢弃」。序号是**提交序号**，不是墙钟时间 |
+| **归档时机** | memtable 落盘时把旧 WAL 移入归档目录（优先硬链接，跨盘回退拷贝）。归档目录在数据目录内时启动直接失败 |
+| **缺口即拒绝** | 归档里缺了 base 之后、cutoff 之前的任何一段，`pitr` 直接报错退出，**不产出半成品目录** |
+| **截断判定** | 因 cutoff 主动停下时不做「残尾截断」；只有真的读到坏尾巴才截断 |
+| **产出可直接起服务** | 恢复目录会被 `shard.Open` 自检一遍，能打开才算成功 |
+
+安装脚本会顺手建 `$DATA-archive`（默认 `/var/lib/lidb-archive`，属主为运行账户，700），
+并把它写进 `ReadWritePaths`。
+
+#### 2) 全文检索：`MATCH … AGAINST`
+
+```sql
+CREATE FULLTEXT INDEX ON goods (title, description);   -- 建索引时回填已有行
+SELECT id, title FROM goods WHERE MATCH(title) AGAINST('华为 手机') LIMIT 20;
+UPDATE goods SET title = '华为 Mate 60 手机壳' WHERE id = 'g1';  -- 旧词自动摘掉
+DROP FULLTEXT INDEX ON goods (title);
+```
+
+| 项 | 行为 |
+|---|---|
+| **实现** | 倒排表 `__lidb_fts_idx`（键=表+列+词+主键），词表 `__lidb_fts` |
+| **分词** | 中文单字 + 相邻双字，拉丁/数字按 ≥2 字符的连续串。单字母不入索引 |
+| **多词** | 取**交集**（AND），最多 64 个查询词、最多取 5 万条命中 |
+| **执行方式** | 执行前把 MATCH 改写成 `__lidb_id IN (…)`，仍走普通谓词与分页，代价可预期 |
+| **索引维护** | 单行写、批量 INSERT、`BEGIN…COMMIT` 三条写路径都维护；更新按「删旧词、加新词」 |
+| **没建索引** | `MATCH` 直接报 `no fulltext index on t(col)`，**不返回空集**（空集会被当成「没有匹配」） |
+
+#### 3) 角色与 GRANT：权限成为库里的对象
+
+```sql
+CREATE ROLE analyst;
+GRANT SELECT ON goods TO analyst;
+GRANT analyst TO ops;              -- 角色继承（ops 拥有 analyst 的全部权限）
+GRANT ALL ON orders TO ops;
+REVOKE SELECT ON goods FROM analyst;
+SHOW GRANTS FOR analyst;
+```
+
+签发 Key 时带 `roles`：`POST /v2/keys {"name":"bi","scope":"read","tables":["goods"],"roles":["analyst"]}`。
+带角色的 Key 只有角色给的权限：上例里 `SELECT` 通过、`INSERT` 返回 **403**（此前是 400，
+越权和写错 SQL 不是一回事，现在区分开）。`REVOKE` 立刻生效，不吃会话缓存。
+
+| 项 | 行为 |
+|---|---|
+| **谁能改** | 只有 admin 身份的会话。一把 write Key 给自己 `GRANT ALL` 会 403 |
+| **权限集** | `SELECT/INSERT/UPDATE/DELETE` + `DDL`（`CREATE/ALTER/DROP` 统一归 DDL），`ALL` 展开成这五项 |
+| **通配** | `GRANT SELECT ON * TO r` 给全部表 |
+| **兼容** | Key 不带 `roles` 时行为完全不变，仍按 Key 自己的 `scope`/`tables` 判定 |
+
+#### 4) 跨分片写补上预提交阶段
+
+原来的跨分片批写是「redo-only 前滚」：写协调记录 → 逐片执行 → 补幂等结果，
+崩溃由协调记录重放兜住。它保证了「最终全部生效」，但**第一片已落盘、第二片才发现
+『删的记录不存在 / 本节点不是主 / 文档非法』**时会留下无法撤销的半笔。
+
+现在加了一个**不落盘的预提交阶段**（`engine.Prepare`）：逐片把整批会拒绝的条件判一遍
+（主键存在性、CAS 版本、文档合法性、TTL 范围、写栅栏），任何一片不过就整笔返回错误、
+**一条都没写、连协调记录都不留**；同一 token 修正后重试仍然有效。
+
+| 项 | 前 | 后 |
+|---|---|---|
+| 能被判定的错误 | 可能一半已落盘 | **一条都不落盘**，错误信息带 `prepare phase` |
+| 崩溃 | 协调记录重放补完 | 不变（重放补完） |
+| 隔离 | 不提供（执行期间可能读到中间态） | 不提供（预提交≠隔离，条件在提交时仍可能被改） |
+| undo | 没有 | 没有（进 WAL 的写只能前滚，这是设计选择） |
+
 ### 这些边界仍然存在（都是能力本身的边界，不是刻意留白）：
 
 - 行策略表达式是**逐行判定**：聚合（`count(*)`）、窗口函数、占位符（`$1`）在签发时被拒。
@@ -393,6 +482,17 @@ curl -s -H "Authorization: Bearer $K" -d '{"sql":"SELECT id,card_no FROM orders"
   「明确不可用」优于「返回半成品」的直接代价；`GET /v2/ready` 与 `Shards.TxPending()` 可观测。
 - **Windows 上 MANIFEST 只 fsync 文件、不 fsync 目录**：Go 标准库在 Windows 没有目录句柄刷盘的办法。
   Linux/macOS 上是完整的「文件 + 目录」双 fsync。
+- **PITR 的「时间点」是提交序号，不是墙钟时间**：没做序号↔时间的映射表，
+  「昨天 14:00 的数据」要自己从审计或 `/v2/health` 的 `ts` 反推序号。也没有「恢复到某张表的某一刻」，
+  恢复永远是整库整片。
+- **全文检索不是搜索引擎**：没有相关度排序（`MATCH` 只是布尔过滤）、没有高亮、没有同义词/停用词，
+  也不能与 join/子查询同用（跨表 MATCH 直接报错）。中文用二元切分，召回靠「字」而非「词」。
+- **角色是表级权限，不是行级**：行级可见性仍由 Key 的 `policy` 负责，两者叠加生效但不互相替代。
+  角色不能授予「库」级（`USE db` 后的整库）权限，只能逐表或 `*`。
+- **跨分片仍然没有回滚**：预提交把「可判定错误」的窗口关掉了，但进程在提交中途崩溃时
+  仍会出现「部分已落盘、重启后补完」，结果一致但中间态对读者可见（有写屏障挡读）。
+  跨分片 `BEGIN` 依旧被拒绝，跨表原子只在同分片成立。
+
 - **历史窗口之外的读是错误而不是空结果**：`-history` 之外的 `since`、已被回收的版本，返回
   400 `history_unavailable`。想保住一段历史就把 `-history` 调大，或用 `NoteChangesCursor` 的消费者保活。
 
