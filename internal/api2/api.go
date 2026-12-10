@@ -249,6 +249,9 @@ func (a *App) Routes() http.Handler {
 	// 自研 SQL 通道：HTTP + API Key，不需要驱动，也不需要数据库账号
 	if a.sql != nil {
 		mux.HandleFunc("POST /v2/sql", a.authSQL(a.fence(a.sqlExec)))
+		// 库清单与控制台建库入口：与 SQL 通道同样的鉴权与围栏，作用域按读/管理区分。
+		mux.HandleFunc("GET /v2/databases", a.auth(engine.ScopeRead, a.listDatabases))
+		mux.HandleFunc("POST /v2/databases", a.auth(engine.ScopeWrite, a.fence(a.createDatabase)))
 	}
 
 	mux.HandleFunc("POST /v2/collections", a.auth(engine.ScopeWrite, a.fence(a.createCollection)))

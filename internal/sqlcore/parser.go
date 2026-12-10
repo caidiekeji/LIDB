@@ -30,12 +30,17 @@ func IsTxKeyword(kw string) bool {
 	return false
 }
 
-func Parse(src string) (Stmt, error) {
+func Parse(src string) (Stmt, error) { return ParseDB(src, "") }
+
+// ParseDB 在解析时就把「裸表名」补成当前库下的全名（db.table）。
+// 放在解析期做而不是执行期：这样 AST 里存的一律是真实存储名，
+// 执行器、catalog、权限、审计看到同一个名字，不会出现「界面上叫 orders、存储里叫 shop.orders」两套。
+func ParseDB(src, db string) (Stmt, error) {
 	toks, err := Lex(src)
 	if err != nil {
 		return nil, err
 	}
-	p := &Parser{toks: toks}
+	p := &Parser{toks: toks, db: db}
 	st, err := p.parseStmt()
 	if err != nil {
 		return nil, err
@@ -221,6 +226,11 @@ type Parser struct {
 	toks   []Token
 	i      int
 	nparam int // ? 占位符按出现顺序编号
+	// db 是会话当前库：裸表名解析成 db.table。空串或 DefaultDB 表示默认库，表名不加前缀
+	// （0.26.0 之前的库都属于默认库，所以老数据一个字节都不用搬）。
+	db string
+	// ctes 是当前语句已声明的 CTE 名：FROM 里命中它们的名字是查询内别名，不能加库前缀。
+	ctes map[string]bool
 }
 
 func (p *Parser) peek() Token { return p.toks[p.i] }
@@ -305,6 +315,32 @@ func (p *Parser) ident() (string, error) {
 	}
 	p.i++
 	return t.Text, nil
+}
+
+// tableRef 读一个表引用，允许 db.table 限定；裸表名落到会话当前库。
+// 全名直接用 "." 拼接：库与表名本身都不允许 "."（validName 只放行字母数字 _-.，
+// 但建表时会把 "." 当非法字符挡掉），所以拆回来不会有歧义。
+func (p *Parser) tableRef() (string, error) {
+	name, err := p.ident()
+	if err != nil {
+		return "", err
+	}
+	if p.peek().Kind == TokPunct && p.peek().Text == "." {
+		p.i++
+		tbl, err := p.ident()
+		if err != nil {
+			return "", err
+		}
+		// 显式写 main.t 要落回默认库的裸名字：默认库的表在存储里就叫 t。
+		if name == DefaultDB {
+			return tbl, nil
+		}
+		return name + "." + tbl, nil
+	}
+	if p.ctes[name] {
+		return name, nil
+	}
+	return QualifyTable(p.db, name), nil
 }
 
 func (p *Parser) parseStmt() (Stmt, error) {
@@ -398,19 +434,39 @@ func (p *Parser) parseStmt() (Stmt, error) {
 		if err != nil {
 			return nil, err
 		}
-		// SHOW COLUMNS FROM t 等价于 DESCRIBE t：客户端习惯不一样，两种都认
-		if strings.EqualFold(name, "columns") {
+		switch strings.ToLower(name) {
+		case "columns":
+			// SHOW COLUMNS FROM t 等价于 DESCRIBE t：客户端习惯不一样，两种都认
 			p.acceptKw("from")
-			tbl, err := p.ident()
+			tbl, err := p.tableRef()
 			if err != nil {
 				return nil, err
 			}
 			return &DescribeStmt{Table: tbl}, nil
+		case "databases", "schemas":
+			return &ShowDBsStmt{}, nil
+		case "tables":
+			st := &ShowTablesStmt{}
+			if p.acceptKw("from") || p.acceptKw("in") {
+				db, err := p.ident()
+				if err != nil {
+					return nil, err
+				}
+				st.DB = db
+			}
+			return st, nil
 		}
 		return &ShowStmt{Name: name}, nil
+	case "use":
+		p.i++
+		db, err := p.ident()
+		if err != nil {
+			return nil, err
+		}
+		return &UseDBStmt{Name: db}, nil
 	case "describe", "desc":
 		p.i++
-		tbl, err := p.ident()
+		tbl, err := p.tableRef()
 		if err != nil {
 			return nil, err
 		}
@@ -420,7 +476,7 @@ func (p *Parser) parseStmt() (Stmt, error) {
 		st := &AnalyzeStmt{}
 		if p.peek().Kind == TokIdent || p.peek().Kind == TokKeyword {
 			if !isClauseKw(p.peek().Text) {
-				tbl, err := p.ident()
+				tbl, err := p.tableRef()
 				if err != nil {
 					return nil, err
 				}
@@ -443,6 +499,24 @@ func (p *Parser) parseStmt() (Stmt, error) {
 
 func (p *Parser) parseCreate() (Stmt, error) {
 	p.next() // create
+	if p.acceptKw("database") || p.acceptKw("schema") {
+		st := &CreateDBStmt{}
+		if p.acceptKw("if") {
+			if err := p.expectKw("not"); err != nil {
+				return nil, err
+			}
+			if err := p.expectKw("exists"); err != nil {
+				return nil, err
+			}
+			st.IfNotEx = true
+		}
+		name, err := p.ident()
+		if err != nil {
+			return nil, err
+		}
+		st.Name = name
+		return st, nil
+	}
 	if p.acceptKw("index") {
 		return p.parseCreateIndex()
 	}
@@ -462,7 +536,7 @@ func (p *Parser) parseCreate() (Stmt, error) {
 	if err := p.expectKw("table"); err != nil {
 		return nil, fmt.Errorf("%w", err)
 	}
-	name, err := p.ident()
+	name, err := p.tableRef()
 	if err != nil {
 		return nil, err
 	}
@@ -765,7 +839,7 @@ func (p *Parser) parseCreateIndex() (Stmt, error) {
 }
 
 func (p *Parser) parseCreateIndexBody(name string) (Stmt, error) {
-	table, err := p.ident()
+	table, err := p.tableRef()
 	if err != nil {
 		return nil, err
 	}
@@ -795,6 +869,21 @@ func (p *Parser) parseCreateIndexBody(name string) (Stmt, error) {
 
 func (p *Parser) parseDrop() (Stmt, error) {
 	p.next() // drop
+	if p.acceptKw("database") || p.acceptKw("schema") {
+		st := &DropDBStmt{}
+		if p.acceptKw("if") {
+			if err := p.expectKw("exists"); err != nil {
+				return nil, err
+			}
+			st.IfExists = true
+		}
+		name, err := p.ident()
+		if err != nil {
+			return nil, err
+		}
+		st.Name = name
+		return st, nil
+	}
 	if p.acceptKw("index") {
 		// DROP INDEX 只是删清单，引擎侧的排序键由下一次重建覆盖
 		if _, err := p.ident(); err != nil {
@@ -812,7 +901,7 @@ func (p *Parser) parseDrop() (Stmt, error) {
 		}
 		st.IfExists = true
 	}
-	name, err := p.ident()
+	name, err := p.tableRef()
 	if err != nil {
 		return nil, err
 	}
@@ -825,7 +914,7 @@ func (p *Parser) parseInsert() (Stmt, error) {
 	if err := p.expectKw("into"); err != nil {
 		return nil, err
 	}
-	table, err := p.ident()
+	table, err := p.tableRef()
 	if err != nil {
 		return nil, err
 	}
@@ -892,7 +981,7 @@ func (p *Parser) parseInsert() (Stmt, error) {
 
 func (p *Parser) parseUpdate() (Stmt, error) {
 	p.next() // update
-	table, err := p.ident()
+	table, err := p.tableRef()
 	if err != nil {
 		return nil, err
 	}
@@ -934,7 +1023,7 @@ func (p *Parser) parseDelete() (Stmt, error) {
 	if err := p.expectKw("from"); err != nil {
 		return nil, err
 	}
-	table, err := p.ident()
+	table, err := p.tableRef()
 	if err != nil {
 		return nil, err
 	}
@@ -1001,11 +1090,16 @@ func (p *Parser) parseWith() (Stmt, error) {
 	p.next() // with
 	st := &WithStmt{}
 	st.Recursive = p.acceptKw("recursive")
+	// CTE 名是查询内别名，FROM 里出现时不能加库前缀，所以边解析边登记。
+	if p.ctes == nil {
+		p.ctes = map[string]bool{}
+	}
 	for {
 		name, err := p.ident()
 		if err != nil {
 			return nil, err
 		}
+		p.ctes[name] = true
 		cte := CTE{Name: name}
 		if p.acceptPunct("(") {
 			for {
@@ -1082,7 +1176,7 @@ func (p *Parser) parseAlter() (Stmt, error) {
 	if err := p.expectKw("table"); err != nil {
 		return nil, err
 	}
-	tbl, err := p.ident()
+	tbl, err := p.tableRef()
 	if err != nil {
 		return nil, err
 	}
@@ -1252,7 +1346,7 @@ func (p *Parser) parseSelectCore() (*SelectStmt, error) {
 		st.Table = alias
 		st.Alias = alias
 	} else {
-		table, err := p.ident()
+		table, err := p.tableRef()
 		if err != nil {
 			return nil, err
 		}
@@ -1329,7 +1423,7 @@ joinLoop:
 				return nil, p.errf("subquery in JOIN must have an alias")
 			}
 		} else {
-			if jn.Table, err = p.ident(); err != nil {
+			if jn.Table, err = p.tableRef(); err != nil {
 				return nil, err
 			}
 			if p.acceptKw("as") {

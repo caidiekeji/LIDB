@@ -123,6 +123,21 @@ type (
 	AnalyzeStmt struct{ Table string } // 空表示所有表
 	// ExplainStmt 只输出执行计划，不执行内层语句。
 	ExplainStmt struct{ Inner Stmt }
+
+	// 库（database）层：表名用 db.table 限定，裸表名落到会话当前库。
+	// 库不是物理对象——它就是表名前缀，所以建库不搬数据、删库只删前缀下的表。
+	CreateDBStmt struct {
+		Name    string
+		IfNotEx bool
+	}
+	DropDBStmt struct {
+		Name     string
+		IfExists bool
+	}
+	ShowDBsStmt struct{}
+	UseDBStmt   struct{ Name string }
+	// ShowTablesStmt 对应 SHOW TABLES [FROM db]：DB 为空表示会话当前库。
+	ShowTablesStmt struct{ DB string }
 )
 
 type ColDef struct {
@@ -184,6 +199,11 @@ func (*UnionStmt) stmt()        {}
 func (*WithStmt) stmt()         {}
 func (*AlterStmt) stmt()        {}
 func (*SavepointStmt) stmt()    {}
+func (*CreateDBStmt) stmt()     {}
+func (*DropDBStmt) stmt()       {}
+func (*ShowDBsStmt) stmt()      {}
+func (*UseDBStmt) stmt()        {}
+func (*ShowTablesStmt) stmt()   {}
 
 // 表达式
 type (

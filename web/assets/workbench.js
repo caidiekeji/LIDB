@@ -10,6 +10,7 @@
   var appShell = document.getElementById('app-shell');
   var TOKEN_KEY = 'lidb_token';
   var THEME_KEY = 'lidb_theme';
+  var CURDB_KEY = 'lidb_curdb';
 
   function $(s, r) { return (r || document).querySelector(s); }
   function $$(s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); }
@@ -85,10 +86,58 @@
     });
   }
 
+  /* ---------------- 库与表名 ---------------- */
+  // 全名规则：默认库不带前缀。这样老库里的 14 张表仍是 orders，不需要任何迁移，
+  // 而新库的表一眼能看出归属（shop.orders）。
+  function fullOf(db, t) { return (!db || db === 'main' || t.indexOf('.') > 0) ? t : db + '.' + t; }
+  function dbOf(full) { var i = full.indexOf('.'); return i > 0 ? full.slice(0, i) : 'main'; }
+  function shortOf(full) { var i = full.indexOf('.'); return i > 0 ? full.slice(i + 1) : full; }
+  function isSysTable(t) { return t.indexOf('__') === 0; }
+
+  // 带库的 SQL：库名只走 SHOW/DESCRIBE 这类按库定位的语句，其余语句用全名表名。
+  function sqlIn(db, q) { return api('POST', '/v2/sql', { sql: q, db: db }); }
+
+  // 需要用户填一个名字（建库）时的浮层。不用 window.prompt：它会把整个页面卡住，
+  // 自动化与真实用户都会被它挡住（confirm 已经踩过这个坑）。
+  function askText(msg, def, okLabel, placeholder) {
+    return new Promise(function (resolve) {
+      var wrap = document.createElement('div');
+      wrap.className = 'wbc-wrap';
+      wrap.innerHTML = '<div class="wbc"><div class="wbc-msg"></div>'
+        + '<input class="wbtn-input" spellcheck="false" autocomplete="off">'
+        + '<div class="wbc-btns"><button class="wbtn" data-no>取消</button>'
+        + '<button class="wbtn pri" data-yes></button></div></div>';
+      wrap.querySelector('.wbc-msg').textContent = msg;
+      wrap.querySelector('[data-yes]').textContent = okLabel || '确定';
+      var input = wrap.querySelector('.wbtn-input');
+      input.value = def || '';
+      input.placeholder = placeholder || '';
+      var done = function (v) { wrap.remove(); resolve(v); };
+      wrap.addEventListener('click', function (e) {
+        if (e.target === wrap || (e.target.closest && e.target.closest('[data-no]'))) { done(null); }
+        else if (e.target.closest && e.target.closest('[data-yes]')) {
+          var v = input.value.trim();
+          if (!v) { input.focus(); return; }
+          done(v);
+        }
+      });
+      input.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') { e.preventDefault(); var v = input.value.trim(); if (v) done(v); }
+        else if (e.key === 'Escape') { e.preventDefault(); done(null); }
+      });
+      document.body.appendChild(wrap);
+      input.focus();
+      input.select();
+    });
+  }
+
   /* ---------------- 状态 ---------------- */
   var S = {
+    // dbs 是库清单（/v2/databases），tabTables 是「库名 → 库内表名」，cur 是当前库。
+    // table 在全代码里一律是**全名**（shop.orders）；默认库的表不加前缀（orders）。
+    dbs: [], tabTables: {}, cur: 'main',
     tables: [], sys: [], filter: '', sel: null,
-    cols: {}, open: { 'g:tables': true },
+    cols: {}, open: { 'd:main': true },
     tabs: [], activeId: null, seq: 0,
     info: null, ha: null, snap: null, ok: false, host: location.host
   };
@@ -146,15 +195,42 @@
     return msg;
   }
 
+  function loadDBs() {
+    return api('GET', '/v2/databases').then(function (d) {
+      S.dbs = (d.databases || []).map(function (x) {
+        return { name: x.name, tables: x.tables, def: !!x['default'] };
+      });
+      if (!S.dbs.length) { S.dbs = [{ name: 'main', tables: 0, def: true }]; }
+      if (!S.dbs.some(function (x) { return x.name === S.cur; })) {
+        var d0 = S.dbs.filter(function (x) { return x.def; })[0] || S.dbs[0];
+        S.cur = d0.name;
+      }
+      return S.dbs;
+    });
+  }
+
+  function loadTablesOf(db) {
+    return sqlIn(db, 'SHOW TABLES').then(function (d) {
+      S.tabTables[db] = (d.rows || []).map(function (r) { return r[0]; }).filter(Boolean).sort();
+      return S.tabTables[db];
+    });
+  }
+
   function refreshTree() {
-    return sql('SHOW TABLES').then(function (d) {
-      var all = (d.rows || []).map(function (r) { return r[0]; }).filter(Boolean).sort();
-      S.tables = all.filter(function (t) { return t.indexOf('__') !== 0; });
-      S.sys = all.filter(function (t) { return t.indexOf('__') === 0; });
-      S.ok = true;
-      renderTree();
-      renderStatus();
-      return all.length;
+    return loadDBs().then(function (dbs) {
+      // 库通常个位数，一次刷新把所有库的表都拉齐，比「点开才拉」更可预期：
+      // 表数徽标与展开后的行数不会对不上。
+      return Promise.all(dbs.map(function (d) {
+        return loadTablesOf(d.name).catch(function () { return []; });
+      })).then(function () {
+        S.ok = true;
+        var cur = S.tabTables[S.cur] || [];
+        S.tables = cur.filter(function (t) { return !isSysTable(t); });
+        S.sys = cur.filter(isSysTable);
+        renderTree();
+        renderStatus();
+        return S.tables.length;
+      });
     }).catch(function (e) {
       S.ok = false;
       treeEl.innerHTML = '<div class="tree-empty">' + esc(treeErrText(e)) + '</div>';
@@ -167,6 +243,7 @@
     var tw = o.tw === false ? '<span class="twisty none"></span>'
       : '<span class="twisty' + (o.open ? ' open' : '') + '"' + (o.twKey ? ' data-tw="' + esc(o.twKey) + '"' : '') + '></span>';
     var attrs = '';
+    if (o.db) attrs += ' data-db="' + esc(o.db) + '"';
     if (o.table) attrs += ' data-t="' + esc(o.table) + '"';
     if (o.col) attrs += ' data-col="' + esc(o.col) + '"';
     if (o.act) attrs += ' data-act="' + esc(o.act) + '"';
@@ -176,37 +253,58 @@
 
   function renderTree() {
     var q = (S.filter || '').trim().toLowerCase();
-    var list = S.tables.filter(function (t) {
+    var match = function (db, t) {
       if (!q) return true;
       if (t.toLowerCase().indexOf(q) >= 0) return true;
-      var cols = S.cols[t] || [];
+      var cols = S.cols[fullOf(db, t)] || [];
       return cols.some(function (c) { return c.column.toLowerCase().indexOf(q) >= 0; });
-    });
+    };
     var h = '';
-    h += treeRow({ lv: 0, icon: 'database', label: 'lidb', open: true, tw: false, act: 'db', right: location.port || '' });
-    h += '<div class="tree-h">' + ic('table') + '表<span class="cnt">' + list.length + '</span></div>';
-    list.forEach(function (t) {
-      var open = !!S.open['t:' + t];
-      h += treeRow({ lv: 1, icon: 'table', label: t, table: t, act: 'data', open: open, twKey: 't:' + t, sel: S.sel === t });
-      if (open && S.cols[t]) {
-        S.cols[t].forEach(function (c) {
-          h += treeRow({ lv: 2, icon: c.key === 'PRI' ? 'lock' : 'hash', label: c.column, table: t, col: c.column, tw: false, right: c.type });
-        });
+    h += treeRow({ lv: 0, icon: 'database', label: 'lidb', open: true, tw: false, act: 'conn', right: location.port || '' });
+    var totalShown = 0;
+    S.dbs.forEach(function (db) {
+      var all = S.tabTables[db.name] || [];
+      var user = all.filter(function (t) { return !isSysTable(t); });
+      var sys = all.filter(isSysTable);
+      var shown = user.filter(function (t) { return match(db.name, t); });
+      // 搜索命中在别的库里时把它展开：否则用户会以为「没有这个表」
+      var open = q ? (shown.length > 0 || S.open['d:' + db.name]) : !!S.open['d:' + db.name];
+      totalShown += shown.length;
+      h += treeRow({
+        lv: 1, icon: 'database', label: db.name, db: db.name, act: 'db',
+        open: open, twKey: 'd:' + db.name, sel: S.cur === db.name,
+        right: user.length + (db.def ? ' · 默认' : '')
+      });
+      if (!open) return;
+      if (!all.length) {
+        h += '<div class="tree-empty ind">空库：右键「新建表」</div>';
+        return;
       }
-    });
-    if (q && list.length === 0) h += '<div class="tree-empty">没有匹配的对象</div>';
-    if (S.sys.length) {
-      h += '<div class="tree-h">' + ic('server') + '系统<span class="cnt">' + S.sys.length + '</span></div>';
-      S.sys.forEach(function (t) {
-        var open = !!S.open['t:' + t];
-        h += treeRow({ lv: 1, icon: 'server', label: t, table: t, act: 'data', open: open, twKey: 't:' + t, sel: S.sel === t });
-        if (open && S.cols[t]) {
-          S.cols[t].forEach(function (c) {
-            h += treeRow({ lv: 2, icon: 'hash', label: c.column, table: t, col: c.column, tw: false, right: c.type });
+      shown.forEach(function (t) {
+        var full = fullOf(db.name, t);
+        var topen = !!S.open['t:' + full];
+        h += treeRow({ lv: 2, icon: 'table', label: t, table: full, act: 'data', open: topen, twKey: 't:' + full, sel: S.sel === full });
+        if (topen && S.cols[full]) {
+          S.cols[full].forEach(function (c) {
+            h += treeRow({ lv: 3, icon: c.key === 'PRI' ? 'lock' : 'hash', label: c.column, table: full, col: c.column, tw: false, right: c.type });
           });
         }
       });
-    }
+      if (sys.length) {
+        h += '<div class="tree-h ind">' + ic('server') + '系统<span class="cnt">' + sys.length + '</span></div>';
+        sys.forEach(function (t) {
+          var full = fullOf(db.name, t);
+          var topen = !!S.open['t:' + full];
+          h += treeRow({ lv: 2, icon: 'server', label: t, table: full, act: 'data', open: topen, twKey: 't:' + full, sel: S.sel === full });
+          if (topen && S.cols[full]) {
+            S.cols[full].forEach(function (c) {
+              h += treeRow({ lv: 3, icon: 'hash', label: c.column, table: full, col: c.column, tw: false, right: c.type });
+            });
+          }
+        });
+      }
+    });
+    if (q && totalShown === 0) h += '<div class="tree-empty">没有匹配的对象</div>';
     treeEl.innerHTML = h;
     var miss = Object.keys(S.open).filter(function (k) {
       return k.indexOf('t:') === 0 && S.open[k] && !S.cols[k.slice(2)];
@@ -227,21 +325,69 @@
         S.open[key] = true;
         if (!S.cols[t]) { colsOf(t).then(renderTree, function (er) { toast(er.message, 'error'); }); }
         else { renderTree(); }
-      } else { S.open[key] = !S.open[key]; renderTree(); }
+      } else {
+        S.open[key] = !S.open[key];
+        // 展开库时顺手把它设为当前库：接下来「新建表」落在哪一库，取决于这里
+        if (S.open[key] && key.indexOf('d:') === 0) { setCurDB(key.slice(2)); }
+        renderTree();
+      }
       return;
     }
     var row = e.target.closest('.tn-row');
     if (!row) return;
+    var db = row.getAttribute('data-db');
     var t2 = row.getAttribute('data-t');
     var col = row.getAttribute('data-col');
     if (col) { openStruct(t2, col); return; }
-    if (t2) { S.sel = t2; renderTree(); openData(t2); }
+    if (t2) { S.sel = t2; setCurDB(dbOf(t2)); renderTree(); openData(t2); return; }
+    if (db) { setCurDB(db); S.open['d:' + db] = true; renderTree(); refreshAside(activeTab()); }
   });
+
+  function setCurDB(db) {
+    if (!db || S.cur === db) return;
+    S.cur = db;
+    try { localStorage.setItem(CURDB_KEY, db); } catch (e) { /* ignore */ }
+    var cur = S.tabTables[db] || [];
+    S.tables = cur.filter(function (t) { return !isSysTable(t); });
+    S.sys = cur.filter(isSysTable);
+    renderStatus();
+  }
 
   treeEl.addEventListener('contextmenu', function (e) {
     var row = e.target.closest('.tn-row');
-    var t = row && row.getAttribute('data-t');
-    if (!t) return;
+    if (!row) return;
+    var dbAttr = row.getAttribute('data-db');
+    var t = row.getAttribute('data-t');
+    if (dbAttr && !t) {
+      e.preventDefault();
+      var isDef = (S.dbs.filter(function (x) { return x.name === dbAttr; })[0] || {}).def;
+      setCurDB(dbAttr);
+      renderTree();
+      var items = [
+        { label: '新建表', icon: 'plus', fn: function () { openDesign(null, dbAttr); } },
+        { label: '新建查询', icon: 'terminal', fn: function () { openQuery('SELECT * FROM ' + fullOf(dbAttr, (S.tabTables[dbAttr] || [])[0] || '') + ' LIMIT 100;', dbAttr); } },
+        { label: '刷新', icon: 'refresh', fn: function () { refreshTree(); } },
+        { sep: true },
+        { label: '复制库名', icon: 'copy', fn: function () { copyText(dbAttr); } }
+      ];
+      if (!isDef) {
+        items.push({ sep: true });
+        items.push({ label: '删除库', icon: 'trash', dan: true, fn: function () { dropDatabase(dbAttr); } });
+      }
+      showMenu(e.clientX, e.clientY, items);
+      return;
+    }
+    if (!t) {
+      e.preventDefault();
+      showMenu(e.clientX, e.clientY, [
+        { label: '新建数据库', icon: 'database', fn: newDatabase },
+        { label: '新建表', icon: 'plus', fn: function () { openDesign(null, S.cur); } },
+        { label: '新建查询', icon: 'terminal', fn: function () { openQuery('', S.cur); } },
+        { sep: true },
+        { label: '刷新', icon: 'refresh', fn: function () { S.cols = {}; refreshTree(); } }
+      ]);
+      return;
+    }
     e.preventDefault();
     var col = row.getAttribute('data-col');
     if (col) {
@@ -278,13 +424,38 @@
       if (tb) closeTab(tb.id);
       refreshTree();
     };
-    api('POST', '/v2/sql', { sql: 'DROP TABLE ' + t }).then(done).catch(function (e) {
-      // 危险守卫要求带一次确认头；用户已在浮层里确认过，这里补上再发一次
-      if (e.status === 400 || e.status === 403 || /guard|danger|confirm/i.test(e.message)) {
-        api('POST', '/v2/sql', { sql: 'DROP TABLE ' + t }, { 'X-LIDB-Danger': t })
-          .then(done)
-          .catch(function (e2) { toast(e2.message, 'error'); });
-      } else { toast(e.message, 'error'); }
+    // 浮层已经把「删表不可回滚」问过一次，直接把确认头带上：
+    // 否则先发一次必然被守卫拒的请求，console 里那条 403 会被当成真故障
+    api('POST', '/v2/sql', { sql: 'DROP TABLE ' + t }, { 'X-LIDB-Danger': t })
+      .then(done)
+      .catch(function (e) { toast(e.message, 'error'); });
+  }
+
+  async function dropDatabase(db) {
+    if (!(await ask('删除数据库 ' + db + '？\n该库下所有表与其中的数据都会被删除，不可回滚。', '删除库'))) return;
+    var q = 'DROP DATABASE ' + db;
+    var done = function () {
+      toast('已删除数据库 ' + db);
+      S.open['d:' + db] = false;
+      if (S.cur === db) { S.cur = 'main'; }
+      S.tabs.slice().forEach(function (t) { if (t.table && dbOf(t.table) === db) { closeTab(t.id); } });
+      refreshTree();
+    };
+    // 同上：浮层里已确认过删库，确认头一次带上
+    api('POST', '/v2/sql', { sql: q }, { 'X-LIDB-Danger': db }).then(done)
+      .catch(function (e) { toast(e.message, 'error'); });
+  }
+
+  function newDatabase() {
+    askText('新建数据库：库是表的容器，库内表在 SQL 里写成 db.表名（如 shop.orders）', '', '创建', '如 shop').then(function (name) {
+      if (!name) return;
+      if (name === 'main') { toast('main 是默认库，不能新建', 'error'); return; }
+      api('POST', '/v2/databases', { name: name }).then(function () {
+        toast('已创建数据库 ' + name);
+        S.cur = name;
+        S.open['d:' + name] = true;
+        return refreshTree();
+      }).catch(function (e) { toast(e.message, 'error'); });
     });
   }
 
@@ -805,9 +976,10 @@
   }
 
   /* ---------------- SQL 视图 ---------------- */
-  function openQuery(seed) {
+  function openQuery(seed, db) {
     S.queryN = (S.queryN || 0) + 1;
     var t = openTab({ type: 'query', label: '查询 ' + S.queryN, icon: 'terminal' });
+    t.db = db || S.cur;
     if (seed && t.el) { t.el.value = seed; syncGutter(t); }
     return t;
   }
@@ -882,7 +1054,8 @@
     var grid = $('[data-role=grid]', p), foot = $('[data-role=foot]', p);
     grid.innerHTML = '<div class="dg-empty">执行中…</div>';
     var t0 = now();
-    sql(q).then(function (d) {
+    // 带上库：用户在这张 SQL 页里写裸表名（FROM orders）时，落到的是当前选中的库
+    api('POST', '/v2/sql', { sql: q, db: tab.db || S.cur }).then(function (d) {
       var ms = Math.round(now() - t0);
       if (d && d.columns && d.columns.length) {
         grid.innerHTML = resultHTML(d.columns, d.rows || []);
@@ -961,14 +1134,19 @@
   }
 
   /* ---------------- 表设计器 ---------------- */
-  function openDesign(table) {
+  function openDesign(table, db) {
     if (table) {
       var same = null;
       S.tabs.forEach(function (t) { if (t.type === 'design' && t.table === table) same = t; });
       if (same) { activateTab(same.id); return same; }
-      return openTab({ type: 'design', table: table, label: table + ' 设计', icon: 'wrench' });
+      var d = openTab({ type: 'design', table: table, label: table + ' 设计', icon: 'wrench' });
+      d.db = dbOf(table);
+      return d;
     }
-    return openTab({ type: 'design', table: '', label: '新建表', icon: 'plus', isNew: true });
+    var t = openTab({ type: 'design', table: '', label: '新建表', icon: 'plus', isNew: true });
+    // 新建表落在「当前库」：树里选中哪个库，表就建在哪，与客户端习惯一致
+    t.db = db || S.cur;
+    return t;
   }
 
   var DESIGN_NEWS = 0;
@@ -1086,7 +1264,7 @@
         if (c.def) d += ' DEFAULT ' + (/^-?\d+(\.\d+)?$/.test(c.def) ? c.def : lit(c.def, c.type));
         return d;
       });
-      if (defs.length) out.push('CREATE TABLE ' + tab.name + ' (' + defs.join(', ') + ')');
+      if (defs.length) out.push('CREATE TABLE ' + fullOf(tab.db, tab.name) + ' (' + defs.join(', ') + ')');
       return out;
     }
     if (!tab.orig || !tab.orig.length) return out;
@@ -1141,7 +1319,7 @@
     var runOne = function (i) {
       if (i >= st.length) {
         toast('已执行 ' + st.length + ' 条语句');
-        delete S.cols[tab.name || tab.table];
+        delete S.cols[tab.isNew ? fullOf(tab.db, tab.name) : tab.table];
         refreshTree();
         if (!tab.isNew) { loadStructRefresh(tab); }
         return;
@@ -1262,6 +1440,8 @@
     var p = [];
     p.push('<span class="fs"><span class="st ' + (S.ok ? 'ok' : 'bad') + '"></span>' + (S.ok ? '已连接' : '未连接') + '</span>');
     p.push('<span class="sep"></span><span class="fs mono">' + esc(S.host) + '</span>');
+    // 当前库跟在地址后面：客户端里「我在哪个库」和「我连哪个实例」一样重要
+    p.push('<span class="sep"></span><span class="fs mono" title="当前数据库">' + esc(S.cur) + '</span>');
     if (S.info && S.info.version) p.push('<span class="sep"></span><span class="fs mono">v' + esc(S.info.version) + '</span>');
     p.push('<span class="sep"></span><span class="fs">' + S.tables.length + ' 表</span>');
     if (t && t.type === 'data') {
@@ -1304,11 +1484,13 @@
     var t = activeTab();
     if (a === 'run') {
       if (t && t.type === 'query') { runSQL(t, false); }
-      else { openQuery('SELECT * FROM ' + (S.tables[0] || '') + ' LIMIT 100;'); }
+      else { openQuery('SELECT * FROM ' + fullOf(S.cur, S.tables[0] || '') + ' LIMIT 100;'); }
     } else if (a === 'query') {
       openQuery('');
     } else if (a === 'newtable') {
-      openDesign(null);
+      openDesign(null, S.cur);
+    } else if (a === 'newdb') {
+      newDatabase();
     } else if (a === 'refresh') {
       S.cols = {};
       refreshTree();
@@ -1375,6 +1557,7 @@
 
   function resetLoggedOut() {
     S.ok = false; S.tables = []; S.sys = []; S.cols = {}; S.open = {};
+    S.dbs = []; S.tabTables = {}; S.cur = 'main';
     S.tabs = []; S.activeId = null; S.info = null; S.ha = null;
     document.getElementById('wb-tabs').innerHTML = '';
     document.getElementById('wb-panes').innerHTML = '';
@@ -1390,7 +1573,9 @@
     if (!token()) { resetLoggedOut(); return; }
     S.tabs.forEach(function (t) { t.loaded = false; t.totalCache = null; });
     refreshTree().then(function (n) {
-      if (n && !S.tabs.length && S.tables.length) openData(S.tables.indexOf('orders') >= 0 ? 'orders' : S.tables[0]);
+      if (n && !S.tabs.length && S.tables.length) {
+        openData(fullOf(S.cur, S.tables.indexOf('orders') >= 0 ? 'orders' : S.tables[0]));
+      }
       var t = activeTab();
       if (t && t.type === 'data' && !t.loaded) loadRows(t);
       refreshAside();
@@ -1403,6 +1588,11 @@
   (function boot() {
     var th = 'light';
     try { th = localStorage.getItem(THEME_KEY) || 'light'; } catch (e) { /* ignore */ }
+    // 上次工作的库要记住：刷新页面后跳回 main 会让人以为「我的库没了」
+    try {
+      S.cur = localStorage.getItem(CURDB_KEY) || 'main';
+      S.open['d:' + S.cur] = true;
+    } catch (e) { /* 隐私模式忽略 */ }
     if (th === 'dark') {
       document.documentElement.setAttribute('data-theme', 'dark');
       var use = document.querySelector('#wb-theme-ic use');
@@ -1417,7 +1607,9 @@
       refreshTree().then(function (n) {
         if (!n) return;
         // 首个表默认打开：让进入工作台就有数据可看，而不是空白 demo 页
-        if (!S.tabs.length && S.tables.length) openData(S.tables.indexOf('orders') >= 0 ? 'orders' : S.tables[0]);
+        if (!S.tabs.length && S.tables.length) {
+          openData(fullOf(S.cur, S.tables.indexOf('orders') >= 0 ? 'orders' : S.tables[0]));
+        }
         else if (!S.tabs.length) openQuery('');
       });
       loadRuntime();

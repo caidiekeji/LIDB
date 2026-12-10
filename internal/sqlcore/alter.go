@@ -313,7 +313,7 @@ func (s *Session) alterRenameColumn(sc *Schema, x *AlterStmt) (*Result, error) {
 }
 
 func (s *Session) alterRenameTable(sc *Schema, x *AlterStmt) (*Result, error) {
-	if err := checkTableName(x.NewName); err != nil {
+	if err := checkQualifiedName(x.NewName); err != nil {
 		return nil, fmt.Errorf("sql: bad table name %q", x.NewName)
 	}
 	if strings.EqualFold(sc.Table, x.NewName) {

@@ -124,8 +124,24 @@ body.wb-mode { overflow: hidden; font-size: 12px; }
 .twisty.none::before { display: none; }
 
 .lv0 { padding-left: 6px; font-weight: 600; }
-.lv1 { padding-left: 20px; }
+.lv1 { padding-left: 18px; }
 .lv2 { padding-left: 34px; }
+.lv3 { padding-left: 50px; }
+/* 树里「空库提示」「系统分组」要跟对应的层级对齐（CSP 禁内联 style，只能走 class） */
+.tree-empty.ind { padding-left: 34px; }
+.tree-h.ind { padding-left: 30px; }
+/* 库节点：连接下面这一层是「容器」，要比表行更沉一点，选中时整行底色已由 .sel 负责 */
+.tn-row.lv1 { font-weight: 600; }
+.tn-row.lv1 .ic { color: var(--color-primary); }
+
+/* askText 用的输入框：跟 ask 的浮层共用骨架 */
+.wbtn-input {
+  width: 100%; margin: 4px 0 14px; padding: 7px 10px;
+  border: 1px solid var(--color-border-strong); border-radius: 5px;
+  background: var(--color-surface); color: var(--color-text);
+  font: inherit; font-size: 13px;
+}
+.wbtn-input:focus { outline: 2px solid var(--color-primary-soft); border-color: var(--color-primary); }
 .lv3 { padding-left: 48px; }
 
 .tree-h {

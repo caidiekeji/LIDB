@@ -37,6 +37,9 @@ type sqlRequest struct {
 	// Session 是可选的会话名：带上它，同一会话名的多次请求共用一个连接级会话，
 	// BEGIN / SAVEPOINT / ROLLBACK TO 才有跨请求的语义（HTTP 本身无状态）。
 	Session string `json:"session,omitempty"`
+	// DB 是本次语句所在的库。不带时用会话当前库（默认库 main 的裸表名不加前缀）；
+	// 带上它就等于「先 USE db 再执行」，控制台把树里选中的库塞在这里。
+	DB string `json:"db,omitempty"`
 }
 
 // sqlExec 执行一条语句并返回 JSON 结果集。
@@ -126,6 +129,10 @@ func (a *App) execSQL(body sqlRequest, params []sqlcore.Value, meta engine.KeyMe
 		if ss == nil {
 			return nil, errSQLDisabled
 		}
+		// 会话里已 USE 过的库要保住，所以只在请求显式给了 db 时才改。
+		if body.DB != "" {
+			ss.SetDB(body.DB)
+		}
 		return ss.Exec(body.SQL, params)
 	}
 	if sqlcore.IsTxKeyword(sqlcore.FirstKeyword(body.SQL)) {
@@ -137,7 +144,9 @@ func (a *App) execSQL(body sqlRequest, params []sqlcore.Value, meta engine.KeyMe
 		// 但策略因此天然按请求隔离，不会串到别的 Key。
 		db = sqlcore.New(sqlcore.NewPolicyStore(a.sql.Store(), *pol))
 	}
-	return db.Session().Exec(body.SQL, params)
+	sess := db.Session()
+	sess.SetDB(body.DB)
+	return sess.Exec(body.SQL, params)
 }
 
 // jsonToValue 把 JSON 标量转成 SQL 值。数字按字面量判断整数还是浮点。

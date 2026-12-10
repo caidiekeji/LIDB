@@ -27,6 +27,7 @@ const (
 	DangerDeleteAll  = "delete-all"
 	DangerUpdateAll  = "update-all"
 	DangerDropColumn = "drop-column"
+	DangerDropDB     = "drop-database"
 )
 
 // 危险级别。
@@ -56,6 +57,12 @@ func InspectDanger(sql string) (Danger, error) {
 		st = w.Body
 	}
 	switch x := st.(type) {
+	case *DropDBStmt:
+		// 删库会连带删掉它下面所有表，比 DROP TABLE 更狠：同样要显式确认，确认值是库名。
+		if x != nil {
+			return Danger{Kind: DangerDropDB, Table: strings.ToLower(x.Name), Level: LevelWhole,
+				Reason: "DROP DATABASE removes every table in it"}, nil
+		}
 	case *DropTableStmt:
 		if x != nil {
 			return Danger{Kind: DangerDropTable, Table: strings.ToLower(x.Name), Level: LevelWhole,

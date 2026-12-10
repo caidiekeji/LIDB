@@ -6,9 +6,9 @@ import (
 	"strings"
 )
 
-// listTables 回答 SHOW TABLES：只列用户表，系统表（当前名与旧名）都不出现。
+// listTables 回答 SHOW TABLES：只列当前库的用户表，系统表（当前名与旧名）都不出现。
 func (s *Session) listTables() (*Result, error) {
-	names, err := s.userTables()
+	names, err := s.tablesOf(s.CurrentDB())
 	if err != nil {
 		return nil, err
 	}
@@ -46,7 +46,7 @@ func (s *Session) userTables() ([]string, error) {
 // isReservedTable 判断是不是系统表：当前名和更名前的老名都算。
 func isReservedTable(name string) bool {
 	lower := strings.ToLower(name)
-	return lower == catalogTable || lower == legacyCatalogTable
+	return lower == catalogTable || lower == legacyCatalogTable || lower == dbCatalogTable
 }
 
 // describeTable 回答 DESCRIBE t：列名、类型、是否主键、是否有索引。

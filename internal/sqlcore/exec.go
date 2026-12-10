@@ -126,6 +126,24 @@ type Session struct {
 	readTs    uint64
 	// ctes 是当前语句里物化好的 CTE（WITH 生效期间非空）。查询时优先于真实表。
 	ctes map[string]*cteTable
+	// dbname 是会话当前库；空串等同 DefaultDB（表名不带前缀）。USE 与 HTTP 的 db 参数都落在这里。
+	dbname string
+}
+
+// SetDB 设置会话当前库（控制台与连接池用来把「选中的库」带进会话）。
+func (s *Session) SetDB(name string) {
+	if name == DefaultDB {
+		name = ""
+	}
+	s.dbname = name
+}
+
+// CurrentDB 返回会话当前库名（默认库返回 "main"）。
+func (s *Session) CurrentDB() string {
+	if s.dbname == "" {
+		return DefaultDB
+	}
+	return s.dbname
 }
 
 func (d *DB) Session() *Session {
@@ -170,7 +188,7 @@ func (s *Session) Exec(sql string, args []Value) (*Result, error) {
 			return nil, fmt.Errorf("sql: current transaction is aborted, run ROLLBACK")
 		}
 	}
-	st, err := Parse(sql)
+	st, err := ParseDB(sql, s.dbname)
 	if err != nil {
 		if s.tx != nil {
 			s.tx.failed = true
@@ -207,6 +225,16 @@ func isTxControl(st Stmt) bool {
 
 func (s *Session) execStmt(st Stmt, args []Value) (*Result, error) {
 	switch x := st.(type) {
+	case *CreateDBStmt:
+		return s.createDatabase(x)
+	case *DropDBStmt:
+		return s.dropDatabase(x)
+	case *ShowDBsStmt:
+		return s.listDatabases()
+	case *UseDBStmt:
+		return s.useDatabase(x)
+	case *ShowTablesStmt:
+		return s.showTables(x)
 	case *BeginStmt:
 		if s.tx != nil {
 			// 与 PG 一致：已经在事务里再发 BEGIN 只给警告，不报错（客户端会自己包 BEGIN）
@@ -373,7 +401,7 @@ func (s *Session) saveSchema(sc *Schema) error {
 }
 
 func (s *Session) createTable(x *CreateTableStmt) (*Result, error) {
-	if err := checkTableName(x.Name); err != nil {
+	if err := checkQualifiedName(x.Name); err != nil {
 		return nil, err
 	}
 	seen := map[string]bool{}
@@ -477,6 +505,18 @@ func (s *Session) createIndex(x *CreateIndexStmt) (*Result, error) {
 		return nil, err
 	}
 	return &Result{Tag: fmt.Sprintf("CREATE INDEX %d", n), Affected: int64(n)}, nil
+}
+
+// checkQualifiedName 校验「库.表」全名：库与表各自按表名规则验，点只作分隔符。
+// 表名本身不再允许点——否则 db.table.column 这类三段落名字拆不回来。
+func checkQualifiedName(n string) error {
+	db, tbl := SplitTable(n)
+	if db != DefaultDB {
+		if err := checkTableName(db); err != nil {
+			return fmt.Errorf("sql: bad database name %q", db)
+		}
+	}
+	return checkTableName(tbl)
 }
 
 func checkTableName(n string) error {

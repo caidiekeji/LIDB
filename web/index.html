@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LIDB</title>
-  <link rel="stylesheet" href="assets/app.css?v=0259">
-  <link rel="stylesheet" href="assets/workbench.css?v=0259">
+  <link rel="stylesheet" href="assets/app.css?v=0260">
+  <link rel="stylesheet" href="assets/workbench.css?v=0260">
 </head>
 <body>
 <!-- 图标精灵：内联在本页。服务端静态是 Cache-Control: no-store，原来走外部 <use href="assets/icons.svg#…"> 时，每次新插入菜单/标签都要重新取一遍文件，表现就是「点了菜单图标才冒出来」。 -->
@@ -76,7 +76,8 @@
     <div class="tbar" id="wb-tbar">
       <button class="tb" data-act="run" title="执行当前 SQL（Ctrl+Enter）"><svg class="ic"><use href="#i-play"></use></svg><span>执行</span></button>
       <button class="tb" data-act="query" title="新建查询"><svg class="ic"><use href="#i-terminal"></use></svg><span>查询</span></button>
-      <button class="tb" data-act="newtable" title="新建表"><svg class="ic"><use href="#i-plus"></use></svg><span>新建表</span></button>
+      <button class="tb" data-act="newdb" title="新建数据库（库是表的容器）"><svg class="ic"><use href="#i-database"></use></svg><span>新建库</span></button>
+      <button class="tb" data-act="newtable" title="在当前库新建表"><svg class="ic"><use href="#i-plus"></use></svg><span>新建表</span></button>
       <button class="tb" data-act="refresh" title="刷新对象树与当前网格"><svg class="ic"><use href="#i-refresh"></use></svg><span>刷新</span></button>
     </div>
     <span class="grow"></span>
@@ -162,7 +163,7 @@
 
 <div id="wb-menu" class="wb-menu" hidden></div>
 <div id="toast-host"></div>
-<script src="assets/app.js?v=0259"></script>
-<script src="assets/workbench.js?v=0259"></script>
+<script src="assets/app.js?v=0260"></script>
+<script src="assets/workbench.js?v=0260"></script>
 </body>
 </html>
