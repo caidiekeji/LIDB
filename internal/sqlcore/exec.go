@@ -1311,6 +1311,9 @@ func (s *Session) match(table string, sc *Schema, where Expr, args []Value, canS
 		if rows, ok, err := s.compositeLookup(table, sc, where, args); ok {
 			return rows, err
 		}
+		if ids, ok := pkInDeep(where, sc, args); ok {
+			return s.rowsByPKs(table, sc, where, args, ids)
+		}
 		if id, ok := pkEqualityDeep(where, sc, args); ok {
 			r, err := s.get(table, id)
 			if err == ErrNotFound {
@@ -1501,6 +1504,89 @@ func pkEqualityDeep(where Expr, sc *Schema, args []Value) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// pkInDeep 在 AND 组合里找「主键 IN (字面量列表)」，交给主键点查。
+//
+// 为什么要有它：全文检索把 MATCH 改写成「主键 IN (命中的 id)」。没有这条路径时，
+// 一次命中 1.3 万行的检索要全表扫 5 万行（每行解 JSON + 走整棵 WHERE），
+// 单条 757ms、32 并发 p50 14.6s。命中集合本身就是主键集合，逐个点查才是它该走的路。
+// 取到候选行后仍然用完整 WHERE 过滤，语义与全表扫一致。
+func pkInDeep(where Expr, sc *Schema, args []Value) ([]string, bool) {
+	if ids, ok := pkIn(where, sc, args); ok {
+		return ids, true
+	}
+	if b, ok := where.(*BinaryExpr); ok && b.Op == "and" {
+		if ids, ok := pkInDeep(b.L, sc, args); ok {
+			return ids, true
+		}
+		return pkInDeep(b.R, sc, args)
+	}
+	return nil, false
+}
+
+// pkIn 识别「主键 IN (纯字面量列表)」。列表里出现列引用（关联子查询）/参数出错/NULL/
+// 超长列表 都不认，退回原路径——宁可慢，也不能把「取不到」当成「没有」。
+func pkIn(where Expr, sc *Schema, args []Value) ([]string, bool) {
+	in, ok := where.(*InExpr)
+	if !ok || in.Not || len(in.List) == 0 || len(in.List) > maxScanRows {
+		return nil, false
+	}
+	col, ok := in.X.(*ColExpr)
+	if !ok || sc.Primary == "" || !strings.EqualFold(col.Name, sc.Primary) {
+		return nil, false
+	}
+	ids := make([]string, 0, len(in.List))
+	for _, e := range in.List {
+		if hasCol(e) {
+			return nil, false
+		}
+		v, err := eval(e, nil, args)
+		if err != nil || v.IsNull() {
+			return nil, false
+		}
+		ids = append(ids, v.Text())
+	}
+	return ids, true
+}
+
+// rowsByPKs 按主键集合取行。先去重排序，让返回顺序与全表扫一致（主键升序），
+// 免得上层依赖顺序的地方（分页游标、回归用例）悄悄变样。
+func (s *Session) rowsByPKs(table string, sc *Schema, where Expr, args []Value, ids []string) ([]Row, error) {
+	sorted := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		sorted = append(sorted, id)
+	}
+	sort.Strings(sorted)
+	out := make([]Row, 0, len(sorted))
+	for _, id := range sorted {
+		if err := s.stopErr(); err != nil {
+			return nil, err
+		}
+		r, err := s.get(table, id)
+		if err == ErrNotFound {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if where != nil {
+			t, known, err := evalBool(where, withRowID(sc.typedVals(r.Doc), r.ID), args)
+			if err != nil {
+				return nil, err
+			}
+			if !known || !t {
+				continue
+			}
+		}
+		out = append(out, r)
+	}
+	return out, nil
 }
 
 // fieldEquality 识别 WHERE 里「某列 = 常量」，交给二级索引。
