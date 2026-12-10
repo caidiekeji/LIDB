@@ -1064,6 +1064,24 @@ func (s *Shards) Batch(table string, ops []engine.Op, conds []engine.Cond, idem 
 	return s.batchCrossShard(table, list, conds, idem)
 }
 
+// FlushAll 让每个分片各自刷盘，返回其中的最大提交序号。
+// 各片序号本来就不等（分片提交独立），PITR 是按片恢复的，所以取最大只用于日志/提示。
+func (s *Shards) FlushAll() (uint64, error) {
+	s.barrier.RLock()
+	defer s.barrier.RUnlock()
+	var maxTs uint64
+	for _, e := range s.engines {
+		ts, err := e.FlushAll()
+		if err != nil {
+			return maxTs, err
+		}
+		if ts > maxTs {
+			maxTs = ts
+		}
+	}
+	return maxTs, nil
+}
+
 // BatchAutoIdem 与 Batch 相同，但允许内部调用方（SQL）不带 token。
 //
 // 为什么需要它：跨片批写强制要幂等 token，而 SQL 层没有「一次请求」的天然 id——

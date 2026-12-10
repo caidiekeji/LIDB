@@ -539,6 +539,9 @@ func (e *Engine) GetRecordAt(table, id string, ts uint64) (json.RawMessage, uint
 }
 
 // SnapshotTs 返回当前最新提交序号，作为「可重复读」定格点。
+// FlushAll 强制刷盘并返回刷盘后的提交序号（PITR 前推进归档点用）。
+func (e *Engine) FlushAll() (uint64, error) { return e.db.FlushAll() }
+
 func (e *Engine) SnapshotTs() uint64 { return e.db.LastTs() }
 
 // tableHasTTL 判断这张表是否有过 TTL 写入。没有就不必为每一行做一次

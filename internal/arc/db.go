@@ -157,7 +157,7 @@ type DB struct {
 	// 只增不减，由 writeMu 串行化推进。
 	submitted atomic.Uint64
 	// replicaRO 是从库写闸（1=只读）。用原子量而不是 opts：提升主库要在线生效。
-	replicaRO atomic.Bool
+	replicaRO  atomic.Bool
 	pitrReport *PITRReport
 	// immTs 是当前 imm 里最后一条提交的序号；lastFlushedTs 是最近一次成功刷盘的序号。
 	// 快照要用它来给副本贴「到了哪个点」的标签：写入口在换表时（持 writeMu + mu）取，
@@ -823,6 +823,19 @@ func (d *DB) flush(force bool) error {
 	d.writeMu.Lock()
 	defer d.writeMu.Unlock()
 	return d.flushLocked(force)
+}
+
+// FlushAll 强制把当前内存表落成 SST，并推进 WAL 归档点，返回刷盘后的提交序号。
+//
+// 为什么需要它：PITR 的目标点受「归档目录覆盖到哪里」限制——归档发生在
+// 「数据已落 SST、MANIFEST 已提交、要删旧 WAL」的那一刻，**活跃 WAL 段里的
+// 最近写入还没进归档**。所以「恢复到 5 分钟前」之前，得先让归档追上现在，
+// 否则 lidbctl pitr 会报「归档没覆盖到目标序号」。
+func (d *DB) FlushAll() (uint64, error) {
+	if err := d.flush(true); err != nil {
+		return 0, err
+	}
+	return d.LastTs(), nil
 }
 
 // flushLocked 是 flush 的本体，**要求调用方已持 writeMu**（flushMu 由 flush 持）。

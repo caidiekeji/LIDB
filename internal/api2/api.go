@@ -220,6 +220,8 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("GET /v2/audit/verify", a.auth(engine.ScopeAdmin, a.verifyAudit))
 	mux.HandleFunc("GET /v2/audit/anchor", a.auth(engine.ScopeAdmin, a.verifyAnchor))
 	mux.HandleFunc("POST /v2/audit/anchor", a.auth(engine.ScopeAdmin, a.fence(a.anchorNow)))
+	// 强制刷盘：PITR 之前把归档点推进到现在（活跃 WAL 段里的写入本来不在归档里）。
+	mux.HandleFunc("POST /v2/admin/flush", a.auth(engine.ScopeAdmin, a.fence(a.flushNow)))
 	mux.HandleFunc("GET /v2/locks", a.auth(engine.ScopeAdmin, a.listLocks))
 	if a.replSrc != nil {
 		mux.HandleFunc("GET /v2/repl/wal", a.replWAL)

@@ -1,14 +1,50 @@
 package main
 
 import (
+	"crypto/tls"
 	"flag"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/caidiekeji/LIDB/internal/arc"
 	"github.com/caidiekeji/LIDB/internal/shard"
 )
+
+// flushOnline 请求在线服务强制刷盘。
+//
+// PITR 的目标点受「归档目录覆盖到哪里」限制：归档发生在「数据已落 SST、旧 WAL 要删」
+// 那一刻，活跃 WAL 段里的最近写入不在归档里。所以恢复到「几分钟前」之前先刷一次盘，
+// 否则会直接报「归档没覆盖到目标序号」——那不是归档坏了，是归档还没追上。
+func flushOnline(addr, key string, insecure bool) error {
+	if key == "" {
+		return fmt.Errorf("需要 admin API Key（-flush-key 或 $LIDB_KEY）")
+	}
+	req, err := http.NewRequest(http.MethodPost, strings.TrimRight(addr, "/")+"/v2/admin/flush", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if insecure {
+		tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true}
+	}
+	resp, err := (&http.Client{Transport: tr, Timeout: 120 * time.Second}).Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	fmt.Printf("在线刷盘完成：%s\n", strings.TrimSpace(string(body)))
+	return nil
+}
 
 // pitr：把库恢复到「某个提交序号」那一刻。
 //
@@ -23,6 +59,9 @@ func runPITR(args []string) int {
 	shardIdx := fs.Int("shard", -1, "多分片布局时只恢复第几个分片（-1 = 单库/自动）")
 	encKey := fs.String("enc-key-file", "", "基线目录的加密密钥文件")
 	cacheMB := fs.Int64("block-cache-mb", 64, "块缓存（MiB）")
+	flushAddr := fs.String("flush-addr", "", "回放前先让这个在线服务刷盘（如 https://127.0.0.1:9812），把归档点推进到现在")
+	flushKey := fs.String("flush-key", os.Getenv("LIDB_KEY"), "在线刷盘用的 admin API Key（默认取 $LIDB_KEY）")
+	flushInsecure := fs.Bool("flush-insecure", false, "刷盘请求跳过 TLS 校验（自签证书本机调试）")
 	_ = fs.Parse(args)
 
 	if *base == "" || *to == "" || *ts == 0 {
@@ -32,6 +71,13 @@ func runPITR(args []string) int {
 	if *arch == "" {
 		fmt.Fprintln(os.Stderr, "pitr 需要 -archive：没有 WAL 归档就只能恢复到快照那一刻，回到中间某一刻无从谈起")
 		return 2
+	}
+
+	if *flushAddr != "" {
+		if err := flushOnline(*flushAddr, *flushKey, *flushInsecure); err != nil {
+			fmt.Fprintf(os.Stderr, "在线刷盘失败（归档可能没覆盖到目标序号）: %v\n", err)
+			return 1
+		}
 	}
 
 	// 1) 还原基线到目标目录（含校验：真的能把 MANIFEST 与每个 SST 读一遍）。
@@ -65,13 +111,13 @@ func runPITR(args []string) int {
 	}
 
 	opts := arc.Options{
-		Dir:             dir,
-		BlockCacheSize:  *cacheMB << 20,
-		PITRCutoff:      *ts,
-		PITRArchiveDir:  *arch,
-		WALArchiveDir:   *arch, // 恢复后继续往同一个归档里追加，链条不断
-		MemtableSize:    1 << 30,
-		SyncWrites:      true,
+		Dir:            dir,
+		BlockCacheSize: *cacheMB << 20,
+		PITRCutoff:     *ts,
+		PITRArchiveDir: *arch,
+		WALArchiveDir:  *arch, // 恢复后继续往同一个归档里追加，链条不断
+		MemtableSize:   1 << 30,
+		SyncWrites:     true,
 	}
 	if *encKey != "" {
 		k, err := arc.LoadKeyFile(*encKey)
