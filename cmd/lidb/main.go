@@ -28,8 +28,9 @@ import (
 	"github.com/caidiekeji/LIDB/internal/pgwire"
 	"github.com/caidiekeji/LIDB/internal/repl"
 	"github.com/caidiekeji/LIDB/internal/shard"
-	"github.com/caidiekeji/LIDB/internal/witness"
 	"github.com/caidiekeji/LIDB/internal/sqlcore"
+	"github.com/caidiekeji/LIDB/internal/witness"
+	"github.com/caidiekeji/LIDB/lidbproto"
 )
 
 // Version 由构建脚本用 -ldflags "-X main.Version=..." 注入。
@@ -90,6 +91,9 @@ func main() {
 	// PostgreSQL v3 线协议监听地址。空=关闭。故意用独立端口而不是在主端口嗅探：
 	// 嗅探会给每个连接加一个「等客户端先说话」的窗口，也会让 HTTP 行为对不明客户端不确定。
 	pgAddr := flag.String("pg-addr", envOr("PG_ADDR", ""), "PostgreSQL v3 wire protocol listen address (empty = off)")
+	// LIDB 原生协议 LIDBP/1 监听地址（见 docs/PROTOCOL.md）。同样独立端口、默认关闭。
+	// 与 PG 端口并存：PG 管生态兼容，LIDBP 管自家客户端的能力（多路复用/列式批量/原子批处理/游标/带内取消）。
+	protoAddr := flag.String("proto-addr", envOr("PROTO_ADDR", ""), "LIDBP/1 native protocol listen address (empty = off)")
 	migrate := flag.Bool("migrate", false, "rewrite the pre-rename schema table and exit (old data dir, no server)")
 	resetAdmin := flag.Bool("reset-admin", false, "offline: create/reset the admin account with a random password and exit (no server, use when the admin credentials are lost)")
 	passwdUser := flag.String("passwd", "", "offline: set the password of this account (reads the new password from stdin or LIDB_PASSWORD) and exit")
@@ -610,6 +614,37 @@ If you accept the data loss and only want automatic leader election, restart wit
 			log.Printf("postgres wire protocol on %s (psql / DBeaver / psycopg2)", *pgAddr)
 			if err := pgw.Serve(pgLn); err != nil {
 				log.Printf("pgwire: %v", err)
+			}
+		}()
+	}
+	// 原生协议端口：账户体系与 PG 端口共用同一份 VerifyUser，不新增凭据。
+	if sqlDB != nil && *protoAddr != "" {
+		verifier, ok := store.(interface {
+			VerifyUser(string, string) (engine.Session, bool)
+		})
+		if !ok {
+			log.Fatalf("-proto-addr: 当前存储不支持账户校验")
+		}
+		pln, err := net.Listen("tcp", *protoAddr)
+		if err != nil {
+			log.Fatalf("-proto-addr listen %s: %v", *protoAddr, err)
+		}
+		psrv := &lidbproto.Server{
+			DB: sqlDB,
+			Auth: func(u, p string) (string, bool) {
+				sess, ok := verifier.VerifyUser(u, p)
+				if !ok {
+					return "", false
+				}
+				return sess.Scope, true
+			},
+			Compress: true,
+			Logf:     log.Printf,
+		}
+		go func() {
+			log.Printf("LIDBP/1 native protocol on %s (stream multiplexing, columnar batches)", *protoAddr)
+			if err := psrv.Serve(pln); err != nil {
+				log.Printf("lidbproto: %v", err)
 			}
 		}()
 	}

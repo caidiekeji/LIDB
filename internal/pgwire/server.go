@@ -394,15 +394,9 @@ func (c *conn) execOne(sql string, params []sqlcore.Value, descSent bool, cols [
 
 	res, err := c.run(sql, params)
 	if err != nil {
-		code := "42601"
-		msg := err.Error()
-		switch {
-		case strings.Contains(msg, "permission denied"), strings.Contains(msg, "not allowed"):
-			code = "42501" // insufficient_privilege
-		case strings.Contains(msg, "does not exist"):
-			code = "42P01" // undefined_table
-		}
-		c.fail(code, msg)
+		// 错误码映射收敛到 sqlcore.SQLState，PG 端口与 LIDBP 端口共用一套，
+		// 免得两个接入层对同一个错误给出不同的码。
+		c.fail(sqlcore.SQLState(err), err.Error())
 		if c.inTx {
 			c.txErr = true
 		}
@@ -446,7 +440,7 @@ func (c *conn) run(sql string, params []sqlcore.Value) (*sqlcore.Result, error) 
 	if res, ok := c.metaQuery(sql); ok {
 		return res, nil
 	}
-	if c.scope == "read" && isWriteSQL(sql) {
+	if c.scope == "read" && sqlcore.IsWriteSQL(sql) {
 		return nil, fmt.Errorf("permission denied: account %q is read-only (scope=read)", c.user)
 	}
 	return c.sess.Exec(sql, params)
@@ -1108,16 +1102,6 @@ func splitStatements(sql string) []string {
 		out = append(out, cur.String())
 	}
 	return out
-}
-
-func isWriteSQL(sql string) bool {
-	f := strings.ToUpper(strings.TrimSpace(sql))
-	for _, kw := range []string{"INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "TRUNCATE", "GRANT", "REVOKE"} {
-		if strings.HasPrefix(f, kw) {
-			return true
-		}
-	}
-	return false
 }
 
 // regclassName 从 `'orders'::regclass` 或 `relname = 'orders'` 里抠表名。

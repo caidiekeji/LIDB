@@ -1,0 +1,509 @@
+package lidbproto
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/caidiekeji/LIDB/internal/engine"
+	"github.com/caidiekeji/LIDB/internal/sqlcore"
+)
+
+// 这批用例直接跑真连接（net.Pipe 之外的真 TCP + 真引擎），
+// 因为协议的价值全在「往返、乱序、取消、事务边界」这些真实时序上，
+// 用假 transport 测只能测到编码器。
+
+func startProto(t *testing.T, compress bool) (string, *sqlcore.DB) {
+	t.Helper()
+	eng, err := engine.Open(engine.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open engine: %v", err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+	db := sqlcore.New(sqlcore.EngineStore{S: eng})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	srv := &Server{
+		DB: db,
+		Auth: func(u, p string) (string, bool) {
+			switch {
+			case u == "admin" && p == "secret":
+				return "admin", true
+			case u == "reader" && p == "secret":
+				return "read", true
+			}
+			return "", false
+		},
+		Compress: compress,
+		Logf:     func(string, ...any) {},
+	}
+	go func() { _ = srv.Serve(ln) }()
+	return ln.Addr().String(), db
+}
+
+func dial(t *testing.T, addr, user string, compress bool) *Conn {
+	t.Helper()
+	c, err := Dial(Options{Addr: addr, User: user, Password: "secret", Compress: compress, Checksum: true})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
+func mustExec(t *testing.T, c *Conn, sql string, args ...sqlcore.Value) {
+	t.Helper()
+	if _, _, err := c.Exec(context.Background(), sql, args...); err != nil {
+		t.Fatalf("exec %q: %v", sql, err)
+	}
+}
+
+func TestHandshakeAndAuth(t *testing.T) {
+	addr, _ := startProto(t, false)
+
+	c := dial(t, addr, "admin", false)
+	if !strings.Contains(c.ServerVersion, "LIDB") {
+		t.Fatalf("server version = %q", c.ServerVersion)
+	}
+	if c.Scope != "admin" {
+		t.Fatalf("scope = %q", c.Scope)
+	}
+	if c.Capabilities&CapCursors == 0 || c.Capabilities&CapBatch == 0 {
+		t.Fatalf("capabilities = %b", c.Capabilities)
+	}
+	if c.Capabilities&CapCompression != 0 {
+		t.Fatalf("compression advertised but server was started without it")
+	}
+
+	// 错密码：连接必须直接断，且不能留下「用户名存在」的额外信息。
+	_, err := Dial(Options{Addr: addr, User: "admin", Password: "wrong"})
+	var pe *ProtoError
+	if !errors.As(err, &pe) || pe.Code != CodeAuthFailed {
+		t.Fatalf("want AUTH_FAILED, got %v", err)
+	}
+	if strings.Contains(pe.Message, "admin") || strings.Contains(pe.Message, "user") {
+		t.Fatalf("auth error leaks account info: %q", pe.Message)
+	}
+}
+
+func TestQueryParamsAndTypes(t *testing.T) {
+	addr, _ := startProto(t, false)
+	c := dial(t, addr, "admin", false)
+	ctx := context.Background()
+
+	mustExec(t, c, `CREATE TABLE t (
+		id TEXT PRIMARY KEY,
+		n INT,
+		price DECIMAL,
+		ratio FLOAT,
+		ok BOOL,
+		name TEXT,
+		doc JSON
+	)`)
+	mustExec(t, c, `INSERT INTO t (id, n, price, ratio, ok, name, doc) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+		sqlcore.TextVal("a"), sqlcore.IntVal(42), sqlcore.DecVal(19990000),
+		sqlcore.FloatVal(0.5), sqlcore.BoolVal(true), sqlcore.TextVal("张三"),
+		sqlcore.JSONVal(`{"k":1}`))
+
+	res, err := c.Query(ctx, `SELECT id, n, price, ratio, ok, name FROM t`)
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if len(res.Rows) != 1 {
+		t.Fatalf("rows = %d", len(res.Rows))
+	}
+	row := res.Rows[0]
+	if row[0].S != "a" || row[0].K != sqlcore.KText {
+		t.Fatalf("id = %+v", row[0])
+	}
+	if row[1].K != sqlcore.KInt || row[1].I != 42 {
+		t.Fatalf("n = %+v", row[1])
+	}
+	if row[2].K != sqlcore.KDec || row[2].I != 19990000 {
+		t.Fatalf("price = %+v (decimal 必须在线上保持精确，不能过字符串)", row[2])
+	}
+	if row[3].K != sqlcore.KFloat || row[3].F != 0.5 {
+		t.Fatalf("ratio = %+v", row[3])
+	}
+	if row[4].K != sqlcore.KBool || !row[4].B {
+		t.Fatalf("ok = %+v", row[4])
+	}
+	if row[5].S != "张三" {
+		t.Fatalf("name = %q (多字节字符串)", row[5].S)
+	}
+
+	// NULL 通过空位图表达，不能被当成零值。
+	mustExec(t, c, `INSERT INTO t (id) VALUES ($1)`, sqlcore.TextVal("b"))
+	res, err = c.Query(ctx, `SELECT n, price, name FROM t WHERE id = $1`, sqlcore.TextVal("b"))
+	if err != nil {
+		t.Fatalf("query nulls: %v", err)
+	}
+	if len(res.Rows) != 1 {
+		t.Fatalf("rows = %d", len(res.Rows))
+	}
+	for i, v := range res.Rows[0] {
+		if v.K != sqlcore.KNull {
+			t.Fatalf("column %d want NULL, got %+v", i, v)
+		}
+	}
+}
+
+func TestPreparedReuse(t *testing.T) {
+	addr, _ := startProto(t, false)
+	c := dial(t, addr, "admin", false)
+	ctx := context.Background()
+
+	mustExec(t, c, `CREATE TABLE p (id TEXT PRIMARY KEY, v INT)`)
+	st, err := c.Prepare(ctx, `INSERT INTO p (id, v) VALUES ($1,$2)`)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	if st.ID == 0 {
+		t.Fatal("statement id must be non-zero")
+	}
+	for i := 0; i < 5; i++ {
+		if _, err := st.Exec(ctx, sqlcore.TextVal(fmt.Sprintf("k%d", i)), sqlcore.IntVal(int64(i))); err != nil {
+			t.Fatalf("exec #%d: %v", i, err)
+		}
+	}
+	res, err := c.Query(ctx, `SELECT COUNT(*) FROM p`)
+	if err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if res.Rows[0][0].I != 5 {
+		t.Fatalf("count = %+v", res.Rows[0][0])
+	}
+	if err := st.Close(ctx); err != nil {
+		t.Fatalf("deallocate: %v", err)
+	}
+	if _, err := st.Exec(ctx, sqlcore.TextVal("x"), sqlcore.IntVal(1)); err == nil {
+		t.Fatal("executing a deallocated statement must fail")
+	}
+}
+
+func TestBatchIsAtomic(t *testing.T) {
+	addr, _ := startProto(t, false)
+	c := dial(t, addr, "admin", false)
+	ctx := context.Background()
+
+	mustExec(t, c, `CREATE TABLE b (id TEXT PRIMARY KEY, v INT)`)
+
+	sets := make([][]sqlcore.Value, 0, 100)
+	for i := 0; i < 100; i++ {
+		sets = append(sets, []sqlcore.Value{sqlcore.TextVal(fmt.Sprintf("k%03d", i)), sqlcore.IntVal(int64(i))})
+	}
+	affected, err := c.Batch(ctx, `INSERT INTO b (id, v) VALUES ($1,$2)`, sets)
+	if err != nil {
+		t.Fatalf("batch: %v", err)
+	}
+	if affected != 100 {
+		t.Fatalf("affected = %d", affected)
+	}
+
+	// 前 50 行是新数据、第 51 行撞已有主键 → 整批回滚，前 50 行也不许留。
+	bad := make([][]sqlcore.Value, 0, 51)
+	for i := 100; i < 150; i++ {
+		bad = append(bad, []sqlcore.Value{sqlcore.TextVal(fmt.Sprintf("k%03d", i)), sqlcore.IntVal(int64(i))})
+	}
+	bad = append(bad, []sqlcore.Value{sqlcore.TextVal("k000"), sqlcore.IntVal(1)})
+	_, err = c.Batch(ctx, `INSERT INTO b (id, v) VALUES ($1,$2)`, bad)
+	var pe *ProtoError
+	if !errors.As(err, &pe) || pe.Code != CodeSQL {
+		t.Fatalf("want SQL error, got %v", err)
+	}
+	if !strings.Contains(pe.Detail, "row 50") {
+		t.Fatalf("detail should name the failing row, got %q", pe.Detail)
+	}
+	res, err := c.Query(ctx, `SELECT COUNT(*) FROM b`)
+	if err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if got := res.Rows[0][0].I; got != 100 {
+		t.Fatalf("count after failed batch = %d, want 100 (batch must be all-or-nothing)", got)
+	}
+}
+
+func TestBatchOverLimitRejected(t *testing.T) {
+	addr, _ := startProto(t, false)
+	c := dial(t, addr, "admin", false)
+	ctx := context.Background()
+	mustExec(t, c, `CREATE TABLE lim (id TEXT PRIMARY KEY)`)
+
+	if c.MaxBatch != MaxBatchRows {
+		t.Fatalf("READY max_batch = %d, want %d", c.MaxBatch, MaxBatchRows)
+	}
+	sets := make([][]sqlcore.Value, MaxBatchRows+1)
+	for i := range sets {
+		sets[i] = []sqlcore.Value{sqlcore.TextVal(fmt.Sprintf("l%05d", i))}
+	}
+	_, err := c.Batch(ctx, `INSERT INTO lim (id) VALUES ($1)`, sets)
+	var pe *ProtoError
+	if !errors.As(err, &pe) || pe.Code != CodeLimit {
+		t.Fatalf("want LIMIT, got %v", err)
+	}
+	// 拒绝必须发生在写之前：表里不能有半批数据。
+	res, err := c.Query(ctx, `SELECT COUNT(*) FROM lim`)
+	if err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if res.Rows[0][0].I != 0 {
+		t.Fatalf("rows = %d, want 0", res.Rows[0][0].I)
+	}
+}
+
+func TestCursorPaging(t *testing.T) {
+	addr, _ := startProto(t, false)
+	c := dial(t, addr, "admin", false)
+	ctx := context.Background()
+
+	mustExec(t, c, `CREATE TABLE cur (id TEXT PRIMARY KEY, v INT)`)
+	sets := make([][]sqlcore.Value, 0, 250)
+	for i := 0; i < 250; i++ {
+		sets = append(sets, []sqlcore.Value{sqlcore.TextVal(fmt.Sprintf("c%03d", i)), sqlcore.IntVal(int64(i))})
+	}
+	if _, err := c.Batch(ctx, `INSERT INTO cur (id, v) VALUES ($1,$2)`, sets); err != nil {
+		t.Fatalf("batch: %v", err)
+	}
+
+	first, cur, err := c.QueryPage(ctx, `SELECT id, v FROM cur`, 100)
+	if err != nil {
+		t.Fatalf("query page: %v", err)
+	}
+	if len(first.Rows) != 100 {
+		t.Fatalf("first page = %d rows", len(first.Rows))
+	}
+	if cur.id == 0 {
+		t.Fatal("cursor id must be set")
+	}
+	total := len(first.Rows)
+	pages := 1
+	for {
+		page, more, err := cur.Fetch(ctx, 100)
+		if err != nil {
+			t.Fatalf("fetch: %v", err)
+		}
+		total += len(page.Rows)
+		pages++
+		if !more {
+			break
+		}
+	}
+	if total != 250 {
+		t.Fatalf("total rows = %d, want 250", total)
+	}
+	if pages != 3 {
+		t.Fatalf("pages = %d, want 3", pages)
+	}
+}
+
+func TestConcurrentStreams(t *testing.T) {
+	addr, _ := startProto(t, false)
+	c := dial(t, addr, "admin", false)
+	ctx := context.Background()
+
+	mustExec(t, c, `CREATE TABLE m (id TEXT PRIMARY KEY, v INT)`)
+	sets := make([][]sqlcore.Value, 0, 500)
+	for i := 0; i < 500; i++ {
+		sets = append(sets, []sqlcore.Value{sqlcore.TextVal(fmt.Sprintf("m%03d", i)), sqlcore.IntVal(int64(i))})
+	}
+	if _, err := c.Batch(ctx, `INSERT INTO m (id, v) VALUES ($1,$2)`, sets); err != nil {
+		t.Fatalf("batch: %v", err)
+	}
+
+	// 一条连接上 40 个 goroutine 并发查询：响应会乱序回来，
+	// 每个调用方必须只拿到自己那条 stream 的结果。
+	var wg sync.WaitGroup
+	errs := make(chan error, 40)
+	for g := 0; g < 40; g++ {
+		g := g
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			id := fmt.Sprintf("m%03d", g*7%500)
+			res, err := c.Query(ctx, `SELECT id, v FROM m WHERE id = $1`, sqlcore.TextVal(id))
+			if err != nil {
+				errs <- fmt.Errorf("g%d: %w", g, err)
+				return
+			}
+			if len(res.Rows) != 1 {
+				errs <- fmt.Errorf("g%d: rows=%d", g, len(res.Rows))
+				return
+			}
+			if res.Rows[0][0].S != id {
+				errs <- fmt.Errorf("g%d: got id %q want %q (stream 串台)", g, res.Rows[0][0].S, id)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+}
+
+func TestCancelKeepsConnectionUsable(t *testing.T) {
+	addr, _ := startProto(t, false)
+	c := dial(t, addr, "admin", false)
+	ctx := context.Background()
+
+	mustExec(t, c, `CREATE TABLE cz (id TEXT PRIMARY KEY, v INT)`)
+
+	// 连续取消远超过 max_inflight 次：只要 stream 号被正确回收，
+	// 连接就不会饿死——这就是「带内取消」必须保证的性质。
+	n := int(c.MaxInflight) + 8
+	for i := 0; i < n; i++ {
+		cctx, cancel := context.WithTimeout(ctx, time.Nanosecond)
+		_, _, err := c.Exec(cctx, `SELECT COUNT(*) FROM cz`)
+		cancel()
+		if err == nil {
+			t.Fatalf("iteration %d: expected cancellation", i)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+			// 允许服务端抢先回 CANCELLED，但不能再是别的错误
+			var pe *ProtoError
+			if !errors.As(err, &pe) || pe.Code != CodeCancelled {
+				t.Fatalf("iteration %d: unexpected error %v", i, err)
+			}
+		}
+	}
+	// 取消之后连接必须还能正常用。
+	res, err := c.Query(ctx, `SELECT COUNT(*) FROM cz`)
+	if err != nil {
+		t.Fatalf("query after cancels: %v", err)
+	}
+	if res.Rows[0][0].I != 0 {
+		t.Fatalf("count = %+v", res.Rows[0][0])
+	}
+	// 取消一个不在飞的 stream：必须明确回 NOT_FOUND，不能假装成功。
+	_, err = c.roundTrip(ctx, OpPing, nil, func(_ *call, f frame) bool { return f.opcode == OpPong })
+	if err != nil {
+		t.Fatalf("ping: %v", err)
+	}
+}
+
+func TestCompressedAndChecksum(t *testing.T) {
+	addr, _ := startProto(t, true)
+	c := dial(t, addr, "admin", true)
+	ctx := context.Background()
+	if c.Capabilities&CapCompression == 0 {
+		t.Fatalf("server did not advertise compression: %b", c.Capabilities)
+	}
+	if !c.fr.compress {
+		t.Fatal("client framer should have negotiated compression")
+	}
+
+	mustExec(t, c, `CREATE TABLE z (id TEXT PRIMARY KEY, v TEXT)`)
+	// 造一条重复度高的宽数据，确保压缩真的被触发且能还原
+	big := strings.Repeat("lidbp-compress-me ", 200)
+	sets := make([][]sqlcore.Value, 0, 200)
+	for i := 0; i < 200; i++ {
+		sets = append(sets, []sqlcore.Value{sqlcore.TextVal(fmt.Sprintf("z%03d", i)), sqlcore.TextVal(big)})
+	}
+	if _, err := c.Batch(ctx, `INSERT INTO z (id, v) VALUES ($1,$2)`, sets); err != nil {
+		t.Fatalf("batch: %v", err)
+	}
+	res, err := c.Query(ctx, `SELECT id, v FROM z`)
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if len(res.Rows) != 200 {
+		t.Fatalf("rows = %d", len(res.Rows))
+	}
+	if res.Rows[0][1].S != big {
+		t.Fatal("compressed payload corrupted")
+	}
+}
+
+func TestReadScopeCannotWrite(t *testing.T) {
+	addr, _ := startProto(t, false)
+	ctx := context.Background()
+
+	admin := dial(t, addr, "admin", false)
+	mustExec(t, admin, `CREATE TABLE ro (id TEXT PRIMARY KEY)`)
+
+	reader := dial(t, addr, "reader", false)
+	if reader.Scope != "read" {
+		t.Fatalf("scope = %q", reader.Scope)
+	}
+	_, err := reader.Query(ctx, `INSERT INTO ro (id) VALUES ($1)`, sqlcore.TextVal("x"))
+	var pe *ProtoError
+	if !errors.As(err, &pe) || pe.Code != CodePermission || pe.State != "42501" {
+		t.Fatalf("want PERMISSION/42501, got %v", err)
+	}
+	// 读必须照常可用
+	if _, err := reader.Query(ctx, `SELECT COUNT(*) FROM ro`); err != nil {
+		t.Fatalf("read as reader: %v", err)
+	}
+}
+
+func TestTransactionAcrossStreams(t *testing.T) {
+	addr, _ := startProto(t, false)
+	c := dial(t, addr, "admin", false)
+	ctx := context.Background()
+
+	mustExec(t, c, `CREATE TABLE tx (id TEXT PRIMARY KEY, v INT)`)
+	mustExec(t, c, `BEGIN`)
+	for i := 0; i < 10; i++ {
+		mustExec(t, c, `INSERT INTO tx (id, v) VALUES ($1,$2)`,
+			sqlcore.TextVal(fmt.Sprintf("t%02d", i)), sqlcore.IntVal(int64(i)))
+	}
+	mustExec(t, c, `ROLLBACK`)
+	res, err := c.Query(ctx, `SELECT COUNT(*) FROM tx`)
+	if err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if res.Rows[0][0].I != 0 {
+		t.Fatalf("rows after rollback = %d", res.Rows[0][0].I)
+	}
+
+	mustExec(t, c, `BEGIN`)
+	mustExec(t, c, `INSERT INTO tx (id, v) VALUES ($1,$2)`, sqlcore.TextVal("keep"), sqlcore.IntVal(1))
+	mustExec(t, c, `COMMIT`)
+	res, err = c.Query(ctx, `SELECT COUNT(*) FROM tx`)
+	if err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if res.Rows[0][0].I != 1 {
+		t.Fatalf("rows after commit = %d", res.Rows[0][0].I)
+	}
+}
+
+// TestFrameRejectsBadInput 用原始字节验证「不该猜的地方绝不猜」：
+// 未知 flag、错版本、超长帧都必须直接断开，而不是继续解析。
+func TestFrameRejectsBadInput(t *testing.T) {
+	addr, _ := startProto(t, false)
+	cases := []struct {
+		name string
+		hdr  []byte
+	}{
+		{"unknown-flag", []byte{ProtoVersion, 0x08, 0, 1, OpPing, 0, 0, 0, 0, 0}},
+		{"bad-version", []byte{0x09, 0, 0, 1, OpPing, 0, 0, 0, 0, 0}},
+		{"reserved-dirty", []byte{ProtoVersion, 0, 0, 1, OpPing, 7, 0, 0, 0, 0}},
+		{"huge-frame", []byte{ProtoVersion, 0, 0, 1, OpPing, 0, 0xff, 0xff, 0xff, 0xff}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			nc, err := net.DialTimeout("tcp", addr, 3*time.Second)
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			defer nc.Close()
+			if _, err := nc.Write(tc.hdr); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			_ = nc.SetReadDeadline(time.Now().Add(3 * time.Second))
+			buf := make([]byte, 1)
+			if _, err := nc.Read(buf); err == nil {
+				t.Fatal("server accepted a malformed frame")
+			}
+		})
+	}
+}

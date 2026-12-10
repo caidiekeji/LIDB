@@ -42,7 +42,7 @@ go run ./cmd/lidb -addr :9712 -dir data/lidb -shards 4 -web web
 
 **默认端口 9712，说 HTTP**。管理台、JSON API（`/v2/...`）和 SQL 通道（`/v2/sql`）都在这个口上，
 不需要装任何数据库驱动，`curl` 就能跑 SQL。0.27.0 起另有可选的 PostgreSQL 线协议端口
-（`-pg-addr`，见「PostgreSQL 线协议」一节），不开就是纯 HTTP。
+（`-pg-addr`），0.28.0 起有自家的原生协议端口（`-proto-addr`），两个都不开就是纯 HTTP。
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
@@ -57,6 +57,8 @@ go run ./cmd/lidb -addr :9712 -dir data/lidb -shards 4 -web web
 | `-cluster-token` | 空 | 集群端点（投票/心跳/状态）的共享密钥，配了 `-peers` 就必须给 |
 | `-election-timeout` | `2s` | 多久没收到主的心跳就开始竞选 |
 | `-heartbeat-interval` | `300ms` | 主发心跳的间隔 |
+| `-pg-addr` | 空 | PostgreSQL v3 线协议端口（见上），空=不开 |
+| `-proto-addr` | 空 | LIDBP/1 原生协议端口（见上），空=不开 |
 | `-sql` | 开 | 在主端口上开 `POST /v2/sql`，`-sql=false` 只留数据面 API，环境变量 `LIDB_SQL` |
 | `-migrate` | — | 只做一件事：把旧名的系统表搬成 `__lidb_schema` 后退出（不监听端口） |
 | `-web` | `web` | 管理台静态目录，空字符串则只提供接口 |
@@ -230,10 +232,75 @@ const { rows } = await client.query('SELECT id, name FROM users WHERE age > $1',
 - **Describe 是真答的**：`ParameterDescription` + `RowDescription` 在 Describe 阶段就发完（lib/pq 靠它建结果集），Execute 只发 `DataRow`；客户端要二进制结果格式（lib/pq 对 int2/4/8 会自动要）时按声明宽度编码。
 - **不支持**（会明确报错，不会假装成功）：`COPY`、`LISTEN/NOTIFY`、游标、二进制格式参数、`INSERT ... RETURNING`；TLS 也没做——别把 9718 直接暴露到公网，要暴露就在前面放 TLS 终结/跳板。
 
+## 原生协议 LIDBP/1（0.28.0 起）
+
+PG 端口解决的是「现有生态零改动接进来」，代价是 PG 协议本身的三个硬限制：一条连接一次只能一个查询在飞、
+取消要另开一条连接且没有回执、结果是行式的。`-proto-addr` 开的是 LIDB 自己的协议，专门解决这三条：
+
+| 能力 | LIDBP/1 | PG 线协议 |
+|---|---|---|
+| 一条连接并发多查询（`stream` 多路复用，响应可乱序） | 是 | 否（要开 N 条连接） |
+| 一次往返提交 N 行且原子 | `BATCH`（≤1000 行） | 只能拼多值 INSERT 文本 |
+| 结果编码 | 列式批量 + 二进制（DECIMAL 发 int64 定点，不丢精度） | 行式文本/二进制 |
+| 服务端游标 | 有（`QueryPage` / `FETCH`） | 不支持 |
+| 取消 | 带内 `CANCEL`，有回执 | 另开连接 + secret key，无回执 |
+| 压缩 | 按帧可选，复用自研 LZ（压不小就不压） | 无 |
+| 现有客户端 | 只有本仓库的 Go / Node 客户端 | psql、DBeaver、psycopg2、node-postgres… |
+
+规范在 [docs/PROTOCOL.md](docs/PROTOCOL.md)（帧格式、opcode、类型编码、并发与事务语义、明确不做什么），
+同机实测对比在 [docs/PROTOCOL-BENCH.md](docs/PROTOCOL-BENCH.md)：**32 路并发快 7–12 倍，串行单发慢约 40%**
+（多出来的开销是「可乱序回收 + 可取消」要付的调度成本）。
+
+```bash
+./lidb -addr :9712 -pg-addr :9718 -proto-addr :9719 -dir data/lidb -web web
+```
+
+Go：
+
+```go
+import "github.com/caidiekeji/LIDB/lidbproto"
+
+c, err := lidbproto.Dial(lidbproto.Options{
+    Addr: "127.0.0.1:9719", User: "admin", Password: pw, Compress: true,
+})
+defer c.Close()
+
+res, err := c.Query(ctx, "SELECT id, v FROM users WHERE age > $1", lidbproto.Int(18))
+for _, row := range res.Rows {          // 列式批量解出来仍是普通的 [][]Value
+    fmt.Println(row[0].S, row[1].I)
+}
+
+// 一次往返写入并原子提交（任何一行失败整批回滚）
+n, err := c.Batch(ctx, "INSERT INTO t (id,v) VALUES ($1,$2)", [][]lidbproto.Value{
+    {lidbproto.Text("a"), lidbproto.Int(1)},
+    {lidbproto.Text("b"), lidbproto.Int(2)},
+})
+```
+
+Node（零依赖）：
+
+```js
+const { Conn } = require('./clients/node/lidbproto')
+const c = await Conn.dial({ host: '127.0.0.1', port: 9719, user: 'admin', password: pw })
+const r = await c.query('SELECT id, name FROM users WHERE age > $1', [18])
+console.log(r.rows)
+await c.batch('INSERT INTO t (id,v) VALUES ($1,$2)', [['a', 1], ['b', 2]])
+```
+
+边界（都在规范里写清了，不在这里含糊）：明文传输（公网必须前置 TLS）、`SUBSCRIBE` 未实现、
+取消只能在语句边界生效（执行器还没铺 `context`）、`BATCH` 单次上限 1000 行（与引擎单批原子写上限一致）。
+
+**一处必须知道的安全边界**：行策略与列掩码目前只在 HTTP 入口（`/v2/sql`）施加，
+**9718 与 9719 两个端口拿到的都是未套策略的 DB 句柄**——用 `write`/`admin` 账户从这两个端口连进来，
+能绕过在控制台里配置的行策略直接读到原始数据。这不是 LIDBP 引入的（PG 端口自 0.27.0 起如此），
+但意味着**这两个端口只能暴露给可信网络**，不要当成「带策略的入口」。详见 `docs/PROTOCOL.md` §11.1。
+
 ## SQL 接口（HTTP 自家通道）
 
 SQL 执行器在 `internal/sqlcore`，跑在自研引擎之上：**表 = 文档表，列 = JSON 顶层字段，主键是 `id` 列**。
-对外只有一种连接方式——HTTP 上的 `POST /v2/sql`，鉴权就是数据面那同一把 API Key：
+对外有三种接入口，互不替代：HTTP 上的 `POST /v2/sql`（控制台与脚本用它，**唯一施加行策略/列掩码的入口**）、
+`-pg-addr` 的 PG 线协议（psql/DBeaver/驱动用它）、`-proto-addr` 的 LIDBP/1（自家客户端用它，见上一节）。
+HTTP 通道的鉴权就是数据面那同一把 API Key：
 
 ```bash
 # 启动（默认就这样，什么也不用配）
@@ -600,7 +667,8 @@ tools/legacyfixture/      造一个更名前的库目录，用来验 `-migrate`
 
 `go.mod` 里没有任何 `require`：整个仓库只用 Go 标准库。**没有嵌入 SQLite，也没有嵌入 PostgreSQL / MySQL**
 ——`internal/sqlcore` 的 SQL 层（词法、语法树、执行器）是手写的，数据全部落在自研的 LSM 引擎上。
-连接方式也只有一种：HTTP 上的 JSON + SQL 通道，不实现任何第三方线协议。
+连接方式有三种（HTTP 的 JSON+SQL、PG 线协议、自研 LIDBP/1），都是自己实现的：自研协议是主线，
+PG 网关只是为了让现有生态零改动接进来——它不是「兼容 PostgreSQL」的意思，数据与执行器全在自己这套里。
 
 第一版那套 `modernc.org/sqlite` 包装（`/v1` 接口、行级 CDC、备份）已在 0.10.0 里删除：
 它只是对照用的旧实现，留着会让人误以为这个项目在包别人的数据库。
