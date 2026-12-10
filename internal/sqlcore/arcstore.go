@@ -193,6 +193,17 @@ func (s EngineStore) Batch(table string, ops []WriteOp) (int, error) {
 			conds = append(conds, engine.Cond{ID: o.ID, Ts: o.ExpectTs})
 		}
 	}
+	// 跨片实现提供 BatchAutoIdem：SQL 层没有「一次请求」的语义 id，跨片批写
+	// 又强制要幂等 token，不带就是 400。让它自己生成一次性 token（10 分钟窗口）。
+	if ab, ok := s.S.(interface {
+		BatchAutoIdem(table string, ops []engine.Op, conds []engine.Cond) (engine.BatchResult, error)
+	}); ok {
+		res, err := ab.BatchAutoIdem(table, eops, conds)
+		if err != nil {
+			return 0, mapErr(err)
+		}
+		return res.Applied, nil
+	}
 	res, err := s.S.Batch(table, eops, conds, "", 0)
 	if err != nil {
 		return 0, mapErr(err)

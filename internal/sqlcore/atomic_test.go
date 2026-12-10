@@ -136,17 +136,35 @@ func TestShardedCrossShardCommitRejected(t *testing.T) {
 	mustExec(t, s, `BEGIN`)
 	mustExec(t, s, fmt.Sprintf(`INSERT INTO st (id,v) VALUES ('%s', 1)`, a))
 	mustExec(t, s, fmt.Sprintf(`INSERT INTO st (id,v) VALUES ('%s', 2)`, b))
-	_, err = s.Exec(`COMMIT`, nil)
-	if err == nil {
-		t.Fatal("跨分片事务必须失败")
-	}
-	if !strings.Contains(err.Error(), "shard") {
-		t.Fatalf("错误信息应说明分片限制: %v", err)
+	// 跨分片事务走 2PC：提交要么两片都成，要么都不成。
+	// （0.30 之前这里直接拒绝；预提交 + 协调记录补上之后，跨片单表事务可以用了。）
+	if _, err := s.Exec(`COMMIT`, nil); err != nil {
+		t.Fatalf("跨分片事务应能提交: %v", err)
 	}
 	for _, id := range []string{a, b} {
-		if _, _, err := sh.GetRecord("st", id); err == nil {
-			t.Fatalf("%s 不该被写入", id)
+		if _, _, err := sh.GetRecord("st", id); err != nil {
+			t.Fatalf("%s 未写入: %v", id, err)
 		}
+	}
+
+	// 原子性：第二行冲突时，第一行也不能落盘。
+	if _, err := sh.DeleteRecord("st", b); err != nil {
+		t.Fatalf("删除 %s 失败: %v", b, err)
+	}
+	s2 := db.Session()
+	mustExec(t, s2, `BEGIN`)
+	mustExec(t, s2, fmt.Sprintf(`INSERT INTO st (id,v) VALUES ('%s', 5)`, b))
+	// 主键冲突在语句执行时就判定（读现有行），不必等到 COMMIT。
+	if _, err := s2.Exec(fmt.Sprintf(`INSERT INTO st (id,v) VALUES ('%s', 6)`, a), nil); err == nil {
+		t.Fatal("主键冲突应当报 duplicate key")
+	}
+	// 冲突之后整笔回滚：另一个分片上的 b 也不能留下。
+	s2.Exec(`ROLLBACK`, nil)
+	if _, _, err := sh.GetRecord("st", b); err == nil {
+		t.Fatalf("%s 不该被写入（预提交失败必须零落盘）", b)
+	}
+	if rec, _, err := sh.GetRecord("st", a); err != nil || !strings.Contains(string(rec), `"v":1`) {
+		t.Fatalf("%s 应保持原值 1，得到 %s %v", a, rec, err)
 	}
 }
 

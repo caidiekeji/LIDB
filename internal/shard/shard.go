@@ -17,6 +17,8 @@ package shard
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1060,6 +1062,34 @@ func (s *Shards) Batch(table string, ops []engine.Op, conds []engine.Cond, idem 
 	// （每行都带「必须不存在」）在 4 分片上必然 400；而放开又不能在
 	// prepare/apply 里丢掉条件，否则跨片写入会静默覆盖已有 key。
 	return s.batchCrossShard(table, list, conds, idem)
+}
+
+// BatchAutoIdem 与 Batch 相同，但允许内部调用方（SQL）不带 token。
+//
+// 为什么需要它：跨片批写强制要幂等 token，而 SQL 层没有「一次请求」的天然 id——
+// 一句 `INSERT ... VALUES (多行)` 落到 4 片时必然 400，跨片下单直接不可用。
+// 这里由分片层生成一次性 token，幂等记录只保留 10 分钟：
+// 崩溃恢复靠协调记录（txID），不靠这个 token；token 只用于「同一次调用内部的重试」。
+//
+// 代价：跨请求重试（客户端超时重发同一句 SQL）不会被去重。这与单分片模式一致
+// （单分片本来就没有 idem），且 2PC 的预提交保证不会写出半个事务。
+func (s *Shards) BatchAutoIdem(table string, ops []engine.Op, conds []engine.Cond) (engine.BatchResult, error) {
+	tok, err := randomToken()
+	if err != nil {
+		return engine.BatchResult{}, err
+	}
+	return s.Batch(table, ops, conds, tok, autoIdemTTL)
+}
+
+// autoIdemTTL 是自动生成的幂等标记保留时长：只需覆盖「一次 HTTP 请求的重试」窗口。
+const autoIdemTTL = 600
+
+func randomToken() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate idempotency token: %w", err)
+	}
+	return "auto-" + hex.EncodeToString(b[:]), nil
 }
 
 // ListPage 扇出到全部分片（各带同一个游标），按 id 归并后截断，More 取各片的并。
