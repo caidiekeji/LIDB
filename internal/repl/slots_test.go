@@ -9,7 +9,9 @@ import (
 
 func TestSlotsFloorAndStale(t *testing.T) {
 	dir := t.TempDir()
-	s, err := Open(filepath.Join(dir, "slots.json"), 1, time.Second, 10*time.Millisecond)
+	// staleAfter 给 200ms：这个用例要验证「过期后不再拖低水位」，而不是验证 10ms 这个数值。
+	// 原先写 10ms，在 CI 上两次 Ack 之间就可能已经过期，Floor() 直接回 0 —— 是测试太脆，不是实现有问题。
+	s, err := Open(filepath.Join(dir, "slots.json"), 1, time.Second, 200*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,7 +28,7 @@ func TestSlotsFloorAndStale(t *testing.T) {
 		t.Fatalf("floor=%d want 50 (min of both slots)", got)
 	}
 	// 落后的那个槽过期之后不再拖低水位：一个长期下线的从库不能把 WAL 永远钉住。
-	time.Sleep(30 * time.Millisecond)
+	time.Sleep(300 * time.Millisecond)
 	if got := s.Floor(); got != 0 {
 		t.Fatalf("floor=%d want 0 after both slots went stale", got)
 	}
