@@ -40,8 +40,9 @@ go run ./cmd/lidb -addr :9712 -dir data/lidb -web web
 go run ./cmd/lidb -addr :9712 -dir data/lidb -shards 4 -web web
 ```
 
-**默认端口 9712，说一种协议：HTTP**。管理台、JSON API（`/v2/...`）和 SQL 通道（`/v2/sql`）都在这个口上，
-没有第二个端口、没有别的线协议——不需要装任何数据库驱动，`curl` 就能跑 SQL。
+**默认端口 9712，说 HTTP**。管理台、JSON API（`/v2/...`）和 SQL 通道（`/v2/sql`）都在这个口上，
+不需要装任何数据库驱动，`curl` 就能跑 SQL。0.27.0 起另有可选的 PostgreSQL 线协议端口
+（`-pg-addr`，见「PostgreSQL 线协议」一节），不开就是纯 HTTP。
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
