@@ -18,7 +18,7 @@
 三种方式，从易到难：
 
 ```bash
-# 1) 下载发行包（Windows / Linux / macOS × amd64 / arm64，解压即用，不需要 Go）
+# 1) 下载发行包（Windows / Linux / macOS × amd64 / arm64，另有 linux/armv7 给 32 位 ARM 设备；解压即用，不需要 Go）
 #    https://github.com/caidiekeji/LIDB/releases
 
 # 2) 用 Go 直接装（需要 Go 1.23+）
@@ -30,6 +30,26 @@ git clone https://github.com/caidiekeji/LIDB.git && cd LIDB && go build ./... &&
 ```
 
 装完的验证：`lidb -version` 打印 `LIDB <版本> <os>/<arch>`，`lidbctl version` 打印 `LIDB ctl ...`。
+
+### 首次启动会打印两套凭据（都只打印一次，务必当场记下）
+
+```
+bootstrap API key (shown once): <控制台 / HTTP 用的 API Key>
+bootstrap admin account (shown once): username=admin password=<数据库账号密码>
+```
+
+这两套不是一回事，别混：
+
+- `/v2/*`（建表、读写记录、发 Key、跑 SQL）用 **API Key**，请求头 `Authorization: Bearer <key>`；
+- 数据面 LIDBP（`-proto-addr`，默认不开）用**用户名 + 密码**，认证是 SCRAM，口令不上线。
+
+三种安装方式分别在哪看：
+
+- 发行包 / `deploy/install.sh`：安装结束会把这两条直接列出来；也可以在 `journalctl -u lidb` 或 `$PREFIX/logs/lidb.log` 里查。
+- 发行包解压直接跑、`go install`、从仓库构建：就在当前终端输出里。
+
+忘了也不要紧——能碰到数据目录就有权恢复：停掉服务后
+`lidb -dir <数据目录> -reset-admin` 会生成新密码并打印，同时撤销该账号所有会话（只改密码用 `-passwd <用户名>`）。
 
 ## 快速开始
 
