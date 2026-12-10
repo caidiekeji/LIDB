@@ -151,6 +151,13 @@ func eval(e Expr, row map[string]Value, args []Value) (Value, error) {
 		if v.IsNull() {
 			return NullVal(), nil
 		}
+		// 快路径：列表全是文本字面量且列值也是文本（全文检索改写的形态）。
+		if v.K == KText {
+			if set := x.textSet(); set != nil {
+				_, has := set[v.S]
+				return BoolVal(has != x.Not), nil
+			}
+		}
 		var sawNull bool
 		for _, it := range x.List {
 			iv, err := eval(it, row, args)
@@ -1009,4 +1016,21 @@ func aggregateValues(name string, vals []Value, total int, star bool) (Value, er
 		return best, nil
 	}
 	return NullVal(), fmt.Errorf("sql: aggregate %s() is not supported", name)
+}
+
+// textSet 返回「纯文本字面量列表」的查找表；列表里只要有一个非文本字面量就返回 nil，
+// 调用方回退到逐项比较（数值/跨类型比较的语义与 cmpValues 保持一致，不在这里复制一份）。
+func (x *InExpr) textSet() map[string]struct{} {
+	x.setOnce.Do(func() {
+		m := make(map[string]struct{}, len(x.List))
+		for _, it := range x.List {
+			l, ok := it.(*LitExpr)
+			if !ok || l.V.K != KText {
+				return
+			}
+			m[l.V.S] = struct{}{}
+		}
+		x.set = m
+	})
+	return x.set
 }

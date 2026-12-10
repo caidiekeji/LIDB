@@ -1,5 +1,7 @@
 package sqlcore
 
+import "sync"
+
 // 语法树。保持最小：只有这个子集真正支持的东西才有节点。
 type (
 	// Stmt 是任何一条语句：DDL / DML / SELECT / 事务控制。
@@ -274,6 +276,13 @@ type (
 		X    Expr
 		List []Expr
 		Not  bool
+
+		// 纯文本字面量列表的查找表（惰性建、只建一次）。
+		// 全文检索会把 MATCH 改写成「主键 IN (最多 5 万个 id)」，
+		// 逐行线性扫列表就是 5 万 × 行数 次比较——5 万行表上实测 31 秒。
+		// 只在「列表全是文本字面量」时启用，此时与 cmpValues 的字符串比较等价。
+		setOnce sync.Once
+		set     map[string]struct{}
 	}
 	BetweenExpr struct {
 		X, Lo, Hi Expr
