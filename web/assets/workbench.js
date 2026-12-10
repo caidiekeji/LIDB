@@ -135,6 +135,17 @@
   /* ---------------- 对象树 ---------------- */
   var treeEl = document.getElementById('wb-tree');
 
+  function token() {
+    try { return localStorage.getItem('lidb_token') || ''; } catch (e) { return ''; }
+  }
+
+  // 没凭据时服务端只回 "missing or invalid API key"，照着显示等于骂用户；这里翻成人话
+  function treeErrText(e) {
+    var msg = (e && e.message) || String(e);
+    if (!token() || /API key|unauthor/i.test(msg)) return '未登录：点右上「登录」用账号密码连接';
+    return msg;
+  }
+
   function refreshTree() {
     return sql('SHOW TABLES').then(function (d) {
       var all = (d.rows || []).map(function (r) { return r[0]; }).filter(Boolean).sort();
@@ -146,7 +157,7 @@
       return all.length;
     }).catch(function (e) {
       S.ok = false;
-      treeEl.innerHTML = '<div class="tree-empty">' + esc(e.message) + '</div>';
+      treeEl.innerHTML = '<div class="tree-empty">' + esc(treeErrText(e)) + '</div>';
       renderStatus();
     });
   }
@@ -1184,8 +1195,11 @@
 
   function connBlock() {
     var i = S.info || {}, ha = S.ha || {};
+    var who = '';
+    try { who = localStorage.getItem('lidb_user') || ''; } catch (e) { who = ''; }
     var h = '<div class="insp-sec"><div class="t">连接</div>'
       + rowKV('地址', S.host, true)
+      + rowKV('身份', who || (token() ? 'API Key' : '未登录'))
       + rowKV('版本', i.version || '—')
       + rowKV('数据目录', i.dir || '—', true)
       + rowKV('分片', i.shards != null ? i.shards : '—')
@@ -1330,7 +1344,31 @@
     }
   }
 
+  function resetLoggedOut() {
+    S.ok = false; S.tables = []; S.sys = []; S.cols = {}; S.open = {};
+    S.tabs = []; S.activeId = null; S.info = null; S.ha = null;
+    document.getElementById('wb-tabs').innerHTML = '';
+    document.getElementById('wb-panes').innerHTML = '';
+    treeEl.innerHTML = '<div class="tree-empty">未登录：点右上「登录」用账号密码连接</div>';
+    refreshAside();
+    renderStatus();
+  }
+
   window.addEventListener('hashchange', route);
+
+  // 凭据变了（登录 / 退出 / 换 Key）要重新拉一遍树，否则登录成功了界面还停在「未登录」
+  window.addEventListener('lidb:cred-changed', function () {
+    if (!token()) { resetLoggedOut(); return; }
+    S.tabs.forEach(function (t) { t.loaded = false; t.totalCache = null; });
+    refreshTree().then(function (n) {
+      if (n && !S.tabs.length && S.tables.length) openData(S.tables.indexOf('orders') >= 0 ? 'orders' : S.tables[0]);
+      var t = activeTab();
+      if (t && t.type === 'data' && !t.loaded) loadRows(t);
+      refreshAside();
+      renderStatus();
+      loadRuntime();
+    });
+  });
 
   /* 首次进入：恢复主题 + 拉元数据 */
   (function boot() {
@@ -1342,15 +1380,21 @@
       if (use) use.setAttribute('href', 'assets/icons.svg#i-sun');
     }
     route();
-    refreshTree().then(function (n) {
-      if (!n) return;
-      // 首个表默认打开：让进入工作台就有数据可看，而不是空白 demo 页
-      if (!S.tabs.length && S.tables.length) openData(S.tables.indexOf('orders') >= 0 ? 'orders' : S.tables[0]);
-      else if (!S.tabs.length) openQuery('');
-    });
-    loadRuntime();
+    if (!token()) {
+      // 没凭据就别去敲接口：一串 401 只会把 console 刷红，用户还不知道该干什么
+      treeEl.innerHTML = '<div class="tree-empty">未登录：点右上「登录」用账号密码连接</div>';
+      renderStatus();
+    } else {
+      refreshTree().then(function (n) {
+        if (!n) return;
+        // 首个表默认打开：让进入工作台就有数据可看，而不是空白 demo 页
+        if (!S.tabs.length && S.tables.length) openData(S.tables.indexOf('orders') >= 0 ? 'orders' : S.tables[0]);
+        else if (!S.tabs.length) openQuery('');
+      });
+      loadRuntime();
+    }
     setInterval(function () {
-      if (!wb.hidden) { loadRuntime(); }
+      if (!wb.hidden && token()) { loadRuntime(); }
     }, 15000);
   })();
 })();

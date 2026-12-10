@@ -2507,14 +2507,25 @@
 
   // ---------- 凭据面板 ----------
 
+  function credChanged() {
+    try { window.dispatchEvent(new CustomEvent('lidb:cred-changed')); } catch (e) { /* 老浏览器忽略 */ }
+  }
+
   function renderCred() {
+    // 账号密码是主入口：有用户名才叫「已登录」，只有裸 Key 时单独说清楚
+    var who = state.me ? (state.me.owner || state.me.name || '') : state.user;
+    var wbUser = document.getElementById('wb-user');
+    var wbCred = document.getElementById('wb-cred');
+    if (wbUser) wbUser.textContent = state.token ? (who || 'Key') : '登录';
+    if (wbCred) wbCred.setAttribute('title', !state.token ? '账户登录'
+      : (state.user ? '已登录：' + (who || state.user) : 'API Key 接入（身份 ' + (who || '未知') + '）'));
     var el = document.getElementById('cred-state');
     if (!el) return;
-    if (!state.token) { el.innerHTML = dot('idle', '未配置凭据'); return; }
-    if (state.me) {
-      el.innerHTML = dot('ok', (state.me.owner || state.me.name || '已连接') + ' · ' + (state.me.scope || ''));
+    if (!state.token) { el.innerHTML = dot('idle', '未登录'); return; }
+    if (state.user || who) {
+      el.innerHTML = dot('ok', (who || '已登录') + (state.me && state.me.scope ? ' · ' + state.me.scope : ''));
     } else {
-      el.innerHTML = dot('ok', '已配置凭据');
+      el.innerHTML = dot('ok', 'API Key 接入');
     }
   }
 
@@ -2522,7 +2533,14 @@
     var d = document.getElementById('cred-dlg');
     document.getElementById('login-user').value = state.user || '';
     document.getElementById('token-input').value = state.token || '';
+    // 只拿 Key 没账号：把「改用 API Key」这一段展开，让用户看得见自己当前用的是哪种
+    var more = document.getElementById('cred-more');
+    if (more) more.open = !!state.token && !state.user;
     if (d.showModal) d.showModal(); else d.setAttribute('open', '');
+    if (!state.token) {
+      var u = document.getElementById('login-user');
+      if (u) setTimeout(function () { u.focus(); }, 30);
+    }
   }
 
   function loadMe() {
@@ -2551,6 +2569,7 @@
       document.getElementById('cred-dlg').close();
       toast(r.must_change ? '一次性密码：先去「账户」改密' : '已登录 ' + r.username, 'ok');
       loadMe();
+      credChanged();
       route();
     } catch (e) { toast(e.message, 'error'); }
   });
@@ -2562,16 +2581,21 @@
     localStorage.removeItem(USER_KEY);
     document.getElementById('cred-dlg').close();
     renderCred();
+    credChanged();
     toast('已退出', 'ok');
     route();
   });
 
   bind('token-save', 'click', function () {
     state.token = val('token-input');
+    state.user = '';
     localStorage.setItem(TOKEN_KEY, state.token);
+    localStorage.removeItem(USER_KEY);
     document.getElementById('cred-dlg').close();
     renderCred();
     loadMe();
+    toast('已用 API Key 接入（脚本 / 只读场景）', 'ok');
+    credChanged();
     route();
   });
 
@@ -2581,6 +2605,7 @@
     localStorage.removeItem(USER_KEY);
     document.getElementById('cred-dlg').close();
     renderCred();
+    credChanged();
     route();
   });
 
@@ -2618,6 +2643,7 @@
     document.title = 'LIDB · ' + (META[key] ? META[key].title : '管理台');
     shell(key);
     if (!views[key]) { $('#view-body').innerHTML = '<p class="empty">没有这个页面。</p>'; return; }
+    if (!state.token) { $('#view-body').innerHTML = '<p class="empty">未登录：点右上「凭据」用账号密码登录。</p>'; return; }
     Promise.resolve(views[key]()).catch(function (e) {
       notice(e.message || String(e), 'error');
     });
@@ -2626,7 +2652,8 @@
   // 侧栏版本徽标：优先用 /v2/server/info 的 version（进程自报），拿不到再退回 health 的时间戳
   var verH = { 'Accept': 'application/json' };
   if (state.token) verH['Authorization'] = 'Bearer ' + state.token;
-  fetch('/v2/server/info', { headers: verH }).then(function (r) { return r.ok ? r.json() : null; }).then(function (i) {
+  if (!state.token) { var bv = document.getElementById('brand-ver'); if (bv) bv.textContent = ''; }
+  (state.token ? fetch('/v2/server/info', { headers: verH }) : Promise.resolve(null)).then(function (r) { return r && r.ok ? r.json() : null; }).then(function (i) {
     var el = document.getElementById('brand-ver');
     if (el && i && i.version) { el.textContent = 'v' + i.version; return; }
     return fetch('/v2/health').then(function (r) { return r.json(); }).then(function (h) {
@@ -2640,6 +2667,15 @@
 
   applyTheme(localStorage.getItem(THEME_KEY) || 'light');
   renderCred();
+  // 没有凭据就直接把登录框摆出来（客户端也是先连再干活），一个会话只弹一次
+  if (!state.token) {
+    try {
+      if (!sessionStorage.getItem('lidb_cred_prompted')) {
+        sessionStorage.setItem('lidb_cred_prompted', '1');
+        setTimeout(openCred, 120);
+      }
+    } catch (e) { /* 隐私模式忽略 */ }
+  }
   loadMe();
   window.addEventListener('hashchange', route);
   route();

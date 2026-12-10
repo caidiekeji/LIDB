@@ -6,3 +6,4 @@
 - auth: Key 存 localStorage(lidb_token)，只在浏览器侧
 - scope: 运行（概览/SQL 台/表结构/表设计器/数据/向量）、治理（密钥/账户）、运维（备份与恢复/复制与高可用/审计/指标/服务与集群/接口）共 15 视图；路由 #/group/sub，旧 hash 走 LEGACY 映射；图标用 Feather（因 CSP 禁内联 style，sprite 走外部 assets/icons.svg + <use>）
 - 0.25.0 形态：默认入口改为工作台 `#wb-shell`（对象树 + 多标签 + 数据网格 + SQL 编辑器 + 表设计器 + 属性栏 + 状态栏，字号 11–13px、行高约 26px、无大标题无 section 卡片），原 15 视图收口为运维视图 `#app-shell`（11 个入口），两壳同页共存按 hash 切换；导航纪律从「5 组二级 tab」改为「客户端工作台 + 运维视图」
+- 凭据纪律（0.25.1）：账号密码是主入口，API Key 只作脚本/报表/只读辅路；会话 Key（/v2/auth/login 发的）退出即作废，不能当运维 Key 写进文档；长期 Key 用 `/v2/keys` 签发并单独保存

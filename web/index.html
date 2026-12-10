@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LIDB</title>
-  <link rel="stylesheet" href="assets/app.css?v=0251">
-  <link rel="stylesheet" href="assets/workbench.css?v=0251">
+  <link rel="stylesheet" href="assets/app.css?v=0258">
+  <link rel="stylesheet" href="assets/workbench.css?v=0258">
 </head>
 <body>
 
@@ -13,7 +13,7 @@
 <div class="wb" id="wb-shell">
   <header class="wb-top">
     <span class="wb-logo" title="LIDB"><svg class="ic"><use href="assets/icons.svg#i-database"></use></svg><b>LIDB</b></span>
-    <button class="wb-conn" id="wb-conn" title="连接与凭据">
+    <button class="wb-conn" id="wb-conn" title="连接信息 / 账户">
       <span class="st" id="wb-conn-st"></span><span id="wb-conn-label">127.0.0.1:9712</span>
     </button>
     <span class="vsep"></span>
@@ -26,7 +26,7 @@
     <span class="grow"></span>
     <a class="tb" href="#/ops/backup" id="wb-goto-ops" title="备份 / 复制 / 审计 / 指标"><svg class="ic"><use href="assets/icons.svg#i-archive"></use></svg><span>运维</span></a>
     <button class="tb icon" id="wb-theme" title="明暗切换"><svg class="ic" id="wb-theme-ic"><use href="assets/icons.svg#i-moon"></use></svg></button>
-    <button class="tb icon" id="wb-cred" title="凭据"><svg class="ic"><use href="assets/icons.svg#i-key"></use></svg></button>
+    <button class="tb" id="wb-cred" title="账户登录"><svg class="ic"><use href="assets/icons.svg#i-users"></use></svg><span id="wb-user">登录</span></button>
   </header>
 
   <div class="wb-body">
@@ -79,7 +79,7 @@
 
 <dialog id="cred-dlg">
   <form method="dialog" class="dlg-head">
-    <h2>连接凭据</h2>
+    <h2>登录 LIDB</h2>
     <button class="plain sm" value="close" aria-label="关闭">关闭</button>
   </form>
   <div class="dlg-body">
@@ -90,20 +90,23 @@
       <button id="login-go">登录</button>
       <button class="ghost" id="login-out">退出</button>
     </div>
-    <hr class="hr">
-    <div class="sub-head">API Key</div>
-    <div class="bar">
-      <div class="f grow"><label for="token-input">Bearer Key（只存在本机 localStorage）</label><input id="token-input" type="password" placeholder="粘贴 API Key"></div>
-      <button id="token-save">保存</button>
-      <button class="ghost" id="token-clear">清除</button>
-    </div>
+    <p class="muted mt-8">日常就用这个：身份可追、能带角色与权限、会话可作废。</p>
+    <details class="cred-more" id="cred-more">
+      <summary>改用 API Key（脚本 / 只读接入）</summary>
+      <div class="bar mt-8">
+        <div class="f grow"><label for="token-input">Bearer Key（只存在本机 localStorage）</label><input id="token-input" type="password" placeholder="粘贴 API Key"></div>
+        <button id="token-save">保存</button>
+        <button class="ghost" id="token-clear">清除</button>
+      </div>
+      <p class="muted mt-8">Key 适合脚本、报表、只读调用；人手一把不好追责，丢了只能吊销重签。</p>
+    </details>
     <p class="muted mt-16" id="cred-detail">凭据只保存在浏览器本地，不由服务端下发。</p>
   </div>
 </dialog>
 
 <div id="wb-menu" class="wb-menu" hidden></div>
 <div id="toast-host"></div>
-<script src="assets/app.js?v=0251"></script>
-<script src="assets/workbench.js?v=0251"></script>
+<script src="assets/app.js?v=0258"></script>
+<script src="assets/workbench.js?v=0258"></script>
 </body>
 </html>
