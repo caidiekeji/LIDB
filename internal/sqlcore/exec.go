@@ -862,11 +862,15 @@ func (s *Session) buildRow(sc *Schema, vals map[string]Value) (string, json.RawM
 
 // withRowID 把主键塞进行值表：全文检索改写后要按 __lidb_id 过滤，
 // 而这层过滤发生在「已经有行」之后，所以 id 必须在求值环境里可见。
+// rowIDCol 是求值环境里「行 ID」这个伪列的名字。引擎的翻页接口返回 Row.ID，
+// SQL 层的列里并没有 id 之外的叫法，所以 SELECT 侧按它过滤。
+const rowIDCol = "__lidb_id"
+
 func withRowID(vals map[string]Value, id string) map[string]Value {
 	if vals == nil {
 		vals = map[string]Value{}
 	}
-	vals["__lidb_id"] = TextVal(id)
+	vals[rowIDCol] = TextVal(id)
 	return vals
 }
 
@@ -1533,7 +1537,10 @@ func pkIn(where Expr, sc *Schema, args []Value) ([]string, bool) {
 		return nil, false
 	}
 	col, ok := in.X.(*ColExpr)
-	if !ok || sc.Primary == "" || !strings.EqualFold(col.Name, sc.Primary) {
+	// __lidb_id 是求值环境里的行 ID 伪列（见 withRowID）：全文检索把 MATCH
+	// 改写成 __lidb_id IN (...)，它指的就是主键，能走点查。
+	if !ok || sc.Primary == "" ||
+		!(strings.EqualFold(col.Name, sc.Primary) || col.Name == rowIDCol) {
 		return nil, false
 	}
 	ids := make([]string, 0, len(in.List))

@@ -452,7 +452,7 @@ func (s *Session) rewriteMatches(where Expr, table string) (Expr, error) {
 	for i, id := range ids {
 		list[i] = &LitExpr{V: TextVal(id)}
 	}
-	repl := Expr(&InExpr{X: &ColExpr{Name: "__lidb_id"}, List: list})
+	repl := Expr(&InExpr{X: &ColExpr{Name: rowIDCol}, List: list})
 	var sub func(Expr) Expr
 	sub = func(e Expr) Expr {
 		if _, ok := e.(*MatchExpr); ok {
