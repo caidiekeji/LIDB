@@ -369,9 +369,14 @@ func (s *Session) ftsIDs(table, col, query string) ([]string, error) {
 				}
 			}
 		}
-		if len(hit) == 0 {
-			return nil, nil
-		}
+		// 不能在交集为空时提前返回：倒排里没有事务未提交的行，但本事务刚插进去的
+		// 文档可能就命中这个词（BEGIN; INSERT; SELECT … MATCH; COMMIT 会查出 0 行）。
+	}
+	if s.tx != nil {
+		hit = s.ftsOverlayTx(table, col, terms, hit)
+	}
+	if len(hit) == 0 {
+		return nil, nil
 	}
 	out := make([]string, 0, len(hit))
 	for id := range hit {
@@ -379,6 +384,58 @@ func (s *Session) ftsIDs(table, col, query string) ([]string, error) {
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// ftsOverlayTx 把本事务未提交的写并入倒排命中集：新增/改写的行不在倒排里要补判，
+// 删除或改词的行在倒排里还留着旧词要剔掉。判定复用 tokenize，与建索引同一套切分，
+// 否则「查得到但插不进」这类不一致会很难查。
+func (s *Session) ftsOverlayTx(table, col string, terms []string, hit map[string]bool) map[string]bool {
+	sc, err := s.loadSchema(table)
+	if err != nil {
+		return hit
+	}
+	for _, w := range s.tx.writes {
+		if w.table != table {
+			continue
+		}
+		if w.op.Del {
+			delete(hit, w.op.ID)
+			continue
+		}
+		text := ""
+		for name, v := range sc.typedVals(w.op.Doc) {
+			if strings.EqualFold(name, col) && v.K == KText {
+				text = v.S
+				break
+			}
+		}
+		if ftsTextHits(text, terms) {
+			if hit == nil {
+				hit = map[string]bool{}
+			}
+			hit[w.op.ID] = true
+		} else {
+			delete(hit, w.op.ID)
+		}
+	}
+	return hit
+}
+
+// ftsTextHits 判断一段正文是否同时包含全部检索词（与倒排的交集语义一致）。
+func ftsTextHits(text string, terms []string) bool {
+	if text == "" || len(terms) == 0 {
+		return false
+	}
+	have := make(map[string]bool, 8)
+	for _, tok := range tokenize(text) {
+		have[tok] = true
+	}
+	for _, t := range terms {
+		if !have[t] {
+			return false
+		}
+	}
+	return true
 }
 
 // ftsIndexPage 取倒排表里「主键以 prefix 开头」的一页；after 是上一页最后一行的完整

@@ -1159,6 +1159,11 @@ func (s *Session) fastCount(x *SelectStmt) (int64, bool, error) {
 	if s.readTs != 0 {
 		return 0, false, nil // 定格快照下不能用「数最新」的快路径
 	}
+	if s.tx != nil {
+		// 事务里未提交的写在缓冲里，引擎的 Count 数不到它们：直接数会返回
+		// 「插入 2 行、count 还是 0」。退回扫描路径，由 overlay 叠加事务写。
+		return 0, false, nil
+	}
 	if s.cte(x.Table) != nil {
 		return 0, false, nil // CTE 不是物理表，数不到引擎里
 	}
@@ -1404,11 +1409,11 @@ func (s *Session) scanAll(table string, where Expr, args []Value, limitHint int)
 	var out []Row
 	cursor := ""
 	for {
-		rows, more, err := s.scanPage(table, cursor, pageSize)
+		page, more, err := s.scanPage(table, cursor, pageSize)
 		if err != nil {
 			return nil, err
 		}
-		rows = s.overlay(table, rows)
+		rows := s.overlay(table, page)
 		for _, r := range rows {
 			if where != nil {
 				t, known, err := evalBool(where, withRowID(sc.typedVals(r.Doc), r.ID), args)
@@ -1427,10 +1432,12 @@ func (s *Session) scanAll(table string, where Expr, args []Value, limitHint int)
 		if len(out) > maxScanRows {
 			return nil, fmt.Errorf("sql: scan exceeds %d rows, add a WHERE or LIMIT", maxScanRows)
 		}
-		if !more || len(rows) == 0 {
+		// 游标取「引擎页」的末行，不取叠加后的末行：事务删掉页内最后一行时，
+		// 叠加后的末行会退到更小的 ID，下一页就会把已读过的区间再走一遍。
+		if !more || len(page) == 0 {
 			return out, nil
 		}
-		cursor = rows[len(rows)-1].ID
+		cursor = page[len(page)-1].ID
 	}
 }
 
@@ -1456,10 +1463,13 @@ func (s *Session) scanByField(table, field string, val Value) ([]Row, error) {
 			return nil, fmt.Errorf("sql: index scan exceeds %d rows", maxScanRows)
 		}
 		if !more || len(rows) == 0 {
-			return out, nil
+			break
 		}
 		cursor = rows[len(rows)-1].ID
 	}
+	// 事务未提交的写不在二级索引里。叠加进来，由调用方的 filterRows 用原 WHERE
+	// 再筛一遍——索引只是候选集，判定条件仍在 WHERE 上，叠加不会放宽语义。
+	return s.overlay(table, out), nil
 }
 
 func filterRows(rows []Row, where Expr, args []Value, sc *Schema) ([]Row, error) {
