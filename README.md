@@ -5,9 +5,9 @@
 凭据有两条路：给人用的**账户 + 密码**（登录换会话 token、可改密可注销、忘了能离线重置），
 和给机器用的 **API Key**。
 
-- 引擎设计与实测数字：[ENGINE.md](ENGINE.md)
-- 完整开发过程（需求演变、磁盘格式、踩过的坑、瓶颈清单）：[DATABASE-DEV.md](DATABASE-DEV.md)
-- 目标架构与选型依据：[DESIGN-RAG.md](DESIGN-RAG.md) · 与 MySQL / PostgreSQL 的差距：[COMPARISON.md](COMPARISON.md)
+- 引擎设计与实测数字：[ENGINE.md](docs/ENGINE.md)
+- 完整开发过程（需求演变、磁盘格式、踩过的坑、瓶颈清单）：[DATABASE-DEV.md](docs/DATABASE-DEV.md)
+- 目标架构与选型依据：[DESIGN-RAG.md](docs/DESIGN-RAG.md) · 与 MySQL / PostgreSQL 的差距：[COMPARISON.md](docs/COMPARISON.md)
 
 > **关于更名**：本项目的旧名是 ARCDB，0.10.2 起统一叫 **LIDB**（模块 `github.com/caidiekeji/LIDB`、
 > 二进制 `lidb` / `lidbctl`、环境变量前缀 `LIDB_`、默认数据目录 `data/lidb`、SQL 系统表 `__lidb_schema`）。
@@ -497,7 +497,7 @@ go run ./cmd/lidb -addr :9713 -dir /data/r1 -repl-token $REPL_TOKEN
 死前最后一条记录仍在；旧主库重启被 `lease is held by another node` 拒绝；反向再切一次 32 秒，
 数据两侧一致——角色可反复互换且不丢写。
 
-细节与已知边界见 `DECISIONS.md` ADR-056 / ADR-057，操作与演练脚本见 `USAGE.md` §5。
+细节与已知边界见 `docs/DECISIONS.md` ADR-056 / ADR-057，操作与演练脚本见 `USAGE.md` §5。
 
 ## 只读副本（旁路逻辑复制，不能用于故障切换）
 
@@ -638,7 +638,7 @@ lidbctl audit -limit 50        # 谁改了什么、谁被拒了
 cmd/lidb/main.go          LIDB 服务入口（HTTP + 管理台静态页，优雅停机）
 cmd/replica/main.go       只读副本：拉 /v2/changes 并重放，带 checkpoint
 cmd/lidbctl/main.go        运维工具：reshard（改分片数）/ verify（索引校验）/ tables（每表记录数）
-STORE-DESIGN.md           事务/CAS/TTL/排序索引的设计与风险清单
+docs/STORE-DESIGN.md      事务/CAS/TTL/排序索引的设计与风险清单
 internal/arc/             自研 LSM 引擎：WAL、跳表、SSTable、布隆、MANIFEST、压实、块缓存、HNSW
 internal/engine/          存储层：文档记录、字段二级索引、向量集合、API Key 鉴权
 internal/shard/           分片层：按 (名字,id) 哈希路由、跨片归并与检索扇出
@@ -668,10 +668,12 @@ tools/legacyfixture/      造一个更名前的库目录，用来验 `-migrate`
 | 文件 | 内容 |
 |---|---|
 | `USAGE.md` | 安装、启动、HTTP 接口、SQL 用法（面向使用者） |
-| `COMPARISON.md` | 与成熟数据库的逐项对照，含「明确未达项与原因」 |
-| `DECISIONS.md` | 决策记录：许可、发布、隔离级别、覆盖路径等取舍的理由与代价 |
-| `SCENARIOS.md` | 场景适配边界：适配什么、为什么做、为什么不做什么、判断依据与准入清单 |
-| `ENGINE.md` / `STORE-DESIGN.md` / `DESIGN-RAG.md` | 存储引擎、LSM 与向量检索的设计 |
+| `docs/PLAN.md` / `docs/DATABASE-DEV.md` | 目标与取舍、完整开发过程（需求演变、磁盘格式、踩过的坑） |
+| `docs/PROTOCOL.md` | LIDBP/1 线协议规范；`docs/PROTOCOL-BENCH.md` 是与 PG 线协议的实测对照 |
+| `docs/COMPARISON.md` | 与成熟数据库的逐项对照，含「明确未达项与原因」 |
+| `docs/DECISIONS.md` | 决策记录：许可、发布、隔离级别、覆盖路径等取舍的理由与代价 |
+| `docs/SCENARIOS.md` | 场景适配边界：适配什么、为什么做、为什么不做什么、判断依据与准入清单 |
+| `docs/ENGINE.md` / `docs/STORE-DESIGN.md` / `docs/DESIGN-RAG.md` | 存储引擎、LSM 与向量检索的设计 |
 
 ## 许可
 

@@ -576,7 +576,7 @@ lidb -dir /var/lib/lidb -enc-key-file /etc/lidb/enc.new -enc-key-old /etc/lidb/e
 
 - 掉了 `-enc-key-file` 的加密目录**打不开**（`key does not match the data`），备份恢复时必须带上密钥。
 - 加密模式下向量段解密到匿名内存，不再是「页可回收的文件映射」：常驻内存回到按段数据量计
-  （这是换取密文的代价，写进 `DECISIONS.md` 的 ADR-021）。
+  （这是换取密文的代价，写进 `docs/DECISIONS.md` 的 ADR-021）。
 - 集合与表共用白名单后，只给了 SQL 表名的 Key 不能再读写任意集合。
 - 审计记录的排序 `ts` 从「最后一次提交的逻辑序号」改成「墙钟纳秒并强制单调」：
   旧写法在空库启动时 `ts` 恒为 0，所有审计挤在同一刻度上只按 `seq` 排，而 `seq` 每次启动的
@@ -1159,7 +1159,7 @@ curl -H 'X-Arc-Repl-Token: <repl secret>' localhost:9712/v2/repl/status
 被判成「本地被写过 / 属于旧主库」而**退出进程**——主库只要在持续写，从库迟早会这样死。
 0.22.2 起复制端点一律用「已进 WAL 的最大序号」（`arc.DB.SubmittedTs`，`/v2/repl/status` 的
 `head_ts` 也是它）；同时从库把 409 当瞬时错位重试，**持续超过 30s** 才判定为真的领先并退出。
-读快照与快照边界不变，仍是内存表+SST 都有的边界。判定依据见 `DECISIONS.md` ADR-055。
+读快照与快照边界不变，仍是内存表+SST 都有的边界。判定依据见 `docs/DECISIONS.md` ADR-055。
 
 ### 自动故障切换（`-witness` / `-auto-promote`，0.23.0 起）
 

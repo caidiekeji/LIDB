@@ -12,3 +12,7 @@
 *.log
 
 *.test
+
+# 误提交的构建产物（根目录二进制一律不入库）
+/oltpbench
+/smoke
