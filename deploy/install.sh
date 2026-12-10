@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# 把 LIDB 按「严格模式」装到一台机器上：二进制、独立账户、密钥在数据目录外、TLS、守护进程。
+#
+# 用法（root）：
+#   deploy/install.sh                       # 默认 /opt/lidb + /var/lib/lidb + /etc/lidb + 9712
+#   PREFIX=/opt/lidb DATA=/data/lidb deploy/install.sh
+#
+# 说明：
+# - 有可用的 systemd 就装成服务（Restart=always）；容器里没有 systemd 时退化为 nohup + pidfile，
+#   并在结尾明确打印用的是哪一种，不假装装成了服务。
+# - 幂等：重复执行不会覆盖已有密钥/证书，只会重建二进制并重启。
+set -euo pipefail
+
+PREFIX=${PREFIX:-/opt/lidb}
+DATA=${DATA:-/var/lib/lidb}
+ETC=${ETC:-/etc/lidb}
+PORT=${PORT:-9712}
+PROTO=${PROTO:-9729}
+USER_NAME=${USER_NAME:-lidb}
+SRC=${SRC:-$(cd "$(dirname "$0")/.." && pwd)}
+
+say() { printf '\033[1m%s\033[0m\n' "$*"; }
+
+say "1/6 构建二进制（源码 $SRC）"
+mkdir -p "$PREFIX/bin"
+(cd "$SRC" && go build -trimpath -ldflags "-s -w" -o "$PREFIX/bin/lidb" ./cmd/lidb)
+(cd "$SRC" && go build -trimpath -ldflags "-s -w" -o "$PREFIX/bin/lidbctl" ./cmd/lidbctl)
+chmod 755 "$PREFIX/bin/"*
+
+say "2/6 目录与账户"
+mkdir -p "$DATA" "$ETC" "$PREFIX/logs"
+chmod 700 "$ETC"
+if [ "$(id -u)" = "0" ]; then
+  id -u "$USER_NAME" >/dev/null 2>&1 || useradd --system --home "$DATA" --shell /usr/sbin/nologin "$USER_NAME"
+  chown -R "$USER_NAME":"$USER_NAME" "$DATA" "$PREFIX/logs"
+  chown root:"$USER_NAME" "$ETC"
+  RUN_AS=(-u "$USER_NAME")
+else
+  RUN_AS=()
+  echo "（非 root：跳过建账户，按当前用户运行）"
+fi
+
+say "3/6 密钥（数据目录外，0600）"
+gen_key() {
+  local f=$1
+  if [ ! -s "$f" ]; then
+    head -c 32 /dev/urandom > "$f"
+    chmod 600 "$f"
+    [ "$(id -u)" = "0" ] && chown "$USER_NAME":"$USER_NAME" "$f" || true
+    echo "  生成 $f"
+  else
+    echo "  复用 $f"
+  fi
+}
+gen_key "$ETC/enc.key"
+gen_key "$ETC/audit.key"
+
+say "4/6 TLS 证书"
+if [ ! -s "$ETC/tls.crt" ]; then
+  CN=${CN:-$(hostname -f 2>/dev/null || hostname)}
+  openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+    -keyout "$ETC/tls.key" -out "$ETC/tls.crt" -subj "/CN=$CN" >/dev/null 2>&1
+  chmod 600 "$ETC/tls.key"
+  [ "$(id -u)" = "0" ] && chown "$USER_NAME":"$USER_NAME" "$ETC/tls.key" "$ETC/tls.crt" || true
+  echo "  自签证书 CN=$CN（生产请换成正式证书）"
+else
+  echo "  复用 $ETC/tls.crt"
+fi
+
+ARGS=(
+  -addr ":$PORT" -proto-addr ":$PROTO"
+  -dir "$DATA"
+  -enc-key-file "$ETC/enc.key"
+  -audit-key-file "$ETC/audit.key"
+  -audit-anchor "$ETC/audit.anchor"
+  -audit-mirror "$ETC/audit.mirror.log"
+  -backup-root "$DATA-backups"
+  -tls-cert "$ETC/tls.crt" -tls-key "$ETC/tls.key"
+  -require-hardening
+)
+
+say "5/6 守护方式"
+SERVICE_MODE=none
+if [ "$(id -u)" = "0" ] && command -v systemctl >/dev/null 2>&1 && systemctl is-system-running >/dev/null 2>&1; then
+  SERVICE_MODE=systemd
+  cat > /etc/systemd/system/lidb.service <<EOF
+[Unit]
+Description=LIDB (strict mode)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=$USER_NAME
+Group=$USER_NAME
+ExecStart=$PREFIX/bin/lidb $(printf '%s ' "${ARGS[@]}")
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+# 只允许写数据目录、备份目录、日志目录和 /etc/lidb
+ProtectSystem=strict
+ReadWritePaths=$DATA $DATA-backups $PREFIX/logs $ETC
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable lidb >/dev/null 2>&1 || true
+  systemctl restart lidb
+else
+  SERVICE_MODE=nohup
+  # 容器/无 systemd 环境：pidfile + 日志，方便 smoke 与排障
+  if [ -f "$PREFIX/lidb.pid" ] && kill -0 "$(cat "$PREFIX/lidb.pid")" 2>/dev/null; then
+    kill "$(cat "$PREFIX/lidb.pid")" || true
+    sleep 1
+  fi
+  [[ ${#RUN_AS[@]} -gt 0 ]] && chown -R "$USER_NAME":"$USER_NAME" "$PREFIX/logs" "$DATA"
+  ${RUN_AS[@]+"${RUN_AS[@]}"} nohup "$PREFIX/bin/lidb" "${ARGS[@]}" > "$PREFIX/logs/lidb.log" 2>&1 &
+  echo $! > "$PREFIX/lidb.pid"
+fi
+
+say "6/6 等待就绪"
+LOG=$PREFIX/logs/lidb.log
+[ "$SERVICE_MODE" = "systemd" ] && LOG=$(journalctl -u lidb -n 200 --no-pager 2>/dev/null || echo "")
+for _ in $(seq 1 100); do
+  curl -sk --noproxy '*' "https://127.0.0.1:$PORT/v2/health" >/dev/null 2>&1 && break
+  sleep 0.2
+done
+if curl -sk --noproxy '*' "https://127.0.0.1:$PORT/v2/health" >/dev/null 2>&1; then
+  echo "  /v2/health 就绪"
+else
+  echo "  未就绪，日志尾部："; tail -20 "$PREFIX/logs/lidb.log" 2>/dev/null || true; exit 1
+fi
+
+BOOT=$(grep -h "bootstrap API key (shown once)" "$PREFIX/logs/lidb.log" 2>/dev/null | tail -1 || true)
+echo
+say "安装完成（守护方式：$SERVICE_MODE）"
+echo "  二进制：$PREFIX/bin/{lidb,lidbctl}"
+echo "  数据：  $DATA"
+echo "  密钥：  $ETC/{enc.key,audit.key,audit.anchor}（0600，禁止放回数据目录）"
+echo "  端点：  https://127.0.0.1:$PORT （LIDBP :$PROTO，无 TLS，仅内网）"
+echo "  日志：  $PREFIX/logs/lidb.log"
+[ -n "$BOOT" ] && echo "  $BOOT"
+echo
+echo "下一步：curl -sk https://127.0.0.1:$PORT/v2/health，再用 /v2/keys 签发业务 Key。"
