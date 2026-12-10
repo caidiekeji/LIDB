@@ -260,7 +260,7 @@ func (c *serverConn) handle(f frame, rs *reqState) {
 	case OpDeallocate:
 		c.handleDeallocate(f)
 	case OpSubscribe:
-		c.sendErrorFinal(f.stream, CodeUnsupport, "0A000", "SUBSCRIBE is not implemented in LIDBP/1",
+		c.sendErrorFinal(f.stream, CodeUnsupport, "0A000", "SUBSCRIBE is not implemented in this protocol version",
 			"reserved for change streaming; capability bit is not advertised", c.txStatus())
 	default:
 		c.sendErrorFinal(f.stream, CodeProtocol, "08P01",
@@ -280,9 +280,9 @@ func (c *serverConn) handleHello(f frame) {
 		return
 	}
 	if ver != ProtoVersion {
-		c.sendErrorFinal(f.stream, CodeProtocol, "0A000",
-			fmt.Sprintf("unsupported protocol version %d", ver),
-			fmt.Sprintf("server speaks %d", ProtoVersion), 'I')
+		c.sendErrorFinal(f.stream, CodeProtocol, "08P01",
+			fmt.Sprintf("unsupported protocol version %d (this server speaks v%d: SCRAM auth)", ver, ProtoVersion),
+			"v1 clients (0.28.0) used plaintext AUTH; upgrade the client", 'I')
 		c.close()
 		return
 	}

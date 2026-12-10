@@ -8,7 +8,7 @@
 const net = require('net');
 const crypto = require('crypto');
 
-const VERSION = 0x01;
+const VERSION = 0x02; // 0.29.0 起：帧头首字节 = 协议版本，v2 = SCRAM 认证
 const FLAG_COMPRESSED = 0x01;
 const FLAG_CHECKSUM = 0x02;
 const FLAG_MORE = 0x04;
@@ -133,7 +133,7 @@ class Conn {
 
   async _handshake(opts) {
     const e = new Enc();
-    e.u16(1).str(opts.clientName || 'lidbjs').u32(0); // 不声明压缩：这个客户端没实现 LZ
+    e.u16(VERSION).str(opts.clientName || 'lidbjs').u32(0); // 不声明压缩：这个客户端没实现 LZ
     this.sock.write(frame(OP.HELLO, 1, e.body()));
     const ready = await this._await(1);
     if (ready.op === OP.ERROR) throw ready.err;
@@ -144,7 +144,7 @@ class Conn {
     this.maxFrame = d.u32();
     this.maxInflight = d.u16();
     this.maxBatch = d.u32();
-    if (ver !== 1) throw new Error(`lidbp: 服务端协议版本 ${ver}`);
+    if (ver !== VERSION) throw new Error(`lidbp: 服务端协议版本 ${ver}，客户端说 ${VERSION}`);
 
     for (let i = 1; i <= this.maxInflight; i++) this.free.push(i);
 
@@ -169,7 +169,7 @@ class Conn {
     const clientKey = crypto.createHmac('sha256', salted).update('Client Key').digest();
     const storedKey = crypto.createHash('sha256').update(clientKey).digest();
     const authMsg = Buffer.from(
-      `LIDBP/1\x00${user}\x00${db}\x00${clientNonce}\x00${serverNonce}\x00${salt}\x00${iter}`, 'utf8');
+      `LIDBP/2\x00${user}\x00${db}\x00${clientNonce}\x00${serverNonce}\x00${salt}\x00${iter}`, 'utf8');
     const clientSig = crypto.createHmac('sha256', storedKey).update(authMsg).digest();
     const proof = Buffer.alloc(32);
     for (let i = 0; i < 32; i++) proof[i] = clientKey[i] ^ clientSig[i];

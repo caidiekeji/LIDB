@@ -1,4 +1,4 @@
-# LIDBP/1 —— LIDB 原生连接协议规范
+# LIDBP 协议规范（版本 2，0.29.0 起）
 
 版本：1（wire version = `0x01`）
 默认端口：**9719**（`-proto-addr`）
@@ -19,7 +19,7 @@
    - **行式结果**：`DataRow` 每行重复带列数与前缀长度，窄表勉强，宽表/大结果集开销显著。
 3. **Cassandra v5 与 MongoDB 的线协议证明了更好的形状**：帧 + `stream id`（请求可乱序并发、响应按 stream 回收）、服务端主动推送（保留负/特 定 stream）、`flagBits` 的前向兼容约定（未知必报错位 vs 可忽略位）、列式 `Rows` 元数据与数据分离。
 
-所以 LIDBP/1 = **PG 的能力面（SQL、事务、prepared）+ Cassandra 的帧形状（stream 多路复用）+ MongoDB 的兼容位纪律 + LIDB 自己的东西（批处理原子提交、服务端游标、带内取消、自研 LZ 压缩）**。
+所以 本协议（v2）= **PG 的能力面（SQL、事务、prepared）+ Cassandra 的帧形状（stream 多路复用）+ MongoDB 的兼容位纪律 + LIDB 自己的东西（批处理原子提交、服务端游标、带内取消、自研 LZ 压缩）**。
 
 **定位**（重要）：LIDBP 与 PG 端口**并存，不替代**。PG 端口负责「现有生态零改动接进来」；LIDBP 负责「LIDB 自己的客户端拿满性能与能力」。不追求协议级兼容，不模拟 `pg_catalog`。
 
@@ -176,7 +176,7 @@ str  server_nonce       64 位十六进制
 salted      = PBKDF2-HMAC-SHA256(password_utf8, salt_ascii, iterations, 32)
 client_key  = HMAC-SHA256(salted, "Client Key")
 stored_key  = SHA-256(client_key)
-auth_msg    = "LIDBP/1\x00" + user + "\x00" + db + "\x00" + client_nonce + "\x00"
+auth_msg    = "LIDBP/2\x00" + user + "\x00" + db + "\x00" + client_nonce + "\x00"
               + server_nonce + "\x00" + salt + "\x00" + decimal(iterations)
 client_sig  = HMAC-SHA256(stored_key, auth_msg)
 proof       = client_key XOR client_sig
@@ -412,7 +412,7 @@ HTTP 入口（`/v2/sql`）给每个会话套了一层 `PolicyStore`，行策略�
 
 ```bash
 lidb -addr 0.0.0.0:9712 \        # 网页控制台（浏览器用），不是数据库连接方式
-     -proto-addr 0.0.0.0:9719 \  # 唯一的数据库端口：LIDBP/1 + 用户名密码
+     -proto-addr 0.0.0.0:9719 \  # 唯一的数据库端口：LIDBP(v2) + 用户名密码
      -dir /data -web ./web
 ```
 

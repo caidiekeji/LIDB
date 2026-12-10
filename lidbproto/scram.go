@@ -80,7 +80,7 @@ func xorBytes(a, b []byte) []byte {
 // scramAuthMessage 把「用户 + 库 + 两个 nonce + salt + 迭代数」拼成被签名的消息。
 // 两侧必须逐字节一致，所以定死分隔符与数字格式（十进制，无前导零）。
 func scramAuthMessage(user, db, clientNonce, serverNonce, salt string, iter int) []byte {
-	return []byte("LIDBP/1\x00" + user + "\x00" + db + "\x00" + clientNonce + "\x00" +
+	return []byte("LIDBP/2\x00" + user + "\x00" + db + "\x00" + clientNonce + "\x00" +
 		serverNonce + "\x00" + salt + "\x00" + strconv.Itoa(iter))
 }
 

@@ -40,7 +40,7 @@ go run ./cmd/lidb -addr :9712 -dir data/lidb -web web
 go run ./cmd/lidb -addr :9712 -dir data/lidb -shards 4 -web web
 ```
 
-**数据库只开一个口：`-proto-addr`（LIDBP/1），一个地址 + 用户名 + 密码。** 与 PostgreSQL（5432）、
+**数据库只开一个口：`-proto-addr`（LIDBP，协议版本 2），一个地址 + 用户名 + 密码。** 与 PostgreSQL（5432）、
 MySQL（3306）同一个形状：TCP 线协议、连接内认证、不靠 HTTP 传 SQL。0.29.0 删掉了 `-pg-addr`
 （PG 线协议）与默认开启的 `POST /v2/sql`，同一件事不再有第二条路。
 
@@ -61,7 +61,7 @@ MySQL（3306）同一个形状：TCP 线协议、连接内认证、不靠 HTTP �
 | `-cluster-token` | 空 | 集群端点（投票/心跳/状态）的共享密钥，配了 `-peers` 就必须给 |
 | `-election-timeout` | `2s` | 多久没收到主的心跳就开始竞选 |
 | `-heartbeat-interval` | `300ms` | 主发心跳的间隔 |
-| `-proto-addr` | 空 | **唯一的数据库端口**，LIDBP/1 线协议（用户名 + 密码，SCRAM），空=不开 |
+| `-proto-addr` | 空 | **唯一的数据库端口**，LIDBP 线协议（v2）（用户名 + 密码，SCRAM），空=不开 |
 | `-sql` | 开 | 只给网页控制台的 SQL 台用（控制台内部接口，不是对外连接方式）；`-sql=false` 连它一起关 |
 | `-migrate` | — | 只做一件事：把旧名的系统表搬成 `__lidb_schema` 后退出（不监听端口） |
 | `-web` | `web` | 管理台静态目录，空字符串则只提供接口 |
@@ -190,7 +190,7 @@ LIDB 的数据库连接只有这一种形态：**TCP + 一个端口 + 用户名�
 与 PG、MySQL 同类。PG 线协议在 0.27.0 短暂存在过一版，0.29.0 已删除——一个库只留一种连法。
 它要解决的是 PG 协议的三个硬限制：一条连接一次只能一个查询在飞、取消要另开一条连接且没有回执、结果是行式的：
 
-| 能力 | LIDBP/1 | PG 线协议 |
+| 能力 | LIDBP(v2) | PG 线协议 |
 |---|---|---|
 | 一条连接并发多查询（`stream` 多路复用，响应可乱序） | 是 | 否（要开 N 条连接） |
 | 一次往返提交 N 行且原子 | `BATCH`（≤1000 行） | 只能拼多值 INSERT 文本 |
@@ -254,7 +254,7 @@ await c.batch('INSERT INTO t (id,v) VALUES ($1,$2)', [['a', 1], ['b', 2]])
 ## SQL：一个端口，用户名 + 密码
 
 SQL 执行器在 `internal/sqlcore`，跑在自研引擎之上：**表 = 文档表，列 = JSON 顶层字段，主键是 `id` 列**。
-程序连库只有一条路——`-proto-addr` 上的 **LIDBP/1**：TCP 线协议、一个端口、用户名 + 密码，
+程序连库只有一条路——`-proto-addr` 上的 **LIDBP**：TCP 线协议、一个端口、用户名 + 密码，
 和 PostgreSQL 的 5432、MySQL 的 3306 是同一个形状。`POST /v2/sql` 与 PG 线协议都不再是对外连接方式
 （前者只剩给网页控制台里的 SQL 台用）。
 
@@ -266,7 +266,7 @@ SQL 执行器在 `internal/sqlcore`，跑在自研引擎之上：**表 = 文档�
 lidbctl sql -key $KEY            # \dt 列表 · \d users 看结构 · \q 退出
 lidbctl sql -key $KEY -c "SELECT 1"
 
-# 任意语言：连 127.0.0.1:9719，说 LIDBP/1（Go 客户端见 clients/go，Node 见 clients/node）
+# 任意语言：连 127.0.0.1:9719，说 LIDBP（Go 客户端见 lidbproto/，Node 见 clients/node）
 ```
 
 ```go
@@ -626,8 +626,8 @@ tools/legacyfixture/      造一个更名前的库目录，用来验 `-migrate`
 
 `go.mod` 里没有任何 `require`：整个仓库只用 Go 标准库。**没有嵌入 SQLite，也没有嵌入 PostgreSQL / MySQL**
 ——`internal/sqlcore` 的 SQL 层（词法、语法树、执行器）是手写的，数据全部落在自研的 LSM 引擎上。
-连接方式有三种（HTTP 的 JSON+SQL、PG 线协议、自研 LIDBP/1），都是自己实现的：自研协议是主线，
-PG 网关只是为了让现有生态零改动接进来——它不是「兼容 PostgreSQL」的意思，数据与执行器全在自己这套里。
+连接方式只有一种（自研 LIDBP，协议版本 2），客户端自己实现——从引擎到执行器到协议全在自己这套里，
+不包别人的数据库，也不假装兼容别人的协议（PG 网关在 0.29.0 已删除，理由见 ADR-062）。
 
 第一版那套 `modernc.org/sqlite` 包装（`/v1` 接口、行级 CDC、备份）已在 0.10.0 里删除：
 它只是对照用的旧实现，留着会让人误以为这个项目在包别人的数据库。

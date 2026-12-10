@@ -22,7 +22,11 @@ import (
 )
 
 // ProtoVersion 是当前线协议版本。破坏性变更才 +1。
-const ProtoVersion = 1
+//
+// v2（0.29.0）：认证从明文 AUTH 换成 SCRAM（AUTH → AUTH_CHALLENGE → AUTH_PROOF），
+// 帧头首字节因此从 0x01 变成 0x02——老客户端连上来会在第一帧就被明确拒掉，
+// 而不是收到一句含糊的「malformed AUTH」。
+const ProtoVersion = 2
 
 // 帧头常量。
 const (
