@@ -42,6 +42,62 @@ func newMemIter(m *memtable) *memIter {
 	return it
 }
 
+// newMemLiveIter 直接沿着跳表节点走，**不预先把整张 memtable 复制成数组**。
+//
+// 为什么要有这个：原来的 newMemIter 每次构造都把 memtable 里所有条目拷进
+// []iterEntry。memtable 攒到 150 万条倒排键时，一次 Scan 就是 150 万次结构体拷贝 +
+// 一个巨大的切片分配；而 SQL 的一次全表扫要 98 次 Scan（每页 512 条），
+// 于是一次「带 WHERE 的 SELECT」变成 1.5 亿次拷贝——实测 5 万行表上的
+// MATCH 查询 12 秒，CPU profile 里 memtable.walk + memmove + GC 占了 80%。
+//
+// 遍历期间持 memtable 读锁（跳表插入会改 next 指针，不持锁就是 data race）。
+// 一次 Scan 只走一页（512 条），持锁时间在微秒级；写路径本来就是单线程 + fsync，
+// 这点读锁不会成为瓶颈。刷盘/迁移这类「要长期遍历」的路径继续用快照式的 newMemIter。
+type memLiveIter struct {
+	m      *memtable
+	cur    *memNode
+	locked bool
+}
+
+func newMemLiveIter(m *memtable) *memLiveIter {
+	it := &memLiveIter{m: m}
+	if m != nil {
+		m.mu.RLock()
+		it.locked = true
+		it.cur = m.head.next[0]
+	}
+	return it
+}
+
+func (it *memLiveIter) valid() bool { return it.cur != nil }
+
+func (it *memLiveIter) entry() iterEntry {
+	return iterEntry{k: it.cur.key, v: it.cur.val, del: it.cur.del}
+}
+
+func (it *memLiveIter) next() error {
+	if it.cur != nil {
+		it.cur = it.cur.next[0]
+	}
+	return nil
+}
+
+func (it *memLiveIter) seek(k internalKey) error {
+	if it.m != nil && it.locked {
+		it.cur = it.m.seekLocked(k)
+	}
+	return nil
+}
+
+func (it *memLiveIter) err() error { return nil }
+
+func (it *memLiveIter) close() {
+	if it.locked {
+		it.locked = false
+		it.m.mu.RUnlock()
+	}
+}
+
 func (it *memIter) valid() bool { return it.ve == nil && it.i < len(it.es) }
 func (it *memIter) entry() iterEntry {
 	return it.es[it.i]

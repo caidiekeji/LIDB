@@ -163,10 +163,10 @@ func (s *Snapshot) ScanBudget(start, end string, limit, maxBytes int) ([]KV, err
 
 	its := make([]iterator, 0, 4+len(levels))
 	if mem != nil {
-		its = append(its, newMemIter(mem))
+		its = append(its, newMemLiveIter(mem))
 	}
 	if imm != nil {
-		its = append(its, newMemIter(imm))
+		its = append(its, newMemLiveIter(imm))
 	}
 	for _, lvl := range levels {
 		for _, r := range lvl {
@@ -246,10 +246,10 @@ func (s *Snapshot) Changes(since uint64, after string, limit int) ([]Change, err
 
 	its := make([]iterator, 0, 4+len(levels))
 	if mem != nil {
-		its = append(its, newMemIter(mem))
+		its = append(its, newMemLiveIter(mem))
 	}
 	if imm != nil {
-		its = append(its, newMemIter(imm))
+		its = append(its, newMemLiveIter(imm))
 	}
 	for _, lvl := range levels {
 		for _, r := range lvl {

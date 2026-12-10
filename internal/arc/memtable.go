@@ -101,6 +101,18 @@ func (m *memtable) walk(fn func(k internalKey, val []byte, del bool) bool) {
 	}
 }
 
+// seekLocked 返回第一个 key >= target 的节点。调用方必须已持有 m.mu 的读锁：
+// 同一个 RWMutex 上再 RLock 一次，在有写者排队时会自锁死。
+func (m *memtable) seekLocked(target internalKey) *memNode {
+	x := m.head
+	for lvl := skipMaxHeight - 1; lvl >= 0; lvl-- {
+		for x.next[lvl] != nil && cmpKey(x.next[lvl].key, target) < 0 {
+			x = x.next[lvl]
+		}
+	}
+	return x.next[0]
+}
+
 func (m *memtable) size() int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

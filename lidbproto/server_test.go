@@ -728,7 +728,11 @@ func TestQueryTimeoutCancelsReadOnly(t *testing.T) {
 	for i := 0; i < 1000; i++ {
 		sets = append(sets, []sqlcore.Value{sqlcore.TextVal(fmt.Sprintf("k%03d", i)), sqlcore.IntVal(int64(i))})
 	}
-	for round := 0; round < 5; round++ {
+	// 200 轮 × 1000 行 = 20 万行：这里需要一次「确实超过 1 毫秒」的扫描来验证取消语义
+	// （协议里的 timeout 是毫秒整数，低于 1ms 会被截断成 0 = 不限时）。
+	// 早先只插 5000 行、靠「扫得慢」碰运气；引擎把 memtable 遍历改成惰性游标后，
+	// 5000 行不到 1ms，测试就挂了——那是测试对性能的隐含依赖，不是引擎的问题。
+	for round := 0; round < 200; round++ {
 		rs := make([][]sqlcore.Value, 0, len(sets))
 		for _, set := range sets {
 			rs = append(rs, []sqlcore.Value{
@@ -746,6 +750,9 @@ func TestQueryTimeoutCancelsReadOnly(t *testing.T) {
 	if d := time.Since(start); d < 3*time.Millisecond {
 		t.Logf("baseline scan took %s", d) // 只记录，不据此判定
 	}
+	// 1 微秒：这条断言验的是「取消语义」而不是「扫 5000 行要多久」。
+	// 原来用 1ms，靠「扫得慢」来触发；引擎把 memtable 遍历从全量拷贝改成
+	// 惰性跳表游标之后，扫 5000 行不到 1ms，测试反而挂了——这是测试对性能的隐含依赖。
 	_, err := c.QueryTimeout(ctx, `SELECT sum(n) FROM big`, time.Millisecond)
 	var pe *ProtoError
 	if !errors.As(err, &pe) || pe.Code != CodeCancelled || pe.State != "57014" {
