@@ -328,8 +328,13 @@ func (s *Session) ftsIDs(table, col, query string) ([]string, error) {
 	var hit map[string]bool
 	for _, tok := range terms {
 		prefix := prefixBase + tok + ftsSep
+		// 直接从区间起点 seek：倒排键是「前缀+词+分隔符+docid」，所有以 prefix 开头的键
+		// 都大于 prefix 本身，所以 cursor=prefix 时第一页就落在该词的第一条记录上。
+		// 早先 cursor 从 "" 开始，每次查询都要把整张倒排表（5 万行 × 每行若干词，
+		// 实测 20 万条）从头扫一遍：一个查不到的词也要 138ms，命中 1.3 万条要 528ms。
+		upper := prefix + "\U0010FFFF" // 区间上界：越过它说明该词的记录已经结束
 		ids := map[string]bool{}
-		cursor := ""
+		cursor := prefix
 		for {
 			rows, more, err := s.db.store.ScanPage(ftsIndexTable, cursor, pageSize)
 			if err != nil {
@@ -339,12 +344,11 @@ func (s *Session) ftsIDs(table, col, query string) ([]string, error) {
 				return nil, err
 			}
 			for _, r := range rows {
+				if r.ID > upper {
+					more = false
+					break
+				}
 				if !strings.HasPrefix(r.ID, prefix) {
-					// 索引按 id 升序，越过前缀区间就没必要继续了。
-					if r.ID > prefix && !strings.HasPrefix(r.ID, prefixBase) {
-						more = false
-						break
-					}
 					continue
 				}
 				ids[strings.TrimPrefix(r.ID, prefix)] = true
@@ -352,11 +356,7 @@ func (s *Session) ftsIDs(table, col, query string) ([]string, error) {
 			if !more || len(rows) == 0 {
 				break
 			}
-			last := rows[len(rows)-1].ID
-			if last > prefix+"\U0010FFFF" {
-				break
-			}
-			cursor = last
+			cursor = rows[len(rows)-1].ID
 			if len(ids) > ftsMaxHits {
 				return nil, fmt.Errorf("sql: MATCH term %q hits more than %d documents; add another condition or a longer query", tok, ftsMaxHits)
 			}
