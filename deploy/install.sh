@@ -122,11 +122,32 @@ EOF
   systemctl restart lidb
 else
   SERVICE_MODE=nohup
-  # 容器/无 systemd 环境：pidfile + 日志，方便 smoke 与排障
-  if [ -f "$PREFIX/lidb.pid" ] && kill -0 "$(cat "$PREFIX/lidb.pid")" 2>/dev/null; then
-    kill "$(cat "$PREFIX/lidb.pid")" || true
-    sleep 1
+  # 容器/无 systemd 环境：pidfile + 日志，方便 smoke 与排障。
+  #
+  # 停旧进程不能只看 pidfile：root 启动时 $$ 记的是 nohup/su 的 pid，
+  # 真正的 lidb 是它的子进程；杀掉父进程后子进程还在监听端口，
+  # 新进程 bind 失败（"address already in use"）而脚本只在最后报「未就绪」——
+  # 表现就是「重装一次服务就起不来了」。所以再按「命令行里带 -dir <DATA>」补一刀，
+  # 并等旧进程真的消失。
+  if [ -f "$PREFIX/lidb.pid" ]; then
+    OLD=$(cat "$PREFIX/lidb.pid" 2>/dev/null || true)
+    [ -n "${OLD:-}" ] && kill "$OLD" 2>/dev/null || true
   fi
+  for d in /proc/[0-9]*; do
+    [ -r "$d/cmdline" ] || continue
+    if tr '\0' ' ' < "$d/cmdline" 2>/dev/null | grep -q -- "-dir $DATA"; then
+      kill "$(basename "$d")" 2>/dev/null || true
+    fi
+  done
+  for _ in $(seq 1 50); do
+    ALIVE=0
+    for d in /proc/[0-9]*; do
+      [ -r "$d/cmdline" ] || continue
+      tr '\0' ' ' < "$d/cmdline" 2>/dev/null | grep -q -- "-dir $DATA" && ALIVE=1
+    done
+    [ "$ALIVE" = "0" ] && break
+    sleep 0.2
+  done
   [ "$(id -u)" = "0" ] && chown -R "$USER_NAME":"$USER_NAME" "$PREFIX/logs" "$DATA"
   CMD=$(printf '%q ' "$PREFIX/bin/lidb" "${ARGS[@]}")
   if [ "$(id -u)" = "0" ]; then
