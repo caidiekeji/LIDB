@@ -165,3 +165,26 @@ func TestForeignKeyScopedToDatabase(t *testing.T) {
 		t.Fatalf("qualified REFERENCES did not enforce the parent row")
 	}
 }
+
+// Node 后端启动时准备表结构的必备语法（0.26.2）：
+// CREATE TABLE IF NOT EXISTS 必须幂等——服务重启、多副本同时启动都不该炸。
+func TestCreateIfNotExists(t *testing.T) {
+	db := New(newMemStore())
+	s := db.Session()
+	mustExec(t, s, `CREATE DATABASE IF NOT EXISTS app`)
+
+	mustExec(t, s, `CREATE TABLE IF NOT EXISTS app.items (id TEXT PRIMARY KEY, title TEXT)`)
+	// 第二次执行：静默成功，且不覆盖已有结构
+	mustExec(t, s, `CREATE TABLE IF NOT EXISTS app.items (id TEXT PRIMARY KEY, title TEXT)`)
+	mustExec(t, s, `INSERT INTO app.items (id, title) VALUES ('a', 'hi')`)
+	checkRows(t, mustExec(t, s, `SELECT title FROM app.items`), "hi")
+
+	// 不带 IF NOT EXISTS 时仍然按老规矩报重复
+	if _, err := s.Exec(`CREATE TABLE app.items (id TEXT PRIMARY KEY)`, nil); err == nil {
+		t.Fatalf("plain CREATE TABLE should fail on existing table")
+	}
+
+	mustExec(t, s, `CREATE INDEX IF NOT EXISTS idx_items_title ON app.items (title)`)
+	mustExec(t, s, `CREATE INDEX IF NOT EXISTS idx_items_title ON app.items (title)`)
+	checkRows(t, mustExec(t, s, `SELECT id FROM app.items WHERE title = 'hi'`), "a")
+}

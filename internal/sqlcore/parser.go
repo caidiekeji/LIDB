@@ -536,6 +536,17 @@ func (p *Parser) parseCreate() (Stmt, error) {
 	if err := p.expectKw("table"); err != nil {
 		return nil, fmt.Errorf("%w", err)
 	}
+	// CREATE TABLE IF NOT EXISTS：Node 后端启动时准备表结构必备（MySQL/PG 都有）
+	ifNotExists := false
+	if p.acceptKw("if") {
+		if err := p.expectKw("not"); err != nil {
+			return nil, err
+		}
+		if err := p.expectKw("exists"); err != nil {
+			return nil, err
+		}
+		ifNotExists = true
+	}
 	name, err := p.tableRef()
 	if err != nil {
 		return nil, err
@@ -543,7 +554,7 @@ func (p *Parser) parseCreate() (Stmt, error) {
 	if err := p.expectPunct("("); err != nil {
 		return nil, err
 	}
-	st := &CreateTableStmt{Name: name}
+	st := &CreateTableStmt{Name: name, IfNotExists: ifNotExists}
 	for {
 		// 表级约束：FOREIGN KEY (a, b) REFERENCES t(x, y) [ON DELETE ...]
 		// 也接受 CONSTRAINT name FOREIGN KEY ...
@@ -829,18 +840,28 @@ func (p *Parser) parseType() (string, error) {
 }
 
 func (p *Parser) parseCreateIndex() (Stmt, error) {
+	ifNotExists := false
+	if p.acceptKw("if") {
+		if err := p.expectKw("not"); err != nil {
+			return nil, err
+		}
+		if err := p.expectKw("exists"); err != nil {
+			return nil, err
+		}
+		ifNotExists = true
+	}
 	name, err := p.ident()
 	if err != nil {
 		return nil, err
 	}
 	if p.acceptKw("on") {
-		return p.parseCreateIndexBody(name)
+		return p.parseCreateIndexBody(name, ifNotExists)
 	}
 	// 兼容 CREATE INDEX ON t (c) 省略索引名
-	return p.parseCreateIndexBody("")
+	return p.parseCreateIndexBody("", ifNotExists)
 }
 
-func (p *Parser) parseCreateIndexBody(name string) (Stmt, error) {
+func (p *Parser) parseCreateIndexBody(name string, ifNotExists bool) (Stmt, error) {
 	table, err := p.tableRef()
 	if err != nil {
 		return nil, err
@@ -848,7 +869,7 @@ func (p *Parser) parseCreateIndexBody(name string) (Stmt, error) {
 	if err := p.expectPunct("("); err != nil {
 		return nil, err
 	}
-	st := &CreateIndexStmt{Name: name, Table: table}
+	st := &CreateIndexStmt{Name: name, Table: table, IfNotExists: ifNotExists}
 	for {
 		col, err := p.ident()
 		if err != nil {

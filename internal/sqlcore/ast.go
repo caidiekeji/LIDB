@@ -7,6 +7,7 @@ type (
 
 	CreateTableStmt struct {
 		Name    string
+		IfNotExists bool          // CREATE TABLE IF NOT EXISTS：表在就静默成功，不报错也不改结构
 		IfNotEx map[string]ColDef // 按列名索引，保持声明顺序用 Cols
 		Cols    []ColDef
 		Primary string
@@ -17,9 +18,10 @@ type (
 		IfExists bool
 	}
 	CreateIndexStmt struct {
-		Name   string
-		Table  string
-		Cols   []string
+		Name        string
+		Table       string
+		IfNotExists bool // CREATE INDEX IF NOT EXISTS：索引已在就静默成功
+		Cols        []string
 		Unique bool // CREATE UNIQUE INDEX：写入时强制唯一
 	}
 	InsertStmt struct {

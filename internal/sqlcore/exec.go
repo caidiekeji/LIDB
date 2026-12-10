@@ -419,6 +419,10 @@ func (s *Session) createTable(x *CreateTableStmt) (*Result, error) {
 	}
 	_, err := s.db.store.Get(catalogTable, x.Name)
 	if err == nil {
+		if x.IfNotExists {
+			// 幂等：结构一点不动，只回一个空结果，方便服务启动时反复执行
+			return &Result{Tag: "CREATE TABLE"}, nil
+		}
 		return nil, fmt.Errorf("sql: table %q already exists", x.Name)
 	}
 	if err != ErrNotFound {
