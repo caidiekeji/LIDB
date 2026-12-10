@@ -328,15 +328,14 @@ func (s *Session) ftsIDs(table, col, query string) ([]string, error) {
 	var hit map[string]bool
 	for _, tok := range terms {
 		prefix := prefixBase + tok + ftsSep
-		// 直接从区间起点 seek：倒排键是「前缀+词+分隔符+docid」，所有以 prefix 开头的键
-		// 都大于 prefix 本身，所以 cursor=prefix 时第一页就落在该词的第一条记录上。
-		// 早先 cursor 从 "" 开始，每次查询都要把整张倒排表（5 万行 × 每行若干词，
-		// 实测 20 万条）从头扫一遍：一个查不到的词也要 138ms，命中 1.3 万条要 528ms。
+		// 按前缀区间取页（引擎的 ListPage 有 idPrefix 参数，直接从区间起点 seek）。
+		// 早先一律用 ScanPage 从表头扫、再逐条 HasPrefix 过滤：20 万条倒排记录每次全过一遍，
+		// 一个查不到的词也要 138ms，命中 1.3 万条要 528ms。前缀区间只有该词自己的记录。
 		upper := prefix + "\U0010FFFF" // 区间上界：越过它说明该词的记录已经结束
 		ids := map[string]bool{}
-		cursor := prefix
+		cursor := ""
 		for {
-			rows, more, err := s.db.store.ScanPage(ftsIndexTable, cursor, pageSize)
+			rows, more, err := s.ftsIndexPage(prefix, cursor)
 			if err != nil {
 				if errors.Is(err, ErrNotFound) {
 					break
@@ -380,6 +379,21 @@ func (s *Session) ftsIDs(table, col, query string) ([]string, error) {
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// ftsIndexPage 取倒排表里「主键以 prefix 开头」的一页；after 是上一页最后一行的完整
+// 主键（空串表示从区间起点开始）。
+//
+// 有前缀扫描能力的 store（引擎）走 ListPage 的 idPrefix，直接 seek 到该词的区间；
+// 没有的（测试用的内存实现）退回全表翻页，由调用方按 HasPrefix 过滤——慢但结果一样。
+func (s *Session) ftsIndexPage(prefix, after string) ([]Row, bool, error) {
+	type prefixPager interface {
+		ScanPagePrefix(table, prefix, after string, limit int) ([]Row, bool, error)
+	}
+	if p, ok := s.db.store.(prefixPager); ok {
+		return p.ScanPagePrefix(ftsIndexTable, prefix, after, pageSize)
+	}
+	return s.db.store.ScanPage(ftsIndexTable, after, pageSize)
 }
 
 // matchCols 收集一个 WHERE 里出现的 MATCH 列；同一列出现多次只取第一个。
