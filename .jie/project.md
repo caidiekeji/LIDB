@@ -10,3 +10,4 @@
 - 静态资源纪律（0.25.2）：托管层给所有静态文件 `Cache-Control: no-store`，所以**图标不要用外部 sprite**（每个动态插入的节点都会重新取文件，表现为「图标后到才显现」）——sprite 内联进 index.html，引用写 `#i-x`；改任何静态文件都必须 bump `index.html` 里的 `?v=`，否则浏览器拿旧缓存。
 - 库层纪律（0.26.0）：库是**表名前缀**不是目录，`shop.orders` 就是存储里的表名；默认库 main 不加前缀（老表零迁移）；库名与表名都不允许带点（点是库表分隔符），校验在 sqlcore.checkQualifiedName；DROP DATABASE 与 DROP TABLE 同级要 `X-LIDB-Danger: 库名`；库清单存系统表 `__lidb_databases`（空库靠它才可见），它和 `__lidb_schema` 一样不出现在 SHOW TABLES 里。
 - 前端库层纪律（0.26.0）：workbench.js 里 `tab.table` 一律是全名（`fullOf(db,t)`），默认库裸名；新增涉及表名的代码不要再从 `S.tables` 取裸名，用 `S.tabTables[S.cur]` + `fullOf`；当前库存 `lidb_curdb`。
+- 运维纪律（隧道）：公网地址写 `/home/user/lidb-run/public.url`，由 `tunnel-daemon.sh` 维护（cloudflared 优先，429 时退 serveo）；**quick tunnel / serveo 的域名都与进程绑定，云主机重启即失效**，任何「页面打不开」先看 `uptime` 与 `ps`，再判断是隧道没了还是库挂了，不要从数据库查起。健康判据必须看 HTTP 状态码，`curl -s -o /dev/null` 会把 502 当成成功。
