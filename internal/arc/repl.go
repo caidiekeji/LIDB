@@ -71,6 +71,15 @@ func (d *DB) WALSince(after uint64, limit int) ([]ReplRecord, error) {
 		}
 		out = append(out, recs...)
 	}
+	// 只给到「水位已推进」的边界。write 里是 w.append 之后才 Store 水位，
+	// 这两个操作之间扫 WAL 能读到 ts=X，而 SubmittedTs() 还是 X-1：从库把 X
+	// apply 掉之后，下一次请求 after=X 就会因 after>head 被判成「从库领先主库」
+	// 直接踢掉（线上 5 万条压测里真实发生过）。水位单调递增，读到旧值最多让
+	// 本次少返回一条，下一轮轮询补上——绝不能反过来（先报后写）。
+	if s := d.SubmittedTs(); len(out) > 0 && out[len(out)-1].Ts > s {
+		n := sort.Search(len(out), func(i int) bool { return out[i].Ts > s })
+		out = out[:n]
+	}
 	return out, nil
 }
 
