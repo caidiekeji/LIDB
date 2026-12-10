@@ -1893,7 +1893,44 @@ func (p *Parser) parseUnary() (Expr, error) {
 		}
 		return &UnaryExpr{Op: "-", X: x}, nil
 	}
-	return p.parsePrimary()
+	x, err := p.parsePrimary()
+	if err != nil {
+		return nil, err
+	}
+	return p.parseCasts(x)
+}
+
+// parseCasts 吃掉跟在表达式后面的 ::type [ (n[,m]) ]，可连写（a::int::text）。
+// 优先级按 PG：比算术、比较都高，所以挂在 parsePrimary 之上、parseMul 之下。
+func (p *Parser) parseCasts(x Expr) (Expr, error) {
+	for p.acceptPunct("::") {
+		name, err := p.ident()
+		if err != nil {
+			return nil, err
+		}
+		// pg_catalog.text 这种带模式限定的，取最后一段
+		for p.acceptPunct(".") {
+			last, err := p.ident()
+			if err != nil {
+				return nil, err
+			}
+			name = last
+		}
+		// 类型修饰 varchar(20) / decimal(10,2)：只用于 DDL 语义，cast 时忽略位数
+		if p.acceptPunct("(") {
+			for {
+				if p.peek().Kind == TokEOF {
+					return nil, p.errf("unterminated type modifier for %q", name)
+				}
+				if p.acceptPunct(")") {
+					break
+				}
+				p.i++
+			}
+		}
+		x = &CastExpr{X: x, Type: strings.ToLower(name)}
+	}
+	return x, nil
 }
 
 func (p *Parser) parsePrimary() (Expr, error) {

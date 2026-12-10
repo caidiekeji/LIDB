@@ -178,7 +178,49 @@ go run ./tools/loadgen -url http://127.0.0.1:9712 -token $KEY -n 3000 -dim 64 -q
 `forbidden`(403) / `not_implemented`(501) / `internal`(500)。
 删除不存在的记录或向量返回 404，不做静默成功。
 
-## SQL 接口（自家通道，不模仿 PG/MySQL）
+## PostgreSQL 线协议（0.27.0 起）
+
+除了 HTTP，还能用 PG 的客户端直接连：`psql`、DBeaver、DataGrip、psycopg2、node-postgres、GORM 的 postgres 驱动都行。
+这是真的 wire protocol（v3，含 extended query），不是把 HTTP 包一层假协议。
+
+```bash
+# 多开一个端口即可，HTTP 端口行为一点不变
+./lidb -addr :9712 -pg-addr :9718 -dir data/lidb -web web
+
+psql "host=127.0.0.1 port=9718 user=admin password=$ADMIN_PW dbname=main"
+# \l / \dt / \d 背后的 pg_database、pg_class、pg_attribute 查询在协议层直接合成结果，
+# 所以元命令有内容可显示（psql 本身未在本机打包环境里跑过，见 .jie/changelog.md 的验收说明）
+```
+
+```python
+import psycopg2
+conn = psycopg2.connect(host="127.0.0.1", port=9718, user="admin",
+                        password=PW, dbname="main")
+cur = conn.cursor()
+cur.execute("INSERT INTO users (id,name,age) VALUES (%s,%s,%s)", ("u1","alice",30))
+cur.execute("SELECT id, name FROM users WHERE age > %s", (18,))
+print(cur.fetchall())   # [(u1, alice)]  id 是 int，decimal 是 Decimal，bool 是 bool
+```
+
+```js
+// node-postgres：连接串和连 PG 一模一样
+import pg from 'pg'
+const client = new pg.Client({ host:'127.0.0.1', port:9718, user:'admin',
+                               password:PW, database:'main' })
+await client.connect()
+const { rows } = await client.query('SELECT id, name FROM users WHERE age > $1', [18])
+```
+
+约定与边界：
+
+- **认证就是 LIDB 的账户**（`admin` 或 `lidbctl user add` 建的账户），不另存一套密码；`scope=read` 的账户写语句会被拒（SQLSTATE `42501`）。
+- **`dbname` 就是库名**：连 `dbname=webdb` 就落在 webdb 库，和 HTTP 的 `db` 字段是同一个东西；`dbname` 省略或写 `postgres` 时用默认库 `main`。
+- **参数化是走 Bind 的真参数**，不是客户端拼字符串；`$1`、`::int`、`::text` 这类写法都能用。
+- **事务**：`BEGIN` / `COMMIT` / `ROLLBACK` 与 HTTP 的 `session` 事务是同一套实现，出错后同 PG 一样进入 aborted 状态，直到回滚。
+- 类型映射：`INT`→int4/`BIGINT` 超范围时→int8、`DECIMAL`→numeric（客户端拿字符串或 Decimal，不丢精度）、`BOOL`→bool、`TEXT`→text。
+- **不支持**（会明确报错，不会假装成功）：`COPY`、`LISTEN/NOTIFY`、游标、二进制格式参数、`INSERT ... RETURNING`；TLS 也没做——别把 9718 直接暴露到公网，要暴露就在前面放 TLS 终结/跳板。
+
+## SQL 接口（HTTP 自家通道）
 
 SQL 执行器在 `internal/sqlcore`，跑在自研引擎之上：**表 = 文档表，列 = JSON 顶层字段，主键是 `id` 列**。
 对外只有一种连接方式——HTTP 上的 `POST /v2/sql`，鉴权就是数据面那同一把 API Key：

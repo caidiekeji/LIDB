@@ -221,6 +221,12 @@ type (
 		Op string // "-" 或 "NOT"
 		X  Expr
 	}
+	// CastExpr 是 PG 的 x::type 写法。类型名保留原文，求值时再映射成内部类型，
+	// 这样 DESCRIBE/EXPLAIN 能原样回显用户写的类型。
+	CastExpr struct {
+		X    Expr
+		Type string
+	}
 	BinaryExpr struct {
 		Op   string // = <> < <= > >= + - * / % AND OR LIKE
 		L, R Expr
@@ -300,6 +306,7 @@ func (*LitExpr) expr()      {}
 func (*ParamExpr) expr()    {}
 func (*ColExpr) expr()      {}
 func (*UnaryExpr) expr()    {}
+func (*CastExpr) expr()     {}
 func (*BinaryExpr) expr()   {}
 func (*InExpr) expr()       {}
 func (*BetweenExpr) expr()  {}

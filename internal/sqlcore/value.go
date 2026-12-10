@@ -490,3 +490,28 @@ func InferText(s string) Value {
 	}
 	return TextVal(s)
 }
+
+// castTypeOf 把 PG 的类型名映射成 LIDB 的内部列类型，供 x::type 使用。
+// 没列出来的类型一律当文本：LIDB 没有 uuid/inet/interval 这些独立类型，
+// 按文本处理既不丢信息，也不会让 $1::uuid 这种常见写法直接报错。
+func castTypeOf(t string) string {
+	switch t {
+	case "int", "int2", "int4", "int8", "integer", "bigint", "smallint",
+		"serial", "bigserial", "smallserial":
+		return "int"
+	case "float", "float4", "float8", "real", "double", "double precision":
+		return "float"
+	case "bool", "boolean":
+		return "bool"
+	case "decimal", "numeric", "money":
+		return "decimal"
+	case "date":
+		return "date"
+	case "timestamp", "timestamptz", "datetime", "time":
+		return "timestamp"
+	case "json", "jsonb":
+		return "json"
+	default:
+		return "text"
+	}
+}

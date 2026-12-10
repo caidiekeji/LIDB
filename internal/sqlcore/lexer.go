@@ -141,6 +141,10 @@ func Lex(src string) ([]Token, error) {
 				out = append(out, Token{Kind: TokOp, Text: two, Pos: i})
 				i += 2
 				continue
+			case "::": // PG 的类型转换 $1::text / 1::int / 'a'::varchar(3)
+				out = append(out, Token{Kind: TokPunct, Text: "::", Pos: i})
+				i += 2
+				continue
 			}
 			switch c {
 			case '=', '<', '>', '+', '-', '*', '/', '%':

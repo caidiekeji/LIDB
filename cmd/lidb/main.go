@@ -25,6 +25,7 @@ import (
 	"github.com/caidiekeji/LIDB/internal/arc"
 	"github.com/caidiekeji/LIDB/internal/cluster"
 	"github.com/caidiekeji/LIDB/internal/engine"
+	"github.com/caidiekeji/LIDB/internal/pgwire"
 	"github.com/caidiekeji/LIDB/internal/repl"
 	"github.com/caidiekeji/LIDB/internal/shard"
 	"github.com/caidiekeji/LIDB/internal/witness"
@@ -86,6 +87,9 @@ func main() {
 	electionTO := flag.Duration("election-timeout", 2*time.Second, "leader heartbeat timeout before starting an election")
 	heartbeatIv := flag.Duration("heartbeat-interval", 300*time.Millisecond, "leader heartbeat interval")
 	sqlOn := flag.Bool("sql", envBool("LIDB_SQL", true), "serve POST /v2/sql on the main port (default on)")
+	// PostgreSQL v3 线协议监听地址。空=关闭。故意用独立端口而不是在主端口嗅探：
+	// 嗅探会给每个连接加一个「等客户端先说话」的窗口，也会让 HTTP 行为对不明客户端不确定。
+	pgAddr := flag.String("pg-addr", envOr("PG_ADDR", ""), "PostgreSQL v3 wire protocol listen address (empty = off)")
 	migrate := flag.Bool("migrate", false, "rewrite the pre-rename schema table and exit (old data dir, no server)")
 	resetAdmin := flag.Bool("reset-admin", false, "offline: create/reset the admin account with a random password and exit (no server, use when the admin credentials are lost)")
 	passwdUser := flag.String("passwd", "", "offline: set the password of this account (reads the new password from stdin or LIDB_PASSWORD) and exit")
@@ -581,6 +585,33 @@ If you accept the data loss and only want automatic leader election, restart wit
 	}
 	if sqlDB != nil {
 		app = app.WithSQL(sqlDB) // POST /v2/sql：不装驱动也能跑 SQL 的自家通道
+	}
+	// PG 线协议：让 psql / DBeaver / psycopg2 / node-postgres 直接连。
+	// 认证复用现有账户表，scope 决定读写，不新增第二套凭据。
+	if sqlDB != nil && *pgAddr != "" {
+		verifier, ok := store.(interface {
+			VerifyUser(string, string) (engine.Session, bool)
+		})
+		if !ok {
+			log.Fatalf("-pg-addr: 当前存储不支持账户校验")
+		}
+		pgLn, err := net.Listen("tcp", *pgAddr)
+		if err != nil {
+			log.Fatalf("-pg-addr listen %s: %v", *pgAddr, err)
+		}
+		pgw := &pgwire.Server{DB: sqlDB, Auth: func(u, p string) (string, bool) {
+			sess, ok := verifier.VerifyUser(u, p)
+			if !ok {
+				return "", false
+			}
+			return sess.Scope, true
+		}}
+		go func() {
+			log.Printf("postgres wire protocol on %s (psql / DBeaver / psycopg2)", *pgAddr)
+			if err := pgw.Serve(pgLn); err != nil {
+				log.Printf("pgwire: %v", err)
+			}
+		}()
 	}
 	if *auditAnchor != "" {
 		if setter, ok := store.(interface{ SetAuditAnchor(string) }); ok {

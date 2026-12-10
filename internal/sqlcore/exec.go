@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -84,6 +85,14 @@ type ColStat struct {
 // id 永远是可用列：它既可以由 CREATE TABLE 显式声明，也可以是隐式主键。
 func (s *Schema) colType(name string) (string, bool) {
 	if strings.EqualFold(name, "id") {
+		// id 既是隐式主键列，也可能被显式声明成 INT 之类。显式声明过就用声明的类型：
+		// 以前这里无条件回 text，导致 INT 主键写入时被 Coerce 成字符串，
+		// psycopg2 / node-postgres 这类真驱动拿到的 id 就永远是字符串。
+		for _, c := range s.Columns {
+			if strings.EqualFold(c.Name, name) {
+				return c.Type, true
+			}
+		}
 		return "text", true
 	}
 	for _, c := range s.Columns {
@@ -745,7 +754,13 @@ func (s *Session) buildRow(sc *Schema, vals map[string]Value) (string, json.RawM
 		return "", nil, err
 	}
 	id := pk.Text()
-	obj["id"] = TextVal(id).JSON() // id 恒等冗余一列，便于按主键取回
+	// 主键列本身不叫 id 时，冗余补一列便于按主键取回；主键列就叫 id 时保留它的真实
+	// 类型（int 别退化成字符串），否则 SELECT id 出来的值客户端按字符串处理，
+	// 真驱动（psycopg2 之类）拿到的就不是 int。fk.go / join.go / window.go 里同样
+	// 是「缺失才注入」，这里以前漏了这个判断。
+	if _, ok := obj["id"]; !ok {
+		obj["id"] = TextVal(id).JSON()
+	}
 	doc, err := json.Marshal(obj)
 	if err != nil {
 		return "", nil, err
@@ -1546,21 +1561,39 @@ func (sc *Schema) typedVals(doc json.RawMessage) map[string]Value {
 	return vals
 }
 
-// coerceVals 就地按列类型还原值（目前只有 decimal 需要）。
+// coerceVals 就地按列类型还原值：decimal 以定点串落盘，读回必须还原成 KDec；
+// int 列历史上有过按文本落盘的数据（id 列被无条件当 text 那段），读回也一并纠正，
+// 这样新旧数据在查询里类型一致，不会出现「同一列一半是 1 一半是 "1"」。
 func (sc *Schema) coerceVals(vals map[string]Value) {
 	if sc == nil {
 		return
 	}
 	for _, c := range sc.Columns {
-		if c.Type != "decimal" {
-			continue
-		}
 		v, ok := vals[c.Name]
 		if !ok || v.K != KText {
 			continue
 		}
-		if d, err := ParseDec(v.S); err == nil {
-			vals[c.Name] = d
+		switch c.Type {
+		case "decimal":
+			if d, err := ParseDec(v.S); err == nil {
+				vals[c.Name] = d
+			}
+		case "int":
+			s := strings.TrimSpace(v.S)
+			if s == "" {
+				continue
+			}
+			if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+				vals[c.Name] = IntVal(n)
+			}
+		case "float":
+			s := strings.TrimSpace(v.S)
+			if s == "" {
+				continue
+			}
+			if f, err := strconv.ParseFloat(s, 64); err == nil {
+				vals[c.Name] = FloatVal(f)
+			}
 		}
 	}
 }

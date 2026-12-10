@@ -31,6 +31,15 @@ func eval(e Expr, row map[string]Value, args []Value) (Value, error) {
 			}
 		}
 		return row[strings.ToLower(x.Name)], nil
+	case *CastExpr:
+		v, err := eval(x.X, row, args)
+		if err != nil {
+			return NullVal(), err
+		}
+		if v.IsNull() {
+			return v, nil
+		}
+		return Coerce(v, castTypeOf(x.Type))
 	case *UnaryExpr:
 		v, err := eval(x.X, row, args)
 		if err != nil {
@@ -791,6 +800,15 @@ func evalGroupExpr(e Expr, rows []Row, sc *Schema, first map[string]Value, args 
 			return evalAgg(x, rows, sc)
 		}
 		return evalScalar(x.Name, x.Arg, first, args)
+	case *CastExpr:
+		v, err := evalGroupExpr(x.X, rows, sc, first, args)
+		if err != nil {
+			return NullVal(), err
+		}
+		if v.IsNull() {
+			return v, nil
+		}
+		return Coerce(v, castTypeOf(x.Type))
 	case *UnaryExpr:
 		if x.Op == "not" {
 			t, known, err := evalGroupBool(x, rows, sc, first, args)
