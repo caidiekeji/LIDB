@@ -585,7 +585,7 @@ curl -H 'X-Arc-Cluster-Token: s3cret' localhost:8081/v2/cluster/status
 `/v2/tables` REST。用 REST 往 SQL 表的记录里写，不走 schema 与二级索引——`REST` 能读回、`count(*)` 会 +1，
 但 `WHERE 主键 = ...` 与按主键排序都命中不到（缺列读成 NULL）。要改 SQL 表的数据，用 SQL 台或控制台数据页。
 
-设计令牌在 `web/assets/app.css` 的 `:root` 与 `[data-theme="dark"]`，规则索引在 `.jie/`。
+设计令牌在 `web/assets/app.css` 的 `:root` 与 `[data-theme="dark"]`；前端设计规则与历史索引放在本地记忆层（不入库）。
 浏览器 CSP 是 `default-src 'self'`，页面上不能写内联 `style=`，样式只能落 class。
 
 ## 安全

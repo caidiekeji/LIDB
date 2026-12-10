@@ -459,7 +459,7 @@ MCP 服务端和控制台，以及一直没有的端到端测试。
 ### 14.2 控制台按 /v2 重写
 
 旧控制台六个菜单全部打 `/v1`，新服务上打开就是一片报错。重写按分类收成五个菜单：概览、文档、向量、密钥、接口。
-设计令牌沿用 `web/assets/app.css` 的 `:root` / `[data-theme="dark"]`（`.jie/` 里登记的锚点没变），
+设计令牌沿用 `web/assets/app.css` 的 `:root` / `[data-theme="dark"]`（前端记忆层登记的锚点没变），
 列表用 `kv-row` 与分隔线而不是卡片堆叠，Key 存 `localStorage` 只放浏览器。
 
 `LIDB` 增加了 `-web` 参数，把 `/v2/` 之外的所有路径交给 `http.FileServer`；目录不存在时只提供接口并打一行日志，
