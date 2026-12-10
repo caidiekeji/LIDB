@@ -306,7 +306,7 @@ func (s *Session) dropRole(x *DropRoleStmt) (*Result, error) {
 		return nil, err
 	}
 	// 从所有角色的成员列表里摘掉它，避免留下「指向已删除角色」的继承边
-	rows, err := s.scanAll(roleTable, nil, nil, false)
+	rows, err := s.scanAll(roleTable, nil, nil, 0)
 	if err == nil {
 		for _, r := range rows {
 			var rec roleRecord
@@ -496,7 +496,7 @@ func (s *Session) listGrants(role string) (*Result, error) {
 		}
 		addGrants(strings.ToLower(role), rec)
 	} else {
-		rows, err := s.scanAll(grantTable, nil, nil, false)
+		rows, err := s.scanAll(grantTable, nil, nil, 0)
 		if err != nil {
 			return nil, err
 		}

@@ -898,7 +898,7 @@ func (s *Session) update(x *UpdateStmt, args []Value) (*Result, error) {
 			return nil, &ErrNoColumn{Name: a.Col, Table: x.Table}
 		}
 	}
-	rows, err := s.match(x.Table, sc, x.Where, args, false)
+	rows, err := s.match(x.Table, sc, x.Where, args, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -975,7 +975,7 @@ func (s *Session) delete(x *DeleteStmt, args []Value) (*Result, error) {
 		}
 		x.Where = w
 	}
-	rows, err := s.match(x.Table, sc, x.Where, args, false)
+	rows, err := s.match(x.Table, sc, x.Where, args, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -1094,8 +1094,15 @@ func (s *Session) selectRows(x *SelectStmt, args []Value) (*Result, error) {
 		}
 	}
 	if !fastList {
+		// LIMIT 早停：没有聚合/分组/去重、没有 ORDER BY、没有窗口函数时，只要凑够
+		// OFFSET+LIMIT 行就能停。全文检索命中 1.3 万条、只要前 20 行时，
+		// 「取够就停」把 1.3 万次主键点查降到 20 次。
+		hint := 0
+		if !needAll && len(x.OrderBy) == 0 && x.Limit > 0 && len(windowInList(x.Items)) == 0 {
+			hint = x.Offset + x.Limit
+		}
 		var err error
-		rows, err = s.match(x.Table, sc, x.Where, args, !needAll)
+		rows, err = s.match(x.Table, sc, x.Where, args, hint)
 		if err != nil {
 			return nil, err
 		}
@@ -1307,7 +1314,7 @@ func (s *Session) freshTs(table, id string) (int64, error) {
 
 // match 找出满足 WHERE 的行。pointOnly=true 表示调用方只要「能提前截断」的结果（无排序、无聚合），
 // 这时遇到 LIMIT 就能停，减少扫描；否则必须扫完。
-func (s *Session) match(table string, sc *Schema, where Expr, args []Value, canStopEarly bool) ([]Row, error) {
+func (s *Session) match(table string, sc *Schema, where Expr, args []Value, limitHint int) ([]Row, error) {
 	if t := s.cte(table); t != nil {
 		return s.cteScan(t, where, args)
 	}
@@ -1316,7 +1323,7 @@ func (s *Session) match(table string, sc *Schema, where Expr, args []Value, canS
 			return rows, err
 		}
 		if ids, ok := pkInDeep(where, sc, args); ok {
-			return s.rowsByPKs(table, sc, where, args, ids)
+			return s.rowsByPKs(table, sc, where, args, ids, limitHint)
 		}
 		if id, ok := pkEqualityDeep(where, sc, args); ok {
 			r, err := s.get(table, id)
@@ -1343,7 +1350,7 @@ func (s *Session) match(table string, sc *Schema, where Expr, args []Value, canS
 			// 索引不可用时退回全表扫，不把「索引缺失」当错误
 		}
 	}
-	rows, err := s.scanAll(table, where, args, canStopEarly)
+	rows, err := s.scanAll(table, where, args, limitHint)
 	if err != nil {
 		return nil, err
 	}
@@ -1389,7 +1396,7 @@ func (s *Session) scanFieldPage(table, field string, val Value, after string, li
 	return s.db.store.ByField(table, field, val, after, limit)
 }
 
-func (s *Session) scanAll(table string, where Expr, args []Value, canStopEarly bool) ([]Row, error) {
+func (s *Session) scanAll(table string, where Expr, args []Value, limitHint int) ([]Row, error) {
 	if t := s.cte(table); t != nil {
 		return s.cteScan(t, where, args)
 	}
@@ -1413,6 +1420,9 @@ func (s *Session) scanAll(table string, where Expr, args []Value, canStopEarly b
 				}
 			}
 			out = append(out, r)
+			if limitHint > 0 && len(out) >= limitHint {
+				return out, nil
+			}
 		}
 		if len(out) > maxScanRows {
 			return nil, fmt.Errorf("sql: scan exceeds %d rows, add a WHERE or LIMIT", maxScanRows)
@@ -1559,7 +1569,7 @@ func pkIn(where Expr, sc *Schema, args []Value) ([]string, bool) {
 
 // rowsByPKs 按主键集合取行。先去重排序，让返回顺序与全表扫一致（主键升序），
 // 免得上层依赖顺序的地方（分页游标、回归用例）悄悄变样。
-func (s *Session) rowsByPKs(table string, sc *Schema, where Expr, args []Value, ids []string) ([]Row, error) {
+func (s *Session) rowsByPKs(table string, sc *Schema, where Expr, args []Value, ids []string, limitHint int) ([]Row, error) {
 	sorted := make([]string, 0, len(ids))
 	seen := make(map[string]struct{}, len(ids))
 	for _, id := range ids {
@@ -1592,6 +1602,9 @@ func (s *Session) rowsByPKs(table string, sc *Schema, where Expr, args []Value, 
 			}
 		}
 		out = append(out, r)
+		if limitHint > 0 && len(out) >= limitHint {
+			break
+		}
 	}
 	return out, nil
 }

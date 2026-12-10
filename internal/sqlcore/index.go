@@ -170,7 +170,7 @@ func (s *Session) compositeLookup(table string, sc *Schema, where Expr, args []V
 
 // checkUniqueExisting 确认某组列上存量数据没有重复值（建唯一索引/唯一约束时用）。
 func (s *Session) checkUniqueExisting(sc *Schema, cols []string) error {
-	rows, err := s.scanAll(sc.Table, nil, nil, false)
+	rows, err := s.scanAll(sc.Table, nil, nil, 0)
 	if err != nil {
 		return err
 	}
@@ -231,7 +231,7 @@ func (s *Session) createCompositeIndex(x *CreateIndexStmt, sc *Schema) (*Result,
 
 	// 历史行补派生字段：一次全表重写，代价与 Reindex 同级
 	field := compositeField(group)
-	rows, err := s.scanAll(x.Table, nil, nil, false)
+	rows, err := s.scanAll(x.Table, nil, nil, 0)
 	if err != nil {
 		return nil, err
 	}

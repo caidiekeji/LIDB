@@ -97,7 +97,7 @@ func (s *Session) createFulltext(x *CreateFulltextStmt) (*Result, error) {
 	if err := s.saveFTSColumns(x.Table, cols); err != nil {
 		return nil, err
 	}
-	rows, err := s.scanAll(x.Table, nil, nil, false)
+	rows, err := s.scanAll(x.Table, nil, nil, 0)
 	if err != nil {
 		return nil, err
 	}

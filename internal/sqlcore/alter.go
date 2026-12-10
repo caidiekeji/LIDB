@@ -42,7 +42,7 @@ func (s *Session) alterTable(x *AlterStmt) (*Result, error) {
 
 // rewriteRows 遍历全表，用 fn 就地改一行；fn 返回 nil 表示这一行不变。
 func (s *Session) rewriteRows(table string, fn func(vals map[string]Value) (map[string]Value, error)) (int, error) {
-	rows, err := s.scanAll(table, nil, nil, false)
+	rows, err := s.scanAll(table, nil, nil, 0)
 	if err != nil {
 		return 0, err
 	}
@@ -94,7 +94,7 @@ func (s *Session) alterAddColumn(sc *Schema, x *AlterStmt) (*Result, error) {
 	if col.Ref != "" {
 		return nil, fmt.Errorf("sql: ADD COLUMN with a foreign key is not supported; add the column, then recreate the table with the constraint")
 	}
-	rows, err := s.scanAll(sc.Table, nil, nil, false)
+	rows, err := s.scanAll(sc.Table, nil, nil, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +147,7 @@ func (s *Session) alterAddColumn(sc *Schema, x *AlterStmt) (*Result, error) {
 // backfillRows 把一个新列的默认值写进所有存量行。
 // 直接改文档 JSON（新增字段），不经过 Schema.typedVals——此时新列还没落盘。
 func (s *Session) backfillRows(table, name string, def Expr) (int, error) {
-	rows, err := s.scanAll(table, nil, nil, false)
+	rows, err := s.scanAll(table, nil, nil, 0)
 	if err != nil {
 		return 0, err
 	}
@@ -330,7 +330,7 @@ func (s *Session) alterRenameTable(sc *Schema, x *AlterStmt) (*Result, error) {
 	if len(refs) > 0 {
 		return nil, fmt.Errorf("sql: cannot rename %q: table %q has a foreign key to it", sc.Table, refs[0].table)
 	}
-	rows, err := s.scanAll(sc.Table, nil, nil, false)
+	rows, err := s.scanAll(sc.Table, nil, nil, 0)
 	if err != nil {
 		return nil, err
 	}

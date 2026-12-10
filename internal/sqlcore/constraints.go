@@ -131,7 +131,7 @@ func (s *Session) compositeUniqueConflict(sc *Schema, group []string, key, selfI
 	rows, err := s.scanByField(sc.Table, compositeField(group), TextVal(key))
 	if err != nil {
 		// 索引不可用时退化为全表检查：不能因为索引缺失就放过重复
-		all, serr := s.scanAll(sc.Table, nil, nil, false)
+		all, serr := s.scanAll(sc.Table, nil, nil, 0)
 		if serr != nil {
 			return false, serr
 		}
@@ -184,7 +184,7 @@ func (s *Session) uniqueConflict(sc *Schema, col string, v Value, selfID string)
 		}
 		// 索引不可用（还没建 / 引擎拒绝）时退回全表检查
 	}
-	rows, err := s.scanAll(sc.Table, nil, nil, false)
+	rows, err := s.scanAll(sc.Table, nil, nil, 0)
 	if err != nil {
 		return false, err
 	}

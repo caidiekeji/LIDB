@@ -219,7 +219,7 @@ func (s *Session) scanTable(idx int, ctx *joinCtx) ([]map[string]Value, error) {
 	if t.rows != nil {
 		return t.rows, nil
 	}
-	rows, err := s.scanAll(t.name, nil, nil, true)
+	rows, err := s.scanAll(t.name, nil, nil, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -355,7 +355,7 @@ func (s *Session) runPlan(ctx *joinCtx, p *plan, args []Value) ([]*jRow, error) 
 			rows = append(rows, ctx.newRow(per))
 		}
 	} else {
-		baseRows, err := s.match(t.name, t.sc, pred, args, true)
+		baseRows, err := s.match(t.name, t.sc, pred, args, 0)
 		if err != nil {
 			return nil, err
 		}

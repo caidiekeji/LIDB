@@ -363,7 +363,7 @@ func (s *Session) checkDeferredFKs() error {
 		if err != nil {
 			return err
 		}
-		rows, err := s.scanAll(table, nil, nil, false)
+		rows, err := s.scanAll(table, nil, nil, 0)
 		if err != nil {
 			return err
 		}

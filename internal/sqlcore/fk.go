@@ -131,7 +131,7 @@ func (s *Session) parentExists(parent string, cols []string, vals []Value) (bool
 			return len(rows) > 0, nil
 		}
 	}
-	rows, err := s.scanAll(parent, nil, nil, false)
+	rows, err := s.scanAll(parent, nil, nil, 0)
 	if err != nil {
 		return false, err
 	}
@@ -271,7 +271,7 @@ func (s *Session) childRows(cf childFK, key []Value) ([]Row, error) {
 			return rows, nil
 		}
 	}
-	rows, err := s.scanAll(cf.table, nil, nil, false)
+	rows, err := s.scanAll(cf.table, nil, nil, 0)
 	if err != nil {
 		return nil, err
 	}

@@ -33,7 +33,7 @@ func (s *Session) analyze(x *AnalyzeStmt) (*Result, error) {
 		if err != nil {
 			return nil, err
 		}
-		rows, err := s.scanAll(name, nil, nil, false)
+		rows, err := s.scanAll(name, nil, nil, 0)
 		if err != nil {
 			return nil, err
 		}
