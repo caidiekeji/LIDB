@@ -207,8 +207,16 @@ else
 fi
 
 say "6/6 等待就绪"
-LOG=$PREFIX/logs/lidb.log
-[ "$SERVICE_MODE" = "systemd" ] && LOG=$(journalctl -u lidb -n 200 --no-pager 2>/dev/null || echo "")
+# 日志有两种来源：systemd 模式下在 journal 里，nohup 模式下在文件里。下面既要用它
+# 排「起不来」的原因，也要从里面捞 bootstrap 的 API Key 和 admin 账号（都只打印一次），
+# 所以统一取成文本——之前一处当路径、一处当内容，systemd 模式下就什么都捞不到。
+read_log() {
+  if [ "$SERVICE_MODE" = "systemd" ]; then
+    journalctl -u lidb -n 200 --no-pager 2>/dev/null || true
+  else
+    cat "$PREFIX/logs/lidb.log" 2>/dev/null || true
+  fi
+}
 for _ in $(seq 1 100); do
   curl -sk --noproxy '*' "https://127.0.0.1:$PORT/v2/health" >/dev/null 2>&1 && break
   sleep 0.2
@@ -216,10 +224,12 @@ done
 if curl -sk --noproxy '*' "https://127.0.0.1:$PORT/v2/health" >/dev/null 2>&1; then
   echo "  /v2/health 就绪"
 else
-  echo "  未就绪，日志尾部："; tail -20 "$PREFIX/logs/lidb.log" 2>/dev/null || true; exit 1
+  echo "  未就绪，日志尾部："; read_log | tail -20; exit 1
 fi
 
-BOOT=$(grep -h "bootstrap API key (shown once)" "$PREFIX/logs/lidb.log" 2>/dev/null | tail -1 || true)
+LOG=$(read_log)
+BOOT=$(printf '%s\n' "$LOG" | grep -a "bootstrap API key (shown once)" | tail -1 || true)
+ADMIN=$(printf '%s\n' "$LOG" | grep -a "bootstrap admin account (shown once)" | tail -1 || true)
 echo
 say "安装完成（守护方式：$SERVICE_MODE）"
 echo "  二进制：$PREFIX/bin/{lidb,lidbctl}"
@@ -228,5 +238,10 @@ echo "  密钥：  $ETC/{enc.key,audit.key,audit.anchor}（0600，禁止放回�
 echo "  端点：  https://127.0.0.1:$PORT （LIDBP :$PROTO，无 TLS，仅内网）"
 echo "  日志：  $PREFIX/logs/lidb.log"
 [ -n "$BOOT" ] && echo "  $BOOT"
+# 数据库不只有 Key：SQL 数据面（LIDBP）要的是用户名 + 密码，这条只打印一次。
+# 以前只打 Key，装完的人连不上库，还得自己去翻日志。
+[ -n "$ADMIN" ] && echo "  $ADMIN"
 echo
 echo "下一步：curl -sk https://127.0.0.1:$PORT/v2/health，再用 /v2/keys 签发业务 Key。"
+echo "连库（LIDBP :$PROTO）：username=admin，password 见上面那条 bootstrap admin account；"
+echo "  忘了密码：停服务后 $PREFIX/bin/lidb -dir $DATA -reset-admin 会重置并打印新密码。"
