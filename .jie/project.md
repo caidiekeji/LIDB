@@ -8,3 +8,5 @@
 - 0.25.0 形态：默认入口改为工作台 `#wb-shell`（对象树 + 多标签 + 数据网格 + SQL 编辑器 + 表设计器 + 属性栏 + 状态栏，字号 11–13px、行高约 26px、无大标题无 section 卡片），原 15 视图收口为运维视图 `#app-shell`（11 个入口），两壳同页共存按 hash 切换；导航纪律从「5 组二级 tab」改为「客户端工作台 + 运维视图」
 - 凭据纪律（0.25.1）：账号密码是主入口，API Key 只作脚本/报表/只读辅路；会话 Key（/v2/auth/login 发的）退出即作废，不能当运维 Key 写进文档；长期 Key 用 `/v2/keys` 签发并单独保存
 - 静态资源纪律（0.25.2）：托管层给所有静态文件 `Cache-Control: no-store`，所以**图标不要用外部 sprite**（每个动态插入的节点都会重新取文件，表现为「图标后到才显现」）——sprite 内联进 index.html，引用写 `#i-x`；改任何静态文件都必须 bump `index.html` 里的 `?v=`，否则浏览器拿旧缓存。
+- 库层纪律（0.26.0）：库是**表名前缀**不是目录，`shop.orders` 就是存储里的表名；默认库 main 不加前缀（老表零迁移）；库名与表名都不允许带点（点是库表分隔符），校验在 sqlcore.checkQualifiedName；DROP DATABASE 与 DROP TABLE 同级要 `X-LIDB-Danger: 库名`；库清单存系统表 `__lidb_databases`（空库靠它才可见），它和 `__lidb_schema` 一样不出现在 SHOW TABLES 里。
+- 前端库层纪律（0.26.0）：workbench.js 里 `tab.table` 一律是全名（`fullOf(db,t)`），默认库裸名；新增涉及表名的代码不要再从 `S.tables` 取裸名，用 `S.tabTables[S.cur]` + `fullOf`；当前库存 `lidb_curdb`。
