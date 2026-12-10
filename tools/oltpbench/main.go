@@ -63,6 +63,8 @@ func sqlCall(q string, params ...any) (*sqlResp, int, error) {
 		return nil, 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+*token)
+	// 危险操作守卫要求显式确认：压测的 DROP TABLE 是刻意的（表名由 -table 指定）。
+	req.Header.Set("X-LIDB-Danger", *table)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
@@ -163,7 +165,9 @@ func main() {
 					}
 				case 'r':
 					lo := fmt.Sprintf("o%08d", r.Intn(*rows-200))
-					_, code, err = sqlCall(fmt.Sprintf("SELECT id FROM %s WHERE id >= $1 ORDER BY id LIMIT 20", *table), lo)
+					// 用严格下界（游标翻页写法）：引擎只有 after 语义的区间扫描口子，
+					// >= 会退化成全表扫（见 docs 里的实测数据），压测按推荐写法跑。
+					_, code, err = sqlCall(fmt.Sprintf("SELECT id FROM %s WHERE id > $1 ORDER BY id LIMIT 20", *table), lo)
 				case 'u':
 					id := fmt.Sprintf("o%08d", r.Intn(*rows))
 					_, code, err = sqlCall(fmt.Sprintf("UPDATE %s SET updated = $1 WHERE id = $2", *table), r.Intn(1000), id)

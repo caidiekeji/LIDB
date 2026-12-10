@@ -33,10 +33,9 @@ chmod 700 "$ETC"
 if [ "$(id -u)" = "0" ]; then
   id -u "$USER_NAME" >/dev/null 2>&1 || useradd --system --home "$DATA" --shell /usr/sbin/nologin "$USER_NAME"
   chown -R "$USER_NAME":"$USER_NAME" "$DATA" "$PREFIX/logs"
-  chown root:"$USER_NAME" "$ETC"
-  RUN_AS=(-u "$USER_NAME")
+  # 目录归运行账户所有（700）：密钥属主就是它，别的账户连列目录都做不到
+  chown -R "$USER_NAME":"$USER_NAME" "$ETC"
 else
-  RUN_AS=()
   echo "（非 root：跳过建账户，按当前用户运行）"
 fi
 
@@ -54,6 +53,14 @@ gen_key() {
 }
 gen_key "$ETC/enc.key"
 gen_key "$ETC/audit.key"
+# 锚定与镜像文件要由运行账户自己写，先建好并交出属主（目录本身 700 root，进程进不去写）
+for f in "$ETC/audit.anchor" "$ETC/audit.mirror.log"; do
+  [ -e "$f" ] || : > "$f"
+  chmod 600 "$f"
+  [ "$(id -u)" = "0" ] && chown "$USER_NAME":"$USER_NAME" "$f" || true
+done
+mkdir -p "$DATA-backups"
+[ "$(id -u)" = "0" ] && chown "$USER_NAME":"$USER_NAME" "$DATA-backups" || true
 
 say "4/6 TLS 证书"
 if [ ! -s "$ETC/tls.crt" ]; then
@@ -116,8 +123,13 @@ else
     kill "$(cat "$PREFIX/lidb.pid")" || true
     sleep 1
   fi
-  [[ ${#RUN_AS[@]} -gt 0 ]] && chown -R "$USER_NAME":"$USER_NAME" "$PREFIX/logs" "$DATA"
-  ${RUN_AS[@]+"${RUN_AS[@]}"} nohup "$PREFIX/bin/lidb" "${ARGS[@]}" > "$PREFIX/logs/lidb.log" 2>&1 &
+  [ "$(id -u)" = "0" ] && chown -R "$USER_NAME":"$USER_NAME" "$PREFIX/logs" "$DATA"
+  CMD=$(printf '%q ' "$PREFIX/bin/lidb" "${ARGS[@]}")
+  if [ "$(id -u)" = "0" ]; then
+    nohup su -s /bin/sh "$USER_NAME" -c "exec $CMD" > "$PREFIX/logs/lidb.log" 2>&1 &
+  else
+    nohup "$PREFIX/bin/lidb" "${ARGS[@]}" > "$PREFIX/logs/lidb.log" 2>&1 &
+  fi
   echo $! > "$PREFIX/lidb.pid"
 fi
 
