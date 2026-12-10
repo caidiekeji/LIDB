@@ -1688,9 +1688,9 @@ func checkSingleTableQuals(x *SelectStmt) error {
 // 只接受「WHERE 全部由主键条件组成」这一种形状：fast path 取到 limit 条后不再
 // 对其余列做过滤，混进别的列条件就会多给行。宁可退回全表扫（慢但正确），
 // 也不能为了快而改变结果集。
-func pkPrefixCond(where Expr, sc *Schema, args []Value) (prefix, after string, ok bool) {
+func pkPrefixCond(where Expr, sc *Schema, args []Value) (prefix, bound string, inclusive, ok bool) {
 	if where == nil {
-		return "", "", false
+		return "", "", false, false
 	}
 	var like, gt bool
 	var walk func(Expr) bool
@@ -1722,17 +1722,23 @@ func pkPrefixCond(where Expr, sc *Schema, args []Value) (prefix, after string, o
 			}
 			like, prefix = true, strings.TrimSuffix(p, "%")
 		case ">=":
-			// 引擎的 ListPage 只有两种下界：idPrefix（前缀区间内）和 after（严格大于）。
-			// 「包含下界 + 无上界」没有对应的扫描口子，硬塞进 idPrefix 会把结果截成
-			// 「以该值开头」的那一小段（实测 `id >= 'b109990' LIMIT 5` 只回 1 行）。
-			// 所以 >= 一律交给原路径：慢但正确。游标翻页用 `> last`，分类列表用 LIKE 前缀。
-			return false
+			// 含下界走引擎的 ListPageFrom(inclusive=true)：它按 recKey 直接定位到
+			// 「id 等于该值」的那一条，不需要「严格大于」的近似。
+			if gt {
+				return false
+			}
+			gt, inclusive = true, true
+			bound = v.S
 		case ">":
 			if gt {
 				return false
 			}
 			gt = true
-			after = v.S
+			bound = v.S
+		case "<", "<=":
+			// 上界（含或不含）引擎的区间取页没有对应口子：只能退回全表扫。
+			// 需要「按时间倒序取最近 N 条」时用主键降序扫描，不要用 created_at <= ? 硬筛。
+			return false
 		default:
 			// = 已由 pkEquality 处理；<、<=、!= 有上界或排除语义，
 			// 引擎的 ListPage 只有下界，带上界的查询退回原路径。
@@ -1741,37 +1747,37 @@ func pkPrefixCond(where Expr, sc *Schema, args []Value) (prefix, after string, o
 		return true
 	}
 	if !walk(where) {
-		return "", "", false
+		return "", "", false, false
 	}
 	if !like && !gt {
-		return "", "", false
+		return "", "", false, false
 	}
 	// 前缀与严格下界同时出现时，下界必须落在前缀区间内；否则真实结果为空而前缀扫描
 	// 会返回别的行——这种形状不猜，退回原路径。
-	if like && gt && after != "" && !strings.HasPrefix(after, prefix) {
-		return "", "", false
+	if like && gt && bound != "" && !strings.HasPrefix(bound, prefix) {
+		return "", "", false, false
 	}
-	return prefix, after, true
+	return prefix, bound, inclusive, true
 }
 
 // pkPrefixPlan 判定这条 SELECT 能否下推成引擎的主键有序区间扫描，并给出区间参数。
 // 执行器（pkPrefixList）和 EXPLAIN 共用这一处判定：计划里说走的路径，必须就是执行
 // 真正走的那条，否则运维按 EXPLAIN 做判断会被骗。
-func (s *Session) pkPrefixPlan(x *SelectStmt, sc *Schema, args []Value) (prefix, cursor string, desc, ok bool) {
+func (s *Session) pkPrefixPlan(x *SelectStmt, sc *Schema, args []Value) (prefix, cursor string, inclusive, desc, ok bool) {
 	// needAll（聚合 / GROUP BY / DISTINCT）要先拿到全部行，前缀页拿不全。
 	if x.GroupBy != nil || hasAggInList(x.Items) || x.Distinct {
-		return "", "", false, false
+		return "", "", false, false, false
 	}
 	if s.tx != nil || s.readTs != 0 {
-		return "", "", false, false
+		return "", "", false, false, false
 	}
 	if x.Limit <= 0 || len(x.OrderBy) > 1 {
-		return "", "", false, false
+		return "", "", false, false, false
 	}
 	if len(x.OrderBy) == 1 {
 		o := x.OrderBy[0]
 		if !strings.EqualFold(o.Col, sc.Primary) {
-			return "", "", false, false
+			return "", "", false, false, false
 		}
 		desc = o.Desc
 	}
@@ -1780,26 +1786,36 @@ func (s *Session) pkPrefixPlan(x *SelectStmt, sc *Schema, args []Value) (prefix,
 	if x.Where == nil {
 		// 没有 WHERE 的「按主键顺序取一页」是最常见的列表形态（最新 N 条 / 前 N 条），
 		// 整个表就是一个区间，等价性显然。
-		prefix, cursor, ok = "", "", true
+		prefix, cursor, inclusive, ok = "", "", false, true
 	} else {
-		prefix, cursor, ok = pkPrefixCond(x.Where, sc, args)
+		prefix, cursor, inclusive, ok = pkPrefixCond(x.Where, sc, args)
 	}
 	if !ok {
-		return "", "", false, false
+		return "", "", false, false, false
 	}
 	if desc {
+		// 降序只能表达上界，含下界或无界的降序一律退回原路径。
+		if cursor != "" || inclusive {
+			return "", "", false, false, false
+		}
 		ds, has := s.db.store.(DescPageStore)
 		if !has || !ds.DescPageOK() {
-			return "", "", false, false
+			return "", "", false, false, false
+		}
+	} else if inclusive {
+		if _, has := s.db.store.(interface {
+			ScanPagePrefixFrom(table, prefix, start string, inclusive bool, limit int) ([]Row, bool, error)
+		}); !has {
+			return "", "", false, false, false
 		}
 	} else {
 		if _, has := s.db.store.(interface {
 			ScanPagePrefix(table, prefix, after string, limit int) ([]Row, bool, error)
 		}); !has {
-			return "", "", false, false
+			return "", "", false, false, false
 		}
 	}
-	return prefix, cursor, desc, true
+	return prefix, cursor, inclusive, desc, true
 }
 
 // pkPrefixList 走主键前缀/下界直接取一页（升序正扫，降序反扫）。
@@ -1812,7 +1828,7 @@ func (s *Session) pkPrefixPlan(x *SelectStmt, sc *Schema, args []Value) (prefix,
 //   - 降序只在「纯前缀」时下推：`id > 'x' ORDER BY id DESC` 需要「小于上界且大于
 //     下界」的双向区间，引擎的逆序扫描只能表达上界，所以退回原路径（慢但正确）。
 func (s *Session) pkPrefixList(x *SelectStmt, sc *Schema, args []Value) ([]Row, bool, error) {
-	prefix, after, desc, ok := s.pkPrefixPlan(x, sc, args)
+	prefix, after, inclusive, desc, ok := s.pkPrefixPlan(x, sc, args)
 	if !ok {
 		return nil, false, nil
 	}
@@ -1855,6 +1871,36 @@ func (s *Session) pkPrefixList(x *SelectStmt, sc *Schema, args []Value) ([]Row, 
 	})
 	if !ok {
 		return nil, false, nil
+	}
+	if inclusive {
+		pl, ok := s.db.store.(interface {
+			ScanPagePrefixFrom(table, prefix, start string, inclusive bool, limit int) ([]Row, bool, error)
+		})
+		if !ok {
+			return nil, false, nil
+		}
+		var out []Row
+		cursor, incl := after, true
+		for len(out) < need {
+			batch := need - len(out)
+			if batch > pageSize {
+				batch = pageSize
+			}
+			rows, more, err := pl.ScanPagePrefixFrom(x.Table, prefix, cursor, incl, batch)
+			if err != nil {
+				return nil, true, err
+			}
+			out = append(out, rows...)
+			incl = false // 后续页严格大于游标
+			if !more || len(rows) == 0 {
+				break
+			}
+			cursor = rows[len(rows)-1].ID
+		}
+		if x.Offset >= len(out) {
+			return nil, true, nil
+		}
+		return out[x.Offset:], true, nil
 	}
 	var out []Row
 	cursor := after

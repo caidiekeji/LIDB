@@ -136,10 +136,14 @@ func main() {
 	var ops, fails int64
 	var failMu sync.Mutex
 	failBy := map[string]int64{}
+	firstFail := ""
 	deadline := time.Now().Add(*dur)
 	latMu := make([][]time.Duration, *conc)
 	var wg sync.WaitGroup
 	seq := int64(*rows)
+	// 每轮插入自带随机前缀：否则多轮压测共用同一段 id，第二轮起全撞唯一约束，
+	// 失败率 50% 往上，测出来的延迟全是冲突路径的。
+	runTag := time.Now().UnixNano() % 1000000
 
 	for w := 0; w < *conc; w++ {
 		wg.Add(1)
@@ -150,27 +154,27 @@ func main() {
 			for time.Now().Before(deadline) {
 				start := time.Now()
 				var err error
+				var res *sqlResp
 				code := 0
 				switch pick(r) {
 				case 'i':
-					id := fmt.Sprintf("n%08d", atomic.AddInt64(&seq, 1))
-					_, code, err = sqlCall(fmt.Sprintf("INSERT INTO %s (id, sku, qty, amount, updated) VALUES ($1,$2,$3,$4,0)", *table),
+					id := fmt.Sprintf("n%06d%08d", runTag, atomic.AddInt64(&seq, 1))
+					res, code, err = sqlCall(fmt.Sprintf("INSERT INTO %s (id, sku, qty, amount, updated) VALUES ($1,$2,$3,$4,0)", *table),
 						id, fmt.Sprintf("sku%d", r.Intn(500)), r.Intn(3)+1, 199.00)
 				case 's':
 					id := fmt.Sprintf("o%08d", r.Intn(*rows))
-					var res *sqlResp
 					res, code, err = sqlCall(fmt.Sprintf("SELECT id, amount FROM %s WHERE id = $1", *table), id)
 					if err == nil && code == 200 && len(res.Rows) != 1 {
 						err = fmt.Errorf("点查漏行")
 					}
 				case 'r':
 					lo := fmt.Sprintf("o%08d", r.Intn(*rows-200))
-					// 用严格下界（游标翻页写法）：引擎只有 after 语义的区间扫描口子，
-					// >= 会退化成全表扫（见 docs 里的实测数据），压测按推荐写法跑。
-					_, code, err = sqlCall(fmt.Sprintf("SELECT id FROM %s WHERE id > $1 ORDER BY id LIMIT 20", *table), lo)
+					// 用含下界（首页写法）。这条路径此前会退化成全表扫（21 万行直接报
+					// 扫描超限 400），补上 ListPageFrom 后才有 O(limit) 的区间定位。
+					res, code, err = sqlCall(fmt.Sprintf("SELECT id FROM %s WHERE id >= $1 ORDER BY id LIMIT 20", *table), lo)
 				case 'u':
 					id := fmt.Sprintf("o%08d", r.Intn(*rows))
-					_, code, err = sqlCall(fmt.Sprintf("UPDATE %s SET updated = $1 WHERE id = $2", *table), r.Intn(1000), id)
+					res, code, err = sqlCall(fmt.Sprintf("UPDATE %s SET updated = $1 WHERE id = $2", *table), r.Intn(1000), id)
 				}
 				atomic.AddInt64(&ops, 1)
 				lats = append(lats, time.Since(start))
@@ -182,6 +186,13 @@ func main() {
 					}
 					failMu.Lock()
 					failBy[key]++
+					if firstFail == "" {
+						msg := ""
+						if res := res; res != nil {
+							msg = res.Error.Message
+						}
+						firstFail = fmt.Sprintf("%s: %s", key, msg)
+					}
 					failMu.Unlock()
 				}
 			}
@@ -209,6 +220,7 @@ func main() {
 		mean(all).Round(time.Microsecond), p(0.5).Round(time.Microsecond),
 		p(0.95).Round(time.Microsecond), p(0.99).Round(time.Microsecond), p(1).Round(time.Microsecond))
 	if len(failBy) > 0 {
+		fmt.Println("首个失败样本：", firstFail)
 		fmt.Println("失败分布：")
 		for k, v := range failBy {
 			fmt.Printf("  %s: %d\n", k, v)

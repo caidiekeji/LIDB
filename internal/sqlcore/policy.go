@@ -153,6 +153,23 @@ func (s *PolicyStore) ScanPagePrefix(table, prefix, after string, limit int) ([]
 	})
 }
 
+// ScanPagePrefixFrom 转发含下界的区间取页，仍然逐行过行策略与列掩码。
+func (s *PolicyStore) ScanPagePrefixFrom(table, prefix, start string, inclusive bool, limit int) ([]Row, bool, error) {
+	st, ok := s.Store.(interface {
+		ScanPagePrefixFrom(table, prefix, start string, inclusive bool, limit int) ([]Row, bool, error)
+	})
+	if !ok {
+		return nil, false, errNoPrefixPath
+	}
+	return s.paged(table, limit, func(cursor string, n int) ([]Row, bool, error) {
+		// 第一页直接用调用方给的下界；后续页沿用游标（严格大于）。
+		if cursor == "" {
+			return st.ScanPagePrefixFrom(table, prefix, start, inclusive, n)
+		}
+		return st.ScanPagePrefixFrom(table, prefix, cursor, false, n)
+	})
+}
+
 func (s *PolicyStore) ScanPagePrefixDesc(table, prefix, before string, limit int) ([]Row, bool, error) {
 	st, ok := s.Store.(DescPageStore)
 	if !ok || !st.DescPageOK() {

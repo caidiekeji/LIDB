@@ -31,6 +31,30 @@ func (p prefixStore) ScanPagePrefix(table, prefix, after string, limit int) ([]R
 	return p.dsPage(table, ids, limit)
 }
 
+// ScanPagePrefixFrom 模拟引擎的 ListPageFrom(idPrefix, start, inclusive)：含下界的区间取页。
+func (p prefixStore) ScanPagePrefixFrom(table, prefix, start string, inclusive bool, limit int) ([]Row, bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var ids []string
+	for id := range p.tbl(table) {
+		if prefix != "" && !hasPrefix(id, prefix) {
+			continue
+		}
+		if start != "" {
+			if inclusive {
+				if id < start {
+					continue
+				}
+			} else if id <= start {
+				continue
+			}
+		}
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return p.dsPage(table, ids, limit)
+}
+
 // ScanPagePrefixDesc 模拟引擎的 ListPageDesc(idPrefix, before)：主键逆序取一页。
 func (p prefixStore) ScanPagePrefixDesc(table, prefix, before string, limit int) ([]Row, bool, error) {
 	p.mu.Lock()
@@ -104,8 +128,15 @@ func TestPkPrefixListMatchesFullScan(t *testing.T) {
 		`SELECT id FROM posts WHERE id LIKE 'p:%' ORDER BY id LIMIT 100`,
 		`SELECT id FROM posts WHERE id LIKE 'p:1:%' AND id > 'p:1:010' ORDER BY id LIMIT 5`,
 		`SELECT id FROM posts WHERE id > 'p:1:030' ORDER BY id LIMIT 5`,
-		// 下列形状不许下推（有上界/非主键条件/降序），必须仍然正确
+		// 含下界：现在走 ListPageFrom(inclusive=true)，仍须与全表扫逐值相等
 		`SELECT id FROM posts WHERE id >= 'p:1:035' ORDER BY id LIMIT 5`,
+		`SELECT id FROM posts WHERE id >= 'p:1:000' ORDER BY id LIMIT 10 OFFSET 3`,
+		`SELECT id FROM posts WHERE id >= 'p:1:010' AND id LIKE 'p:1:%' ORDER BY id LIMIT 8`,
+		`SELECT id FROM posts WHERE id >= 'p:2:039' ORDER BY id LIMIT 5`,
+		`SELECT id FROM posts WHERE id >= 'p:9:000' ORDER BY id LIMIT 5`,
+		// 下列形状不许下推（有上界/非主键条件/降序），必须仍然正确
+		`SELECT id FROM posts WHERE id >= 'p:1:035' ORDER BY id DESC LIMIT 5`,
+		`SELECT id FROM posts WHERE id <= 'p:1:035' ORDER BY id LIMIT 5`,
 		`SELECT id FROM posts WHERE id LIKE 'p:1:%' AND board = '1' ORDER BY id LIMIT 5`,
 		`SELECT id FROM posts WHERE id LIKE 'p:1:%' ORDER BY id DESC LIMIT 5`,
 		`SELECT id FROM posts WHERE id LIKE 'p:1:%' ORDER BY id DESC LIMIT 5 OFFSET 7`,
@@ -279,5 +310,59 @@ func TestPkPrefixPushdownRespectsRowPolicy(t *testing.T) {
 		if gotDesc[i] != wantDesc[i] {
 			t.Fatalf("desc pushdown bypassed row policy: got %v want %v", gotDesc, wantDesc)
 		}
+	}
+}
+
+// 含下界（>=）必须真的少扫行：过去这条路径退回全表扫，21 万行的表上
+// `WHERE id >= ? ORDER BY id LIMIT 20` 会直接撞上 20 万行扫描上限返回 400。
+func TestPkInclusiveBoundDoesNotScanWholeTable(t *testing.T) {
+	base := newMemStore()
+	seedPostTable(t, base)
+	cs := &countingStore{prefixStore: &prefixStore{base}}
+
+	s := New(cs).Session()
+	res, err := s.Exec(`SELECT id FROM posts WHERE id >= 'p:1:030' ORDER BY id LIMIT 5`, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Rows) != 5 {
+		t.Fatalf("want 5 rows, got %d", len(res.Rows))
+	}
+	if got := res.Rows[0][0].S; got != "p:1:030" {
+		t.Fatalf("inclusive bound must include the bound itself, first row = %q", got)
+	}
+	// 命中区间内只有 10 行（030..039），取 5 条不该碰满表 120 行
+	if cs.seen > 16 {
+		t.Fatalf("inclusive bound touched %d rows for LIMIT 5 — pushdown not effective", cs.seen)
+	}
+}
+
+// EXPLAIN 对含下界要写 >=，不能说成 >（差一条的语义，运维会据此判断分页边界）。
+func TestExplainShowsInclusiveBound(t *testing.T) {
+	st := prefixStore{newMemStore()}
+	s := New(st).Session()
+	for _, q := range []string{
+		`CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT)`,
+		`INSERT INTO users (id,name) VALUES ('p:1','a'),('p:2','b'),('p:3','c')`,
+	} {
+		if _, err := s.Exec(q, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := s.Exec(`EXPLAIN SELECT id FROM users WHERE id >= 'p:2' ORDER BY id LIMIT 1`, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	for _, row := range r.Rows {
+		b.WriteString(row[0].S)
+		b.WriteString("\n")
+	}
+	got := b.String()
+	if !strings.Contains(got, `>= "p:2"`) {
+		t.Fatalf("plan should show >= bound, got:\n%s", got)
+	}
+	if strings.Contains(got, "SeqScan") {
+		t.Fatalf("inclusive bound must not fall back to SeqScan, got:\n%s", got)
 	}
 }

@@ -443,6 +443,37 @@ func (e *Engine) ListPage(table, idPrefix, after string, limit int) (Page, error
 	return e.scanRecordPage(table, head, start, end, limit)
 }
 
+// ListPageFrom 从「id 与 start 的关系」划定区间起点取一页：inclusive 时含 start 本身，
+// 否则等价于 ListPage 的 after（严格大于）。
+//
+// 存在的理由：SQL 的 `WHERE id >= $1 ORDER BY id LIMIT 20`（订单列表第一页的写法）
+// 过去没有对应口子——引擎只有 after 语义，于是整条查询退回全表扫：实测 21 万行的表
+// 直接撞上 20 万行扫描上限返回 400，20 万行以内则是 1.3 秒。区间下界是 B 树式索引
+// 最基本的用法，缺了它「分页」在大表上不可用。
+func (e *Engine) ListPageFrom(table, idPrefix, start string, inclusive bool, limit int) (Page, error) {
+	if !validName(table) {
+		return Page{}, fmt.Errorf("%w: bad table name", ErrInvalid)
+	}
+	limit = clampLimit(limit)
+	head := recPrefix + table + "|"
+	// start 与 after 同语义：完整的 id（含前缀），不是「前缀后面的那段」。
+	from := idPrefix
+	if start != "" {
+		from = start
+		if !inclusive {
+			from = idAfter(start)
+		}
+		if idPrefix != "" && from < idPrefix {
+			from = idPrefix
+		}
+	}
+	end := prefixEnd(head + idPrefix)
+	if end == "" {
+		end = prefixEnd(head)
+	}
+	return e.scanRecordPage(table, head, from, end, limit)
+}
+
 // listPageBudget 与 ListPage 同参，但额外限制一页正文的累计字节数。
 // 管理类全表扫描（索引重建、集合重建）不能只按条数分页：1000 行 × 1MB 正文
 // 就是一页 1GB，比整表条数限制失效得多。maxBytes<=0 表示不限制。

@@ -290,16 +290,20 @@ func (s *Session) explain(x *ExplainStmt, args []Value) (*Result, error) {
 	pushed := false
 	if len(p.steps) == 1 {
 		tab := ctx.tables[p.steps[0].tab]
-		if prefix, after, isDesc, ok := s.pkPrefixPlan(sel, tab.sc, args); ok && !(isDesc && after != "") {
+		if prefix, after, incl, isDesc, ok := s.pkPrefixPlan(sel, tab.sc, args); ok && !(isDesc && (after != "" || incl)) {
 			pushed = true
+			op := ">"
+			if incl {
+				op = ">="
+			}
 			line := fmt.Sprintf("RangeScan %s ON %s", tab.key, tab.sc.Primary)
 			if prefix != "" {
 				line = fmt.Sprintf("PrefixScan %s ON %s prefix=%q", tab.key, tab.sc.Primary, prefix)
 				if after != "" {
-					line += fmt.Sprintf(" AND %s > %q", tab.sc.Primary, after)
+					line += fmt.Sprintf(" AND %s %s %q", tab.sc.Primary, op, after)
 				}
 			} else if after != "" {
-				line += fmt.Sprintf(" > %q", after)
+				line += fmt.Sprintf(" %s %q", op, after)
 			} else {
 				line += "（整表主键区间）"
 			}

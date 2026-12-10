@@ -1098,6 +1098,42 @@ func (s *Shards) ListPage(table, idPrefix, after string, limit int) (engine.Page
 	return mergePage(parts, more, limit), nil
 }
 
+// ListPageFrom 与 ListPage 相同，但下界可以是「含 start」的。扇出逻辑照抄 ListPage：
+// 每个分片都要给足 limit，归并后可能全部来自同一分片。
+func (s *Shards) ListPageFrom(table, idPrefix, start string, inclusive bool, limit int) (engine.Page, error) {
+	if err := s.awaitTx(); err != nil {
+		return engine.Page{}, err
+	}
+	s.barrier.RLock()
+	defer s.barrier.RUnlock()
+	if limit <= 0 {
+		limit = 100
+	}
+	res := make([]engine.Page, len(s.engines))
+	errs := make([]error, len(s.engines))
+	var wg sync.WaitGroup
+	for i, e := range s.engines {
+		wg.Add(1)
+		go func(i int, e *engine.Engine) {
+			defer wg.Done()
+			res[i], errs[i] = e.ListPageFrom(table, idPrefix, start, inclusive, limit)
+		}(i, e)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return engine.Page{}, err
+		}
+	}
+	parts := make([][]engine.Record, len(res))
+	more := false
+	for i, p := range res {
+		parts[i] = p.Records
+		more = more || p.More
+	}
+	return mergePage(parts, more, limit), nil
+}
+
 // QueryFieldPage 扇出字段等值查询（各带游标）后按 id 归并。
 func (s *Shards) QueryFieldPage(table, field, value, after string, limit int) (engine.Page, error) {
 	if err := s.awaitTx(); err != nil {

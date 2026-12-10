@@ -226,6 +226,23 @@ func (s EngineStore) ScanPagePrefix(table, prefix, after string, limit int) ([]R
 	return toRows(page.Records), page.More, nil
 }
 
+// ScanPagePrefixFrom 从「主键以 prefix 开头、且不小于 start」的第一条开始取一页
+// （inclusive=false 时严格大于）。对应 SQL 的 `id >= ?` / `id > ?` 加 LIMIT。
+func (s EngineStore) ScanPagePrefixFrom(table, prefix, start string, inclusive bool, limit int) ([]Row, bool, error) {
+	type listPageFrom interface {
+		ListPageFrom(table, idPrefix, start string, inclusive bool, limit int) (engine.Page, error)
+	}
+	ls, ok := s.S.(listPageFrom)
+	if !ok {
+		return nil, false, errNoPrefixPath
+	}
+	page, err := ls.ListPageFrom(table, prefix, start, inclusive, limit)
+	if err != nil {
+		return nil, false, err
+	}
+	return toRows(page.Records), page.More, nil
+}
+
 // DescPageStore 是可选能力：按主键前缀逆序取一页。DescPageOK 报告底层是否真支持，
 // 让 SQL 层在选择执行路径前就能判定，而不是「先用后失败」。
 type DescPageStore interface {
