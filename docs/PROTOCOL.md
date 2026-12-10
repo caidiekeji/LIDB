@@ -133,7 +133,7 @@ varint row_count
 
 ```
 u16  proto_version     客户端最高版本，当前 1
-str  client_name       如 "lidbgo/0.28.0"
+str  client_name       如 "lidbgo/0.29.0"
 u32  capabilities      bit0 客户端支持压缩（0 表示不压）
 ```
 
@@ -141,7 +141,7 @@ u32  capabilities      bit0 客户端支持压缩（0 表示不压）
 
 ```
 u16  proto_version     服务端选定版本（=1）
-str  server_version    如 "LIDB 0.28.0"
+str  server_version    如 "LIDB 0.29.0"
 u32  capabilities      bit0 允许压缩 / bit1 支持游标 / bit2 支持 BATCH / bit3 变更订阅（v1 置 0）
 u32  max_frame
 u16  max_inflight
@@ -150,25 +150,71 @@ u32  max_batch         单次 BATCH 的行数上限（当前 1000，与引擎单
 
 `proto_version` 不兼容 → `ERROR(PROTOCOL, "unsupported protocol version")` 并关闭。
 
-### 6.3 AUTH（0x02）
+### 6.3 AUTH（0x02）——登录第一步
 
 ```
 str username
-str password
-str database           空串 = 默认库（main）
+str database            空串 = 默认库（main）
+str client_nonce        64 位十六进制（32 字节随机）
 ```
 
-### 6.4 AUTH_OK（0x82）
+服务端回 `AUTH_CHALLENGE`（0x83），不会因为用户名不存在而变慢或变样（见 6.6）。
+
+### 6.4 AUTH_CHALLENGE（0x83）
+
+```
+str  salt               账户的 PBKDF2 盐（十六进制文本，引擎原样存储的那个值）
+u32  iterations         迭代次数（当前 60000）
+str  server_nonce       64 位十六进制
+```
+
+### 6.5 AUTH_PROOF（0x03）→ AUTH_OK（0x82）
+
+客户端算：
+
+```
+salted      = PBKDF2-HMAC-SHA256(password_utf8, salt_ascii, iterations, 32)
+client_key  = HMAC-SHA256(salted, "Client Key")
+stored_key  = SHA-256(client_key)
+auth_msg    = "LIDBP/1\x00" + user + "\x00" + db + "\x00" + client_nonce + "\x00"
+              + server_nonce + "\x00" + salt + "\x00" + decimal(iterations)
+client_sig  = HMAC-SHA256(stored_key, auth_msg)
+proof       = client_key XOR client_sig
+```
+
+发 `AUTH_PROOF`：
+
+```
+str  proof              64 位十六进制（32 字节）
+```
+
+服务端用已存的 `salted` 重推 `stored_key`：`SHA-256(proof XOR client_sig)` 必须等于 `stored_key`。
+通过后回 `AUTH_OK`：
 
 ```
 str username
-str scope              admin / write / read
+str scope               admin / write / read
 str database
+str server_signature    64 位十六进制；HMAC-SHA256(HMAC-SHA256(salted,"Server Key"), auth_msg)
 ```
 
-鉴权失败一次即 `ERROR(AUTH_FAILED)` 并**关闭连接**（不做重试窗口，避免在线爆破）。密码走 PBKDF2 校验（与 HTTP/PG 端口同一份账户体系、同一套 `engine.VerifyUser`），**不引入第二套凭据**。
+客户端必须校验 `server_signature`，否则应视为连接被冒充并断开——这一步才是**双向**认证。
 
+### 6.6 为什么是这套结构
+
+与 PostgreSQL 的 SCRAM-SHA-256 是同一个密码学结构（RFC 5802 §3）：口令**不上线**，
+服务端只存 `salted`（也就是引擎里那份 PBKDF2 输出，不需要改库），双方用挑战-应答完成认证。
+两处刻意的偏离：
+
+1. 不做 SASLprep。口令按 UTF-8 原始字节参与 PBKDF2，与建账户时一致；否则非 ASCII 口令会在
+   「建账户」和「登录」两步里被规范化成两个不同的值。
+2. 字段是二进制长度前缀 + 十六进制文本，不是 base64 的 SCRAM 报文体。所以这**不是**线上兼容 PG 的
+   SCRAM，它是自己的协议，只是照抄了它的密码学。
+
+攻击面与取舍：认证失败一次即 `ERROR(AUTH_FAILED, 28P01)` 并**关闭连接**（不给在线爆破留窗口）；
+用户名不存在时服务端用假盐 + 随机 `salted` 照常跑完全部 HMAC，再以同一个错误失败，不泄露账户是否存在。
 `scope = read` 的账户执行写语句在协议层直接拒绝（`ERROR(PERMISSION, 42501)`），不进入执行器。
+明文口令 AUTH 在 0.29.0 已删除，没有回退开关。
 
 ## 7. 执行
 
@@ -340,40 +386,40 @@ u8   tx_status
 | 不做 | 原因 |
 |---|---|
 | 协议内 TLS 握手 | 只做「明文 + 前置 TLS 终结」，避免自己实现 TLS 记录层。生产对外一律经反代/隧道。 |
-| 兼容 PG/MySQL 客户端 | 那正是 0.11.0 删掉 `sqlwire` 的理由：半兼容 = `\d` 没结果、两套凭据、嗅探窗口。要生态就用 9718 的真 PG 网关，要能力就用 9719。 |
+| 兼容 PG/MySQL 客户端 | 那正是 0.11.0 删掉 `sqlwire` 的理由：半兼容 = `\d` 没结果、两套凭据、嗅探窗口。0.29.0 把「生态」那条路也去掉了：一个库一种连法，标准工具连不上是已知代价。 |
 | 服务端推送 `EVENT` | v1 没有变更日志订阅的执行路径，先占位返回 `UNSUPPORTED`，不假装能订阅。 |
 | 硬取消（打断正在跑的扫描） | 需要给 `sqlcore.Exec` 铺 `context` 检查点，跨执行器所有循环，属于独立工程。v1 只做边界取消，并在 §7.8 写明。 |
 | 隐式事务自动 `BEGIN` | 显式优先，避免「忘了 COMMIT 导致连接泄漏锁」。 |
 | 在协议层缓存解析/计划 | `sqlcore` 无 AST 缓存，优化器会改写 AST；缓存需要额外保证跨 stream 并发执行安全。见 §7.5。 |
 | 在协议层施加行策略/列掩码 | **这是当前的缺口，不是设计**，见 §11.1。 |
 
-### 11.1 已知安全边界：9718 / 9719 目前绕过行策略
+### 11.1 已知安全边界：9719 目前绕过行策略
 
 HTTP 入口（`/v2/sql`）给每个会话套了一层 `PolicyStore`，行策略与列掩码是在那里施加的。
 `cmd/lidb` 交给 PG 网关与 LIDBP 网关的却是**未被策略包装的** `sqlcore.DB`
 （`sqlcore.New(sqlcore.EngineStore{S: ds})`）。后果：
 
-- 通过 9718 或 9719、用 `write`/`admin` 账户连上来的客户端，**看不到、也拦不住行策略**；
+- 通过 9719 用 `write`/`admin` 账户连上来的客户端，**看不到、也拦不住行策略**；
   在 HTTP 控制台里被掩码的列，换个端口就能原样读出来。
-- 两个端口的行为一致（PG 网关自 0.27.0 起即如此），不是本协议引入的；
+- 这不是本协议引入的（PG 网关自 0.27.0 起即如此，现已删除）；
   但它把「策略对所有入口生效」这个默认假设打破了。
 
-**在修好之前**：9719 与 9718 只应暴露给可信网络，不要当成「带策略的入口」对外。
+**在修好之前**：9719 只应暴露给可信网络，不要当成「带策略的入口」对外。
 修法是把策略包装挪到连接建立处（按账户打开带策略的 `Session`），与连接数上限、
 只读 scope 一起在握手阶段确定——这属于独立的安全工作项，不在 v1 协议范围内偷偷补。
 
 ## 12. 端口与开关
 
 ```bash
-lidb -addr 0.0.0.0:9712 \
-     -pg-addr 0.0.0.0:9718 \
-     -proto-addr 0.0.0.0:9719 \
+lidb -addr 0.0.0.0:9712 \        # 网页控制台（浏览器用），不是数据库连接方式
+     -proto-addr 0.0.0.0:9719 \  # 唯一的数据库端口：LIDBP/1 + 用户名密码
      -dir /data -web ./web
 ```
 
-不传 `-proto-addr` 则完全不监听（默认关闭，与 `-pg-addr` 一致）。
+0.29.0 起只有这一个数据平面端口：PG 线协议（原 `-pg-addr` 9718）已删除，`POST /v2/sql`
+只保留给网页控制台的 SQL 台（`-sql`），不再作为对外连接方式。不传 `-proto-addr` 就不监听数据库端口。
 ---
 
 ## 13. 实测
 
-同机对比（`9718` PG 端口 vs `9719` LIDBP）、客户端的并发能力差异、以及「串行往返为什么慢 40%」的原因，见 [PROTOCOL-BENCH.md](PROTOCOL-BENCH.md)。那份文档是非规范的，数字会随版本变化；本文只定义协议。
+同机对比（当时的 `9718` PG 端口 vs `9719` LIDBP，PG 端口已在 0.29.0 删除）、客户端的并发能力差异、以及「串行往返为什么慢 40%」的原因，见 [PROTOCOL-BENCH.md](PROTOCOL-BENCH.md)。那份文档是非规范的，数字会随版本变化；本文只定义协议。

@@ -54,7 +54,8 @@ const ReqFlagPage = 1 << 0
 // 操作码。0x00-0x7F 客户端发，0x80-0xFF 服务端发。
 const (
 	OpHello       = 0x01
-	OpAuth        = 0x02
+	OpAuth        = 0x02 // 客户端第一步：用户名 + 库 + client_nonce
+	OpAuthProof   = 0x03 // 客户端第二步：SCRAM 证明
 	OpQuery       = 0x10
 	OpPrepare     = 0x11
 	OpExecute     = 0x12
@@ -69,6 +70,7 @@ const (
 	OpError      = 0x80
 	OpReady      = 0x81
 	OpAuthOK     = 0x82
+	OpAuthChall  = 0x83 // 服务端第一步：salt + 迭代次数 + server_nonce
 	OpRowsHeader = 0x90
 	OpRowBatch   = 0x91
 	OpDone       = 0x92
@@ -197,6 +199,10 @@ type outFrame struct {
 	stream uint16
 	flags  uint8
 	body   []byte
+	// release 是这一帧发出去之前要执行的清理（通常是「把 stream 从 inflight 里摘掉」）。
+	// 它必须在这里做，而不是在写完之后：客户端「收到最后一帧」的下一刻就可能复用这个
+	// stream id，而那一刻服务端如果还没释放，就会被判成「stream 已在飞」——负载一高必然撞上。
+	release func()
 }
 
 // write 写一帧。
@@ -213,6 +219,11 @@ func (fr *framer) writeAll(frames []outFrame) error {
 	fr.wmu.Lock()
 	defer fr.wmu.Unlock()
 	for _, f := range frames {
+		if f.release != nil {
+			// 持写锁执行：释放之后，同一 stream 的新请求即便立刻被接住，
+			// 它的响应也必须等这次 flush 完成才能写出去，顺序不会乱。
+			f.release()
+		}
 		if err := fr.pack(f); err != nil {
 			return err
 		}

@@ -2,6 +2,8 @@ package lidbproto
 
 import (
 	"context"
+	"crypto/subtle"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -159,11 +161,45 @@ func (c *Conn) handshake(opts Options) error {
 	}
 	c.fr.compress = opts.Compress && c.Capabilities&CapCompression != 0
 
+	// SCRAM：先要 salt 与迭代次数，再交证明——口令不上线。
+	nonce, err := newClientNonce()
+	if err != nil {
+		return err
+	}
+	sc := &scramClient{user: opts.User, db: opts.Database, clientNonce: nonce}
 	var a enc
 	a.str(opts.User)
-	a.str(opts.Password)
 	a.str(opts.Database)
+	a.str(nonce)
 	if err := c.writeFrame(OpAuth, 2, 0, a.b); err != nil {
+		return err
+	}
+	f, err = c.fr.read()
+	if err != nil {
+		return err
+	}
+	if f.opcode == OpError {
+		return decodeProtoError(f.body)
+	}
+	if f.opcode != OpAuthChall {
+		return fmt.Errorf("lidbp: expected AUTH_CHALLENGE, got opcode 0x%02x", f.opcode)
+	}
+	d = dec{b: f.body}
+	sc.salt = d.str()
+	sc.iter = int(d.u32())
+	serverNonce := d.str()
+	if d.err != nil {
+		return d.err
+	}
+	if sc.iter <= 0 || sc.iter > 10_000_000 || sc.salt == "" || len(serverNonce) < 16 {
+		return fmt.Errorf("lidbp: server sent an unusable SCRAM challenge")
+	}
+	sc.saltedPW = pbkdf2SHA256([]byte(opts.Password), []byte(sc.salt), sc.iter, scramKeyLen)
+	proof, wantSig := sc.answer(serverNonce)
+
+	var p enc
+	p.str(hex.EncodeToString(proof))
+	if err := c.writeFrame(OpAuthProof, 3, 0, p.b); err != nil {
 		return err
 	}
 	f, err = c.fr.read()
@@ -180,7 +216,18 @@ func (c *Conn) handshake(opts Options) error {
 	_ = d.str() // user
 	c.Scope = d.str()
 	_ = d.str() // database
-	return d.err
+	serverSig, err := hex.DecodeString(d.str())
+	if err != nil {
+		return fmt.Errorf("lidbp: malformed ServerSignature")
+	}
+	if d.err != nil {
+		return d.err
+	}
+	// 双向认证：对面拿不出 ServerSignature，说明它不是知道同一个口令的服务端。
+	if subtle.ConstantTimeCompare(serverSig, wantSig) != 1 {
+		return fmt.Errorf("lidbp: server failed SCRAM verification (possible impersonation)")
+	}
+	return nil
 }
 
 func decodeProtoError(body []byte) *ProtoError {

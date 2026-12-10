@@ -1,9 +1,13 @@
 package lidbproto
 
 import (
+	"bufio"
 	"context"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"sync"
@@ -33,15 +37,10 @@ func startProto(t *testing.T, compress bool) (string, *sqlcore.DB) {
 	t.Cleanup(func() { _ = ln.Close() })
 	srv := &Server{
 		DB: db,
-		Auth: func(u, p string) (string, bool) {
-			switch {
-			case u == "admin" && p == "secret":
-				return "admin", true
-			case u == "reader" && p == "secret":
-				return "read", true
-			}
-			return "", false
-		},
+		Creds: testCreds(map[string][2]string{
+			"admin":  {"secret", "admin"},
+			"reader": {"secret", "read"},
+		}),
 		Compress: compress,
 		Logf:     func(string, ...any) {},
 	}
@@ -505,5 +504,128 @@ func TestFrameRejectsBadInput(t *testing.T) {
 				t.Fatal("server accepted a malformed frame")
 			}
 		})
+	}
+}
+
+// TestStreamReuseImmediately 打的是「stream 释放时机」这个竞态。
+//
+// 客户端可以「收到最后一帧」的下一刻就复用同一个 stream id——协议没有、也不该有
+// 额外的握手。所以服务端必须在**发出最后一帧之前**就把这条 stream 从 inflight 摘掉，
+// 否则紧邻复用会被判成「stream already in flight」。这条用例用原始字节模拟最激进的客户端：
+// 读到 DONE 立刻用同一个 id 再发，不留任何间隔。
+func TestStreamReuseImmediately(t *testing.T) {
+	addr, _ := startProto(t, false)
+	nc, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer nc.Close()
+	br := bufio.NewReader(nc)
+
+	send := func(stream uint16, op byte, body []byte) {
+		t.Helper()
+		var hdr [headerSize]byte
+		hdr[0] = ProtoVersion
+		hdr[1] = 0
+		binary.LittleEndian.PutUint16(hdr[2:4], stream)
+		hdr[4] = op
+		binary.LittleEndian.PutUint32(hdr[6:10], uint32(len(body)))
+		if _, err := nc.Write(append(hdr[:], body...)); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+	// recvUntil 读到 want 为止，返回途中是否见过 ERROR。
+	recvUntil := func(stream uint16, want byte) bool {
+		t.Helper()
+		sawErr := false
+		for {
+			_ = nc.SetReadDeadline(time.Now().Add(5 * time.Second))
+			var hdr [headerSize]byte
+			if _, err := io.ReadFull(br, hdr[:]); err != nil {
+				t.Fatalf("read header: %v", err)
+			}
+			n := binary.LittleEndian.Uint32(hdr[6:10])
+			body := make([]byte, n)
+			if _, err := io.ReadFull(br, body); err != nil {
+				t.Fatalf("read body: %v", err)
+			}
+			if binary.LittleEndian.Uint16(hdr[2:4]) != stream {
+				continue
+			}
+			if hdr[4] == OpError {
+				sawErr = true
+			}
+			if hdr[4] == want {
+				return sawErr
+			}
+		}
+	}
+
+	recvBody := func(stream uint16, want byte) []byte {
+		t.Helper()
+		for {
+			_ = nc.SetReadDeadline(time.Now().Add(5 * time.Second))
+			var hdr [headerSize]byte
+			if _, err := io.ReadFull(br, hdr[:]); err != nil {
+				t.Fatalf("read header: %v", err)
+			}
+			n := binary.LittleEndian.Uint32(hdr[6:10])
+			body := make([]byte, n)
+			if _, err := io.ReadFull(br, body); err != nil {
+				t.Fatalf("read body: %v", err)
+			}
+			if binary.LittleEndian.Uint16(hdr[2:4]) != stream {
+				continue
+			}
+			if hdr[4] == OpError {
+				t.Fatalf("unexpected ERROR while waiting for opcode 0x%02x", want)
+			}
+			if hdr[4] == want {
+				return body
+			}
+		}
+	}
+
+	var e enc
+	e.u16(ProtoVersion)
+	e.str("reuse-test")
+	e.u32(0)
+	send(1, OpHello, e.b)
+	recvUntil(1, OpReady)
+
+	// 认证走 SCRAM 两步（口令不上线），仍然用原始字节说线协议。
+	nonce := strings.Repeat("a", 64)
+	e = enc{}
+	e.str("admin")
+	e.str("main")
+	e.str(nonce)
+	send(1, OpAuth, e.b)
+	ch := recvBody(1, OpAuthChall)
+	d := dec{b: ch}
+	salt := d.str()
+	iter := int(d.u32())
+	serverNonce := d.str()
+	if d.err != nil || iter <= 0 {
+		t.Fatalf("bad AUTH_CHALLENGE iter=%d err=%v", iter, d.err)
+	}
+	cl := &scramClient{user: "admin", db: "main", clientNonce: nonce, salt: salt, iter: iter,
+		saltedPW: pbkdf2SHA256([]byte("secret"), []byte(salt), iter, scramKeyLen)}
+	proof, _ := cl.answer(serverNonce)
+	e = enc{}
+	e.str(hex.EncodeToString(proof))
+	send(1, OpAuthProof, e.b)
+	recvUntil(1, OpAuthOK)
+
+	for i := 0; i < 500; i++ {
+		e = enc{}
+		e.u8(0)
+		e.str("SELECT 1")
+		e.varint(0)
+		e.u32(0)
+		e.u32(0)
+		send(1, OpQuery, e.b)
+		if recvUntil(1, OpDone) {
+			t.Fatalf("第 %d 次紧邻复用 stream 1 被拒：stream 用完必须立刻可复用", i)
+		}
 	}
 }

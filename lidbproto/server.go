@@ -1,6 +1,7 @@
 package lidbproto
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -18,14 +19,12 @@ import (
 // 协议层提前拒绝，而不是让调用方在提交时收到一个半懂不懂的错误。
 const MaxBatchRows = 1000
 
-// AuthFunc 校验用户名密码，成功返回该账户的 scope（admin/write/read）。
-// 传进来的 Auth 由调用方绑定到引擎的 VerifyUser——协议层不碰账户存储。
-type AuthFunc func(user, password string) (scope string, ok bool)
-
-// Server 是 LIDBP/1 服务端。零值不可用，至少要给 DB 与 Auth。
+// Server 是 LIDBP/1 服务端。零值不可用，至少要给 DB 与 Creds。
 type Server struct {
-	DB   *sqlcore.DB
-	Auth AuthFunc
+	DB *sqlcore.DB
+	// Creds 按用户名交出 SCRAM 验证据所需的最小材料。生产用它（engine.ScramCredentials）。
+	Creds CredsFunc
+
 	Logf func(format string, args ...any)
 
 	// MaxFrame 是单帧体上限，0 取 MaxFrameDefault。
@@ -35,6 +34,10 @@ type Server struct {
 	// Compress 允许压缩（仍需客户端在 HELLO 里声明支持）。
 	Compress bool
 }
+
+// CredsFunc 返回 (salt, iter, SaltedPassword, scope, ok)。
+// ok=false 时也必须返回可用的假材料，让服务端照常跑完证明再失败。
+type CredsFunc func(user string) (salt string, iter int, saltedPW []byte, scope string, ok bool)
 
 func (s *Server) logf(format string, args ...any) {
 	if s.Logf != nil {
@@ -108,15 +111,17 @@ type serverConn struct {
 	smu  sync.Mutex // 保护 sess 的读写（事务状态、当前库）
 	txMu sync.Mutex // 事务内语句串行，避免 BEGIN 与 INSERT 交错
 
-	authed   bool
-	user     string
-	scope    string
-	cliCaps  uint32
-	stmts    map[uint32]*preparedStmt
-	cursors  map[uint32]*cursor
-	cmu      sync.Mutex
-	nextStmt uint32
-	nextCur  uint32
+	authed    bool
+	pending   *scramServer // AUTH 与 AUTH_PROOF 之间的中间态；空表示没有进行中的认证
+	pendingDB string
+	user      string
+	scope     string
+	cliCaps   uint32
+	stmts     map[uint32]*preparedStmt
+	cursors   map[uint32]*cursor
+	cmu       sync.Mutex
+	nextStmt  uint32
+	nextCur   uint32
 
 	inflight map[uint16]*reqState
 	imu      sync.Mutex
@@ -178,7 +183,7 @@ func (c *serverConn) dispatch(f frame) bool {
 		c.handleCancel(f)
 		return true
 	}
-	if !c.authed && f.opcode != OpHello && f.opcode != OpAuth && f.opcode != OpPing {
+	if !c.authed && f.opcode != OpHello && f.opcode != OpAuth && f.opcode != OpAuthProof && f.opcode != OpPing {
 		c.sendError(f.stream, CodeAuthFailed, "28000", "authenticate first (AUTH)", "", 'I')
 		return false
 	}
@@ -222,11 +227,11 @@ func (c *serverConn) handle(f frame, rs *reqState) {
 	defer func() {
 		if r := recover(); r != nil {
 			c.srv.logf("lidbp: panic in op 0x%02x: %v", f.opcode, r)
-			c.sendError(f.stream, CodeInternal, "XX000", "internal error", fmt.Sprint(r), c.txStatus())
+			c.sendErrorFinal(f.stream, CodeInternal, "XX000", "internal error", fmt.Sprint(r), c.txStatus())
 		}
 	}()
 	if rs.cancelled.Load() {
-		c.sendError(f.stream, CodeCancelled, "57014", "cancelled before execution", "", c.txStatus())
+		c.sendErrorFinal(f.stream, CodeCancelled, "57014", "cancelled before execution", "", c.txStatus())
 		return
 	}
 	switch f.opcode {
@@ -234,6 +239,8 @@ func (c *serverConn) handle(f frame, rs *reqState) {
 		c.handleHello(f)
 	case OpAuth:
 		c.handleAuth(f)
+	case OpAuthProof:
+		c.handleAuthProof(f)
 	case OpQuery:
 		c.handleQuery(f, rs)
 	case OpPrepare:
@@ -249,14 +256,14 @@ func (c *serverConn) handle(f frame, rs *reqState) {
 	case OpPing:
 		var e enc
 		e.u64(uint64(time.Now().UnixMilli()))
-		_ = c.fr.write(OpPong, f.stream, 0, e.b)
+		_ = c.writeLast(OpPong, f.stream, 0, e.b)
 	case OpDeallocate:
 		c.handleDeallocate(f)
 	case OpSubscribe:
-		c.sendError(f.stream, CodeUnsupport, "0A000", "SUBSCRIBE is not implemented in LIDBP/1",
+		c.sendErrorFinal(f.stream, CodeUnsupport, "0A000", "SUBSCRIBE is not implemented in LIDBP/1",
 			"reserved for change streaming; capability bit is not advertised", c.txStatus())
 	default:
-		c.sendError(f.stream, CodeProtocol, "08P01",
+		c.sendErrorFinal(f.stream, CodeProtocol, "08P01",
 			fmt.Sprintf("unknown opcode 0x%02x", f.opcode), "", c.txStatus())
 	}
 }
@@ -269,11 +276,11 @@ func (c *serverConn) handleHello(f frame) {
 	_ = d.str() // client_name：日志里没用上就不解析出变量
 	caps := d.u32()
 	if d.err != nil {
-		c.sendError(f.stream, CodeProtocol, "08P01", d.err.Error(), "", 'I')
+		c.sendErrorFinal(f.stream, CodeProtocol, "08P01", d.err.Error(), "", 'I')
 		return
 	}
 	if ver != ProtoVersion {
-		c.sendError(f.stream, CodeProtocol, "0A000",
+		c.sendErrorFinal(f.stream, CodeProtocol, "0A000",
 			fmt.Sprintf("unsupported protocol version %d", ver),
 			fmt.Sprintf("server speaks %d", ProtoVersion), 'I')
 		c.close()
@@ -290,43 +297,91 @@ func (c *serverConn) handleHello(f frame) {
 	e.u32(c.srv.maxFrame())
 	e.u16(uint16(c.srv.maxInflight()))
 	e.u32(MaxBatchRows)
-	_ = c.fr.write(OpReady, f.stream, 0, e.b)
+	_ = c.writeLast(OpReady, f.stream, 0, e.b)
 }
 
 func (c *serverConn) handleAuth(f frame) {
 	d := dec{b: f.body}
 	user := d.str()
-	pass := d.str()
 	db := d.str()
-	if d.err != nil {
-		c.sendError(f.stream, CodeProtocol, "08P01", d.err.Error(), "", 'I')
+	nonce := d.str()
+	if d.err != nil || len(nonce) < 16 {
+		c.sendErrorFinal(f.stream, CodeProtocol, "08P01", "malformed AUTH", "", 'I')
 		return
 	}
-	scope := ""
-	ok := false
-	if c.srv.Auth != nil {
-		scope, ok = c.srv.Auth(user, pass)
+	c.pendingDB = db
+
+	var salt string
+	var iter int
+	var saltedPW []byte
+	var scope string
+	known := false
+	if c.srv.Creds != nil {
+		salt, iter, saltedPW, scope, known = c.srv.Creds(user)
+	} else {
+		c.sendErrorFinal(f.stream, CodeAuthFailed, "28P01", "password authentication failed", "", 'I')
+		return
 	}
-	if !ok {
+
+	srv, err := newScramServer(user, db, nonce, salt, iter, saltedPW, known)
+	if err != nil {
+		c.sendErrorFinal(f.stream, CodeInternal, "XX000", "auth setup failed", err.Error(), 'I')
+		return
+	}
+	c.smu.Lock()
+	c.pending = srv
+	c.user, c.scope = user, scope
+	c.smu.Unlock()
+
+	var e enc
+	e.str(srv.salt)
+	e.u32(uint32(iter))
+	e.str(srv.serverNonce)
+	_ = c.writeLast(OpAuthChall, f.stream, 0, e.b)
+}
+
+// handleAuthProof 收客户端证明：验过才建会话，并把 ServerSignature 回给客户端做双向确认。
+func (c *serverConn) handleAuthProof(f frame) {
+	d := dec{b: f.body}
+	// 线上用十六进制传证明与签名：二进制塞进变长字符串字段在各语言里都是坑。
+	proof, err := hex.DecodeString(d.str())
+	if err != nil || len(proof) != scramKeyLen {
+		c.sendErrorFinal(f.stream, CodeProtocol, "08P01", "malformed AUTH_PROOF", "", 'I')
+		return
+	}
+	c.smu.Lock()
+	srv := c.pending
+	user, db := c.user, c.pendingDB
+	c.smu.Unlock()
+	if srv == nil {
+		c.sendErrorFinal(f.stream, CodeProtocol, "08P01", "AUTH_PROOF without AUTH", "", 'I')
+		return
+	}
+	sig, err := srv.verify(proof)
+	c.smu.Lock()
+	c.pending = nil
+	c.smu.Unlock()
+	if err != nil {
 		// 一次失败就断：不给在线爆破留窗口，也不给「这个名字存在」的信号。
-		c.sendError(f.stream, CodeAuthFailed, "28P01", "password authentication failed", "", 'I')
+		c.sendErrorFinal(f.stream, CodeAuthFailed, "28P01", "password authentication failed", "", 'I')
 		c.close()
 		return
 	}
+
 	sess := c.srv.DB.Session()
 	sess.SetDB(db)
 	c.smu.Lock()
 	c.sess = sess
-	c.user = user
-	c.scope = scope
 	c.authed = true
+	scope := c.scope
 	c.smu.Unlock()
 
 	var e enc
 	e.str(user)
 	e.str(scope)
 	e.str(db)
-	_ = c.fr.write(OpAuthOK, f.stream, 0, e.b)
+	e.str(hex.EncodeToString(sig))
+	_ = c.writeLast(OpAuthOK, f.stream, 0, e.b)
 }
 
 // ---------- 执行 ----------
@@ -374,7 +429,7 @@ func (c *serverConn) handleQuery(f frame, rs *reqState) {
 	for i := 0; i < n; i++ {
 		v, err := decodeParam(&d)
 		if err != nil {
-			c.sendError(f.stream, CodeProtocol, "08P01", err.Error(), "", c.txStatus())
+			c.sendErrorFinal(f.stream, CodeProtocol, "08P01", err.Error(), "", c.txStatus())
 			return
 		}
 		params = append(params, v)
@@ -385,7 +440,7 @@ func (c *serverConn) handleQuery(f frame, rs *reqState) {
 		page = 0 // 没声明 PAGE 就不能悄悄开游标
 	}
 	if d.err != nil {
-		c.sendError(f.stream, CodeProtocol, "08P01", d.err.Error(), "", c.txStatus())
+		c.sendErrorFinal(f.stream, CodeProtocol, "08P01", d.err.Error(), "", c.txStatus())
 		return
 	}
 	if !c.checkScopeAt(f.stream, sql) {
@@ -397,7 +452,7 @@ func (c *serverConn) handleQuery(f frame, rs *reqState) {
 		return
 	}
 	if rs.cancelled.Load() {
-		c.sendError(f.stream, CodeCancelled, "57014", "cancelled", "", c.txStatus())
+		c.sendErrorFinal(f.stream, CodeCancelled, "57014", "cancelled", "", c.txStatus())
 		return
 	}
 	c.sendResult(f.stream, res, page)
@@ -407,7 +462,7 @@ func (c *serverConn) handlePrepare(f frame) {
 	d := dec{b: f.body}
 	sql := d.str()
 	if d.err != nil {
-		c.sendError(f.stream, CodeProtocol, "08P01", d.err.Error(), "", c.txStatus())
+		c.sendErrorFinal(f.stream, CodeProtocol, "08P01", d.err.Error(), "", c.txStatus())
 		return
 	}
 	c.smu.Lock()
@@ -443,7 +498,7 @@ func (c *serverConn) handlePrepare(f frame) {
 	for _, cl := range cols {
 		cl.encode(&e)
 	}
-	_ = c.fr.write(OpPrepared, f.stream, 0, e.b)
+	_ = c.writeLast(OpPrepared, f.stream, 0, e.b)
 }
 
 func (c *serverConn) handleExecute(f frame, rs *reqState) {
@@ -455,7 +510,7 @@ func (c *serverConn) handleExecute(f frame, rs *reqState) {
 	for i := 0; i < n; i++ {
 		v, err := decodeParam(&d)
 		if err != nil {
-			c.sendError(f.stream, CodeProtocol, "08P01", err.Error(), "", c.txStatus())
+			c.sendErrorFinal(f.stream, CodeProtocol, "08P01", err.Error(), "", c.txStatus())
 			return
 		}
 		params = append(params, v)
@@ -466,14 +521,14 @@ func (c *serverConn) handleExecute(f frame, rs *reqState) {
 		page = 0
 	}
 	if d.err != nil {
-		c.sendError(f.stream, CodeProtocol, "08P01", d.err.Error(), "", c.txStatus())
+		c.sendErrorFinal(f.stream, CodeProtocol, "08P01", d.err.Error(), "", c.txStatus())
 		return
 	}
 	c.cmu.Lock()
 	st := c.stmts[id]
 	c.cmu.Unlock()
 	if st == nil {
-		c.sendError(f.stream, CodeNotFound, "26000", fmt.Sprintf("statement %d does not exist", id),
+		c.sendErrorFinal(f.stream, CodeNotFound, "26000", fmt.Sprintf("statement %d does not exist", id),
 			"it may have been deallocated, or belonged to another connection", c.txStatus())
 		return
 	}
@@ -486,7 +541,7 @@ func (c *serverConn) handleExecute(f frame, rs *reqState) {
 		return
 	}
 	if rs.cancelled.Load() {
-		c.sendError(f.stream, CodeCancelled, "57014", "cancelled", "", c.txStatus())
+		c.sendErrorFinal(f.stream, CodeCancelled, "57014", "cancelled", "", c.txStatus())
 		return
 	}
 	c.sendResult(f.stream, res, page)
@@ -506,7 +561,7 @@ func (c *serverConn) handleBatch(f frame, rs *reqState) {
 		st := c.stmts[id]
 		c.cmu.Unlock()
 		if st == nil {
-			c.sendError(f.stream, CodeNotFound, "26000", fmt.Sprintf("statement %d does not exist", id), "", c.txStatus())
+			c.sendErrorFinal(f.stream, CodeNotFound, "26000", fmt.Sprintf("statement %d does not exist", id), "", c.txStatus())
 			return
 		}
 		sql = st.sql
@@ -520,7 +575,7 @@ func (c *serverConn) handleBatch(f frame, rs *reqState) {
 		for i := 0; i < pn; i++ {
 			v, err := decodeParam(&d)
 			if err != nil {
-				c.sendError(f.stream, CodeProtocol, "08P01", err.Error(), "", c.txStatus())
+				c.sendErrorFinal(f.stream, CodeProtocol, "08P01", err.Error(), "", c.txStatus())
 				return
 			}
 			set = append(set, v)
@@ -528,7 +583,7 @@ func (c *serverConn) handleBatch(f frame, rs *reqState) {
 		sets = append(sets, set)
 	}
 	if d.err != nil {
-		c.sendError(f.stream, CodeProtocol, "08P01", d.err.Error(), "", c.txStatus())
+		c.sendErrorFinal(f.stream, CodeProtocol, "08P01", d.err.Error(), "", c.txStatus())
 		return
 	}
 	if !c.checkScopeAt(f.stream, sql) {
@@ -536,7 +591,7 @@ func (c *serverConn) handleBatch(f frame, rs *reqState) {
 	}
 	if len(sets) > MaxBatchRows {
 		// 硬拒，不悄悄拆成多个事务：拆了就不原子了，而「原子」是这个 opcode 的全部卖点。
-		c.sendError(f.stream, CodeLimit, "54000",
+		c.sendErrorFinal(f.stream, CodeLimit, "54000",
 			fmt.Sprintf("batch has %d rows, max_batch is %d", len(sets), MaxBatchRows),
 			"split into multiple BATCH calls; each call is one atomic unit", c.txStatus())
 		return
@@ -546,7 +601,7 @@ func (c *serverConn) handleBatch(f frame, rs *reqState) {
 	if c.sess != nil && c.sess.InTx() {
 		c.smu.Unlock()
 		// 显式事务里再套一个隐式事务会变成嵌套语义，宁可明确拒绝。
-		c.sendError(f.stream, CodeProtocol, "25001", "BATCH is not allowed inside an explicit transaction",
+		c.sendErrorFinal(f.stream, CodeProtocol, "25001", "BATCH is not allowed inside an explicit transaction",
 			"commit or roll back the open transaction first", c.txStatus())
 		return
 	}
@@ -563,7 +618,7 @@ func (c *serverConn) handleBatch(f frame, rs *reqState) {
 	// （1 次解析 + 1 次原子落盘）。改写失败或出错才退回逐行。
 	if affected, handled, err := c.batchOnce(sess, sql, sets); handled {
 		if err == nil {
-			_ = c.fr.write(OpDone, f.stream, 0,
+			_ = c.writeLast(OpDone, f.stream, 0,
 				encodeDone(fmt.Sprintf("BATCH %d", len(sets)), affected, false, c.txStatus()))
 			return
 		}
@@ -586,7 +641,7 @@ func (c *serverConn) handleBatch(f frame, rs *reqState) {
 	for i, set := range sets {
 		if rs.cancelled.Load() {
 			_, _ = sess.Exec("ROLLBACK", nil)
-			c.sendError(f.stream, CodeCancelled, "57014", "cancelled during batch",
+			c.sendErrorFinal(f.stream, CodeCancelled, "57014", "cancelled during batch",
 				fmt.Sprintf("rolled back after row %d", i), 'I')
 			return
 		}
@@ -605,7 +660,7 @@ func (c *serverConn) handleBatch(f frame, rs *reqState) {
 		c.sendSQLErrorDetail(f.stream, err, "commit failed; batch rolled back")
 		return
 	}
-	_ = c.fr.write(OpDone, f.stream, 0,
+	_ = c.writeLast(OpDone, f.stream, 0,
 		encodeDone(fmt.Sprintf("BATCH %d", len(sets)), affected, false, c.txStatus()))
 }
 
@@ -631,14 +686,14 @@ func (c *serverConn) handleFetch(f frame) {
 	id := d.u32()
 	maxRows := int(d.u32())
 	if d.err != nil {
-		c.sendError(f.stream, CodeProtocol, "08P01", d.err.Error(), "", c.txStatus())
+		c.sendErrorFinal(f.stream, CodeProtocol, "08P01", d.err.Error(), "", c.txStatus())
 		return
 	}
 	c.cmu.Lock()
 	cur := c.cursors[id]
 	c.cmu.Unlock()
 	if cur == nil {
-		c.sendError(f.stream, CodeNotFound, "34000", fmt.Sprintf("cursor %d does not exist", id), "", c.txStatus())
+		c.sendErrorFinal(f.stream, CodeNotFound, "34000", fmt.Sprintf("cursor %d does not exist", id), "", c.txStatus())
 		return
 	}
 	cur.mu.Lock()
@@ -661,7 +716,7 @@ func (c *serverConn) handleFetch(f frame) {
 		delete(c.cursors, id)
 		c.cmu.Unlock()
 	}
-	out = append(out, outFrame{opcode: OpDone, stream: f.stream,
+	out = append(out, outFrame{opcode: OpDone, stream: f.stream, release: c.freeStream(f.stream),
 		body: encodeDone("FETCH", int64(to), more, c.txStatus())})
 	if err := c.fr.writeAll(out); err != nil {
 		c.srv.logf("lidbp: write fetch: %v", err)
@@ -673,7 +728,7 @@ func (c *serverConn) handleCloseCursor(f frame) {
 	d := dec{b: f.body}
 	id := d.u32()
 	if d.err != nil {
-		c.sendError(f.stream, CodeProtocol, "08P01", d.err.Error(), "", c.txStatus())
+		c.sendErrorFinal(f.stream, CodeProtocol, "08P01", d.err.Error(), "", c.txStatus())
 		return
 	}
 	c.cmu.Lock()
@@ -681,17 +736,17 @@ func (c *serverConn) handleCloseCursor(f frame) {
 	delete(c.cursors, id)
 	c.cmu.Unlock()
 	if !ok {
-		c.sendError(f.stream, CodeNotFound, "34000", fmt.Sprintf("cursor %d does not exist", id), "", c.txStatus())
+		c.sendErrorFinal(f.stream, CodeNotFound, "34000", fmt.Sprintf("cursor %d does not exist", id), "", c.txStatus())
 		return
 	}
-	_ = c.fr.write(OpDone, f.stream, 0, encodeDone("CLOSE CURSOR", 0, false, c.txStatus()))
+	_ = c.writeLast(OpDone, f.stream, 0, encodeDone("CLOSE CURSOR", 0, false, c.txStatus()))
 }
 
 func (c *serverConn) handleDeallocate(f frame) {
 	d := dec{b: f.body}
 	id := d.u32()
 	if d.err != nil {
-		c.sendError(f.stream, CodeProtocol, "08P01", d.err.Error(), "", c.txStatus())
+		c.sendErrorFinal(f.stream, CodeProtocol, "08P01", d.err.Error(), "", c.txStatus())
 		return
 	}
 	c.cmu.Lock()
@@ -699,17 +754,17 @@ func (c *serverConn) handleDeallocate(f frame) {
 	delete(c.stmts, id)
 	c.cmu.Unlock()
 	if !ok {
-		c.sendError(f.stream, CodeNotFound, "26000", fmt.Sprintf("statement %d does not exist", id), "", c.txStatus())
+		c.sendErrorFinal(f.stream, CodeNotFound, "26000", fmt.Sprintf("statement %d does not exist", id), "", c.txStatus())
 		return
 	}
-	_ = c.fr.write(OpDone, f.stream, 0, encodeDone("DEALLOCATE", 0, false, c.txStatus()))
+	_ = c.writeLast(OpDone, f.stream, 0, encodeDone("DEALLOCATE", 0, false, c.txStatus()))
 }
 
 func (c *serverConn) handleCancel(f frame) {
 	d := dec{b: f.body}
 	target := d.u16()
 	if d.err != nil {
-		c.sendError(0, CodeProtocol, "08P01", d.err.Error(), "", c.txStatus())
+		c.sendErrorFinal(0, CodeProtocol, "08P01", d.err.Error(), "", c.txStatus())
 		return
 	}
 	c.imu.Lock()
@@ -718,7 +773,7 @@ func (c *serverConn) handleCancel(f frame) {
 	if rs == nil {
 		// 目标已经结束：回 NOT_FOUND 而不是假装取消成功——
 		// 「发了取消但没生效」是最坑客户端的情形。
-		c.sendError(0, CodeNotFound, "00000", fmt.Sprintf("stream %d is not in flight", target), "", c.txStatus())
+		c.sendErrorFinal(0, CodeNotFound, "00000", fmt.Sprintf("stream %d is not in flight", target), "", c.txStatus())
 		return
 	}
 	rs.cancelled.Store(true)
@@ -729,7 +784,7 @@ func (c *serverConn) handleCancel(f frame) {
 
 func (c *serverConn) sendResult(stream uint16, res *sqlcore.Result, page int) {
 	if res == nil {
-		_ = c.fr.write(OpDone, stream, 0, encodeDone("OK", 0, false, c.txStatus()))
+		_ = c.writeLast(OpDone, stream, 0, encodeDone("OK", 0, false, c.txStatus()))
 		return
 	}
 	if len(res.Columns) == 0 {
@@ -737,7 +792,7 @@ func (c *serverConn) sendResult(stream uint16, res *sqlcore.Result, page int) {
 		if tag == "" {
 			tag = fmt.Sprintf("OK %d", res.Affected)
 		}
-		_ = c.fr.write(OpDone, stream, 0, encodeDone(tag, res.Affected, false, c.txStatus()))
+		_ = c.writeLast(OpDone, stream, 0, encodeDone(tag, res.Affected, false, c.txStatus()))
 		return
 	}
 	types := inferTypes(res)
@@ -758,7 +813,7 @@ func (c *serverConn) sendResult(stream uint16, res *sqlcore.Result, page int) {
 			c.close()
 			return
 		}
-		out = append(out, outFrame{opcode: OpDone, stream: stream,
+		out = append(out, outFrame{opcode: OpDone, stream: stream, release: c.freeStream(stream),
 			body: encodeDone(fmt.Sprintf("SELECT %d", page), 0, true, c.txStatus())})
 		if err := c.fr.writeAll(out); err != nil {
 			c.srv.logf("lidbp: write: %v", err)
@@ -774,7 +829,7 @@ func (c *serverConn) sendResult(stream uint16, res *sqlcore.Result, page int) {
 		c.close()
 		return
 	}
-	out = append(out, outFrame{opcode: OpDone, stream: stream,
+	out = append(out, outFrame{opcode: OpDone, stream: stream, release: c.freeStream(stream),
 		body: encodeDone(fmt.Sprintf("SELECT %d", total), 0, false, c.txStatus())})
 	if err := c.fr.writeAll(out); err != nil {
 		c.srv.logf("lidbp: write: %v", err)
@@ -824,10 +879,31 @@ func (c *serverConn) sendError(stream uint16, code uint32, state, msg, detail st
 	_ = c.fr.write(OpError, stream, 0, encodeError(code, state, msg, detail, tx))
 }
 
+// freeStream 返回「把这条 stream 从 inflight 摘掉」的回调，供最后一帧使用。
+func (c *serverConn) freeStream(stream uint16) func() {
+	return func() {
+		c.imu.Lock()
+		delete(c.inflight, stream)
+		c.imu.Unlock()
+	}
+}
+
+// writeLast 发出一条 stream 的最后一帧：先释放 stream，再 flush。
+// 顺序不能反——客户端收到这一帧后可以立刻复用该 id，服务端必须在那之前认为它已空闲。
+func (c *serverConn) writeLast(opcode byte, stream uint16, flags uint8, body []byte) error {
+	return c.fr.writeAll([]outFrame{{opcode: opcode, stream: stream, flags: flags, body: body, release: c.freeStream(stream)}})
+}
+
+// sendErrorFinal 是「这条 stream 到此结束」的错误；sendError 留给「错误与本次请求无关」
+// 的场合（握手前的拒绝、重复 stream、inflight 满、取消目标不存在），那种情况不能释放别人的 stream。
+func (c *serverConn) sendErrorFinal(stream uint16, code uint32, state, msg, detail string, tx byte) {
+	_ = c.writeLast(OpError, stream, 0, encodeError(code, state, msg, detail, tx))
+}
+
 // checkScopeAt 是 checkScope 的带流版本（错误要回给发起的那条 stream）。
 func (c *serverConn) checkScopeAt(stream uint16, sql string) bool {
 	if c.scope == "read" && sqlcore.IsWriteSQL(sql) {
-		c.sendError(stream, CodePermission, "42501", "permission denied: read-only account", sql, c.txStatus())
+		c.sendErrorFinal(stream, CodePermission, "42501", "permission denied: read-only account", sql, c.txStatus())
 		return false
 	}
 	return true
@@ -842,5 +918,5 @@ func (c *serverConn) sendSQLErrorDetail(stream uint16, err error, detail string)
 	if errors.Is(err, sqlcore.ErrConflict) || strings.Contains(err.Error(), "conflict") || strings.Contains(err.Error(), "retry") {
 		code = CodeConflict
 	}
-	c.sendError(stream, code, sqlcore.SQLState(err), err.Error(), detail, c.txStatus())
+	c.sendErrorFinal(stream, code, sqlcore.SQLState(err), err.Error(), detail, c.txStatus())
 }

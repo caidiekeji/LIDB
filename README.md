@@ -40,9 +40,13 @@ go run ./cmd/lidb -addr :9712 -dir data/lidb -web web
 go run ./cmd/lidb -addr :9712 -dir data/lidb -shards 4 -web web
 ```
 
-**默认端口 9712，说 HTTP**。管理台、JSON API（`/v2/...`）和 SQL 通道（`/v2/sql`）都在这个口上，
-不需要装任何数据库驱动，`curl` 就能跑 SQL。0.27.0 起另有可选的 PostgreSQL 线协议端口
-（`-pg-addr`），0.28.0 起有自家的原生协议端口（`-proto-addr`），两个都不开就是纯 HTTP。
+**数据库只开一个口：`-proto-addr`（LIDBP/1），一个地址 + 用户名 + 密码。** 与 PostgreSQL（5432）、
+MySQL（3306）同一个形状：TCP 线协议、连接内认证、不靠 HTTP 传 SQL。0.29.0 删掉了 `-pg-addr`
+（PG 线协议）与默认开启的 `POST /v2/sql`，同一件事不再有第二条路。
+
+9712 上的 HTTP 只服务一件事：**给人用的网页控制台**（浏览器 + 登录态 + 管理命令），
+它不是数据库连接方式。控制台里的 SQL 台要后端代跑 SQL，所以 `-sql`（默认开）留着一个
+控制台内部接口；给程序连库，只有 `-proto-addr` 这一条路。
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
@@ -57,9 +61,8 @@ go run ./cmd/lidb -addr :9712 -dir data/lidb -shards 4 -web web
 | `-cluster-token` | 空 | 集群端点（投票/心跳/状态）的共享密钥，配了 `-peers` 就必须给 |
 | `-election-timeout` | `2s` | 多久没收到主的心跳就开始竞选 |
 | `-heartbeat-interval` | `300ms` | 主发心跳的间隔 |
-| `-pg-addr` | 空 | PostgreSQL v3 线协议端口（见上），空=不开 |
-| `-proto-addr` | 空 | LIDBP/1 原生协议端口（见上），空=不开 |
-| `-sql` | 开 | 在主端口上开 `POST /v2/sql`，`-sql=false` 只留数据面 API，环境变量 `LIDB_SQL` |
+| `-proto-addr` | 空 | **唯一的数据库端口**，LIDBP/1 线协议（用户名 + 密码，SCRAM），空=不开 |
+| `-sql` | 开 | 只给网页控制台的 SQL 台用（控制台内部接口，不是对外连接方式）；`-sql=false` 连它一起关 |
 | `-migrate` | — | 只做一件事：把旧名的系统表搬成 `__lidb_schema` 后退出（不监听端口） |
 | `-web` | `web` | 管理台静态目录，空字符串则只提供接口 |
 | `LIDB_FSYNC=1` | 关 | 每次提交都 fsync |
@@ -181,61 +184,11 @@ go run ./tools/loadgen -url http://127.0.0.1:9712 -token $KEY -n 3000 -dim 64 -q
 `forbidden`(403) / `not_implemented`(501) / `internal`(500)。
 删除不存在的记录或向量返回 404，不做静默成功。
 
-## PostgreSQL 线协议（0.27.0 起）
+## 原生协议 LIDBP/1（0.28.0 起，0.29.0 起是唯一的数据平面）
 
-除了 HTTP，还能用 PG 的客户端直接连：`psql`、DBeaver、DataGrip、psycopg2、node-postgres、Go 的 `database/sql` + `lib/pq`（GORM 的默认底座）都行。
-这是真的 wire protocol（v3，含 extended query 与二进制结果格式），不是把 HTTP 包一层假协议。
-
-```bash
-# 多开一个端口即可，HTTP 端口行为一点不变
-./lidb -addr :9712 -pg-addr :9718 -dir data/lidb -web web
-
-psql "host=127.0.0.1 port=9718 user=admin password=$ADMIN_PW dbname=main"
-# \l / \dt / \d 背后的 pg_database、pg_class、pg_attribute 查询在协议层直接合成结果，
-# 所以元命令有内容可显示（psql 本身未在本机打包环境里跑过，见 .jie/changelog.md 的验收说明）
-```
-
-```python
-import psycopg2
-conn = psycopg2.connect(host="127.0.0.1", port=9718, user="admin",
-                        password=PW, dbname="main")
-cur = conn.cursor()
-cur.execute("INSERT INTO users (id,name,age) VALUES (%s,%s,%s)", ("u1","alice",30))
-cur.execute("SELECT id, name FROM users WHERE age > %s", (18,))
-print(cur.fetchall())   # [(u1, alice)]  id 是 int，decimal 是 Decimal，bool 是 bool
-```
-
-```go
-// Go：database/sql + lib/pq（GORM 也可以直接套这个连接串）
-db, _ := sql.Open("postgres", "postgres://admin:PW@127.0.0.1:9718/main?sslmode=disable")
-var id int
-var name string
-err := db.QueryRow("SELECT id, name FROM users WHERE age > $1", 18).Scan(&id, &name)
-```
-
-```js
-// node-postgres：连接串和连 PG 一模一样
-import pg from 'pg'
-const client = new pg.Client({ host:'127.0.0.1', port:9718, user:'admin',
-                               password:PW, database:'main' })
-await client.connect()
-const { rows } = await client.query('SELECT id, name FROM users WHERE age > $1', [18])
-```
-
-约定与边界：
-
-- **认证就是 LIDB 的账户**（`admin` 或 `lidbctl user add` 建的账户），不另存一套密码；`scope=read` 的账户写语句会被拒（SQLSTATE `42501`）。
-- **`dbname` 就是库名**：连 `dbname=webdb` 就落在 webdb 库，和 HTTP 的 `db` 字段是同一个东西；`dbname` 省略或写 `postgres` 时用默认库 `main`。
-- **参数化是走 Bind 的真参数**，不是客户端拼字符串；`$1`、`::int`、`::text` 这类写法都能用。
-- **事务**：`BEGIN` / `COMMIT` / `ROLLBACK` 与 HTTP 的 `session` 事务是同一套实现，出错后同 PG 一样进入 aborted 状态，直到回滚。
-- 类型映射：`INT`→int8（64 位；node-postgres 按 bigint 规则回字符串，要数字用 `Number(row.id)`）、`DECIMAL`→numeric（字符串或 Decimal，不丢精度）、`BOOL`→bool、`TEXT`→text。
-- **Describe 是真答的**：`ParameterDescription` + `RowDescription` 在 Describe 阶段就发完（lib/pq 靠它建结果集），Execute 只发 `DataRow`；客户端要二进制结果格式（lib/pq 对 int2/4/8 会自动要）时按声明宽度编码。
-- **不支持**（会明确报错，不会假装成功）：`COPY`、`LISTEN/NOTIFY`、游标、二进制格式参数、`INSERT ... RETURNING`；TLS 也没做——别把 9718 直接暴露到公网，要暴露就在前面放 TLS 终结/跳板。
-
-## 原生协议 LIDBP/1（0.28.0 起）
-
-PG 端口解决的是「现有生态零改动接进来」，代价是 PG 协议本身的三个硬限制：一条连接一次只能一个查询在飞、
-取消要另开一条连接且没有回执、结果是行式的。`-proto-addr` 开的是 LIDB 自己的协议，专门解决这三条：
+LIDB 的数据库连接只有这一种形态：**TCP + 一个端口 + 用户名密码**（SCRAM，口令不上线），
+与 PG、MySQL 同类。PG 线协议在 0.27.0 短暂存在过一版，0.29.0 已删除——一个库只留一种连法。
+它要解决的是 PG 协议的三个硬限制：一条连接一次只能一个查询在飞、取消要另开一条连接且没有回执、结果是行式的：
 
 | 能力 | LIDBP/1 | PG 线协议 |
 |---|---|---|
@@ -245,14 +198,17 @@ PG 端口解决的是「现有生态零改动接进来」，代价是 PG 协议�
 | 服务端游标 | 有（`QueryPage` / `FETCH`） | 不支持 |
 | 取消 | 带内 `CANCEL`，有回执 | 另开连接 + secret key，无回执 |
 | 压缩 | 按帧可选，复用自研 LZ（压不小就不压） | 无 |
-| 现有客户端 | 只有本仓库的 Go / Node 客户端 | psql、DBeaver、psycopg2、node-postgres… |
+| 现有客户端 | 本仓库的 Go / Node 客户端、`lidbctl sql` | 已删除（0.29.0） |
+
+代价要写清楚：**标准工具连不上**（psql、DBeaver、各类 PG 驱动都不行），驱动得用本仓库的，
+或者照 `docs/PROTOCOL.md` 自己实现一个——协议 200 行就能写完，`clients/node/lidbproto.js` 是现成样例。
 
 规范在 [docs/PROTOCOL.md](docs/PROTOCOL.md)（帧格式、opcode、类型编码、并发与事务语义、明确不做什么），
 同机实测对比在 [docs/PROTOCOL-BENCH.md](docs/PROTOCOL-BENCH.md)：**32 路并发快 7–12 倍，串行单发慢约 40%**
 （多出来的开销是「可乱序回收 + 可取消」要付的调度成本）。
 
 ```bash
-./lidb -addr :9712 -pg-addr :9718 -proto-addr :9719 -dir data/lidb -web web
+./lidb -addr :9712 -proto-addr :9719 -dir data/lidb -web web
 ```
 
 Go：
@@ -291,45 +247,48 @@ await c.batch('INSERT INTO t (id,v) VALUES ($1,$2)', [['a', 1], ['b', 2]])
 取消只能在语句边界生效（执行器还没铺 `context`）、`BATCH` 单次上限 1000 行（与引擎单批原子写上限一致）。
 
 **一处必须知道的安全边界**：行策略与列掩码目前只在 HTTP 入口（`/v2/sql`）施加，
-**9718 与 9719 两个端口拿到的都是未套策略的 DB 句柄**——用 `write`/`admin` 账户从这两个端口连进来，
+**9719 拿到的也是未套策略的 DB 句柄**——用 `write`/`admin` 账户从这里连进来，
 能绕过在控制台里配置的行策略直接读到原始数据。这不是 LIDBP 引入的（PG 端口自 0.27.0 起如此），
-但意味着**这两个端口只能暴露给可信网络**，不要当成「带策略的入口」。详见 `docs/PROTOCOL.md` §11.1。
+但意味着**这个端口只能暴露给可信网络**，不要当成「带策略的入口」。详见 `docs/PROTOCOL.md` §11.1。
 
-## SQL 接口（HTTP 自家通道）
+## SQL：一个端口，用户名 + 密码
 
 SQL 执行器在 `internal/sqlcore`，跑在自研引擎之上：**表 = 文档表，列 = JSON 顶层字段，主键是 `id` 列**。
-对外有三种接入口，互不替代：HTTP 上的 `POST /v2/sql`（控制台与脚本用它，**唯一施加行策略/列掩码的入口**）、
-`-pg-addr` 的 PG 线协议（psql/DBeaver/驱动用它）、`-proto-addr` 的 LIDBP/1（自家客户端用它，见上一节）。
-HTTP 通道的鉴权就是数据面那同一把 API Key：
+程序连库只有一条路——`-proto-addr` 上的 **LIDBP/1**：TCP 线协议、一个端口、用户名 + 密码，
+和 PostgreSQL 的 5432、MySQL 的 3306 是同一个形状。`POST /v2/sql` 与 PG 线协议都不再是对外连接方式
+（前者只剩给网页控制台里的 SQL 台用）。
 
 ```bash
-# 启动（默认就这样，什么也不用配）
-./lidb -addr :9712 -dir data/lidb -web web
+# 启动：数据库端口 + 控制台端口
+./lidb -addr :9712 -proto-addr :9719 -dir data/lidb -web web
 
-# 一条语句：curl 就够
+# 命令行交互式（运维面：走控制台端口 + admin Key，不是数据面连接）
+lidbctl sql -key $KEY            # \dt 列表 · \d users 看结构 · \q 退出
+lidbctl sql -key $KEY -c "SELECT 1"
+
+# 任意语言：连 127.0.0.1:9719，说 LIDBP/1（Go 客户端见 clients/go，Node 见 clients/node）
+```
+
+```go
+conn, err := lidbproto.Dial(lidbproto.Options{
+    Addr: "127.0.0.1:9719", User: "admin", Password: os.Getenv("LIDB_PASSWORD"), Database: "main",
+})
+res, err := conn.Query(ctx, "SELECT id, name FROM users WHERE age > $1", sqlcore.IntVal(18))
+```
+
+认证是 SCRAM 结构：口令不上线，服务端只存 PBKDF2 输出，双方用挑战-应答互证。
+详见 [`docs/PROTOCOL.md`](docs/PROTOCOL.md) §6。
+
+`lidbctl sql` 与网页控制台是**同一层东西**：给人用的运维面，鉴权用登录态/Key，会经过危险操作守卫。
+程序连库请用 9719（LIDBP），那条路上没有危险守卫，DDL 会直接执行。
+
+文件 `README` 下面这段是**控制台内部接口**的说明，保留是为了维护控制台，不是给应用连库用的：
+
+```bash
+# 仅当你在改控制台本身时才会用到（-sql 默认开，只服务于 /web 里的 SQL 台）
 curl -s -X POST http://127.0.0.1:9712/v2/sql \
   -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
   -d '{"sql":"SELECT id, name FROM users ORDER BY id"}'
-
-# 参数化 + 命令行外壳（自带表格渲染、DESCRIBE、交互式终端）
-lidbctl sql -key $KEY -c "INSERT INTO users (id,name,age) VALUES ($1,$2,$3)"   # 参数走 params 数组
-lidbctl sql -key $KEY            # 进交互式：\dt 列表，\d users 看结构，\q 退出
-```
-
-返回就是 JSON：`{"columns":[…],"rows":[[…]],"tag":"SELECT 3","affected":0}`，
-`NULL` 是 JSON `null`（不是空串），整数不会被转成浮点。任何语言只要能发 HTTP 就能用：
-
-```python
-import json, urllib.request
-def sql(q, params=None):
-    req = urllib.request.Request("http://127.0.0.1:9712/v2/sql",
-        data=json.dumps({"sql": q, "params": params or []}).encode(),
-        headers={"Authorization": "Bearer " + KEY, "Content-Type": "application/json"})
-    return json.loads(urllib.request.urlopen(req).read())
-
-sql("CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT, age INT)")
-sql("INSERT INTO users (id,name,age) VALUES ($1,$2,$3)", ["u1", "alice", 30])
-print(sql("SELECT id, name FROM users WHERE age > $1", [18])["rows"])
 ```
 
 支持的语句：`CREATE TABLE`、`DROP TABLE`、`CREATE [UNIQUE] INDEX`（单列与复合）、**`ALTER TABLE`（加列/删列/改列名/改表名）**、

@@ -579,3 +579,29 @@ func (e *Engine) RevokeAllKeysExcept(keep []string) (int, error) {
 	}
 	return n, nil
 }
+
+// ScramCredentials 交出「验证 SCRAM 证明所需的最小信息」：salt、迭代次数、
+// 以及 SaltedPassword（即新建账户时 PBKDF2 的输出，落库字段叫 Hash）。
+//
+// 为什么不复用 VerifyUser：那条路要客户端把明文密码发上来，服务端再算一遍；
+// 而 SCRAM 的价值正是密码不上线——客户端自己算 SaltedPassword，服务端只用
+// 已存的 SaltedPassword 重新推出 StoredKey/ServerKey 来验证明文为零的证明。
+//
+// 账户不存在或已禁用时返回 (dummySalt, defaultIter, 随机 32 字节, "", false, false)：
+// 调用方照常走完挑战-证明，最后以同一个错误失败，避免用响应速度或错误码区分
+// 「用户不存在」和「密码错」。
+func (e *Engine) ScramCredentials(name string) (salt string, iter int, saltedPW []byte, scope string, mustChange, ok bool) {
+	u, found := e.getUser(name)
+	if found && !u.Disabled && u.Hash != "" {
+		if b, err := hex.DecodeString(u.Hash); err == nil && len(b) == 32 {
+			it := u.Iter
+			if it <= 0 {
+				it = DefaultPBKDF2Iter
+			}
+			return u.Salt, it, b, u.Scope, u.MustChange, true
+		}
+	}
+	fake := make([]byte, 32)
+	_, _ = rand.Read(fake)
+	return "00000000000000000000000000000000", DefaultPBKDF2Iter, fake, "", false, false
+}

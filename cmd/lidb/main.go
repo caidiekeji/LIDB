@@ -25,7 +25,6 @@ import (
 	"github.com/caidiekeji/LIDB/internal/arc"
 	"github.com/caidiekeji/LIDB/internal/cluster"
 	"github.com/caidiekeji/LIDB/internal/engine"
-	"github.com/caidiekeji/LIDB/internal/pgwire"
 	"github.com/caidiekeji/LIDB/internal/repl"
 	"github.com/caidiekeji/LIDB/internal/shard"
 	"github.com/caidiekeji/LIDB/internal/sqlcore"
@@ -90,7 +89,6 @@ func main() {
 	sqlOn := flag.Bool("sql", envBool("LIDB_SQL", true), "serve POST /v2/sql on the main port (default on)")
 	// PostgreSQL v3 线协议监听地址。空=关闭。故意用独立端口而不是在主端口嗅探：
 	// 嗅探会给每个连接加一个「等客户端先说话」的窗口，也会让 HTTP 行为对不明客户端不确定。
-	pgAddr := flag.String("pg-addr", envOr("PG_ADDR", ""), "PostgreSQL v3 wire protocol listen address (empty = off)")
 	// LIDB 原生协议 LIDBP/1 监听地址（见 docs/PROTOCOL.md）。同样独立端口、默认关闭。
 	// 与 PG 端口并存：PG 管生态兼容，LIDBP 管自家客户端的能力（多路复用/列式批量/原子批处理/游标/带内取消）。
 	protoAddr := flag.String("proto-addr", envOr("PROTO_ADDR", ""), "LIDBP/1 native protocol listen address (empty = off)")
@@ -590,40 +588,15 @@ If you accept the data loss and only want automatic leader election, restart wit
 	if sqlDB != nil {
 		app = app.WithSQL(sqlDB) // POST /v2/sql：不装驱动也能跑 SQL 的自家通道
 	}
-	// PG 线协议：让 psql / DBeaver / psycopg2 / node-postgres 直接连。
-	// 认证复用现有账户表，scope 决定读写，不新增第二套凭据。
-	if sqlDB != nil && *pgAddr != "" {
-		verifier, ok := store.(interface {
-			VerifyUser(string, string) (engine.Session, bool)
-		})
-		if !ok {
-			log.Fatalf("-pg-addr: 当前存储不支持账户校验")
-		}
-		pgLn, err := net.Listen("tcp", *pgAddr)
-		if err != nil {
-			log.Fatalf("-pg-addr listen %s: %v", *pgAddr, err)
-		}
-		pgw := &pgwire.Server{DB: sqlDB, Auth: func(u, p string) (string, bool) {
-			sess, ok := verifier.VerifyUser(u, p)
-			if !ok {
-				return "", false
-			}
-			return sess.Scope, true
-		}}
-		go func() {
-			log.Printf("postgres wire protocol on %s (psql / DBeaver / psycopg2)", *pgAddr)
-			if err := pgw.Serve(pgLn); err != nil {
-				log.Printf("pgwire: %v", err)
-			}
-		}()
-	}
-	// 原生协议端口：账户体系与 PG 端口共用同一份 VerifyUser，不新增凭据。
+	// 唯一的数据库接入端口：LIDBP/1。一个端口、用户名 + 密码，口令不上线（SCRAM），
+	// 不再并行提供 PG 线协议或 HTTP SQL —— 同一件事只留一条路。
 	if sqlDB != nil && *protoAddr != "" {
-		verifier, ok := store.(interface {
-			VerifyUser(string, string) (engine.Session, bool)
+		// 认证走 SCRAM：只交出「验证明所需的最小材料」，口令不上线。
+		credSrc, ok := store.(interface {
+			ScramCredentials(string) (string, int, []byte, string, bool, bool)
 		})
 		if !ok {
-			log.Fatalf("-proto-addr: 当前存储不支持账户校验")
+			log.Fatalf("-proto-addr: 当前存储不支持 SCRAM 凭据导出")
 		}
 		pln, err := net.Listen("tcp", *protoAddr)
 		if err != nil {
@@ -631,12 +604,9 @@ If you accept the data loss and only want automatic leader election, restart wit
 		}
 		psrv := &lidbproto.Server{
 			DB: sqlDB,
-			Auth: func(u, p string) (string, bool) {
-				sess, ok := verifier.VerifyUser(u, p)
-				if !ok {
-					return "", false
-				}
-				return sess.Scope, true
+			Creds: func(u string) (string, int, []byte, string, bool) {
+				salt, iter, salted, scope, _, ok := credSrc.ScramCredentials(u)
+				return salt, iter, salted, scope, ok
 			},
 			Compress: true,
 			Logf:     log.Printf,

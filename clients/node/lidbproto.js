@@ -6,6 +6,7 @@
 // 这个文件完全按 docs/PROTOCOL.md 写，没有参考 internal/lidbproto 的实现细节。
 
 const net = require('net');
+const crypto = require('crypto');
 
 const VERSION = 0x01;
 const FLAG_COMPRESSED = 0x01;
@@ -13,10 +14,10 @@ const FLAG_CHECKSUM = 0x02;
 const FLAG_MORE = 0x04;
 
 const OP = {
-  HELLO: 0x01, AUTH: 0x02,
+  HELLO: 0x01, AUTH: 0x02, AUTH_PROOF: 0x03,
   QUERY: 0x10, PREPARE: 0x11, EXECUTE: 0x12, BATCH: 0x13,
   FETCH: 0x14, CLOSE_CURSOR: 0x15, PING: 0x16, CANCEL: 0x17, DEALLOCATE: 0x18,
-  ERROR: 0x80, READY: 0x81, AUTH_OK: 0x82,
+  ERROR: 0x80, READY: 0x81, AUTH_OK: 0x82, AUTH_CHALLENGE: 0x83,
   ROWS_HEADER: 0x90, ROW_BATCH: 0x91, DONE: 0x92, PREPARED: 0x93, PONG: 0x94,
 };
 
@@ -147,15 +148,46 @@ class Conn {
 
     for (let i = 1; i <= this.maxInflight; i++) this.free.push(i);
 
+    // SCRAM：口令不上线。与服务端共享的是推导出来的密钥，不是密码本身。
+    const user = opts.user || '';
+    const db = opts.database || '';
+    const clientNonce = crypto.randomBytes(32).toString('hex');
     const a = new Enc();
-    a.str(opts.user || '').str(opts.password || '').str(opts.database || '');
+    a.str(user).str(db).str(clientNonce);
     this.sock.write(frame(OP.AUTH, 2, a.body()));
-    const ok = await this._await(2);
+    const ch = await this._await(2);
+    if (ch.op === OP.ERROR) throw ch.err;
+    if (ch.op !== OP.AUTH_CHALLENGE) throw new Error(`lidbp: 期望 AUTH_CHALLENGE，收到 0x${ch.op.toString(16)}`);
+    const cd = new Dec(ch.body);
+    const salt = cd.str();
+    const iter = cd.u32();
+    const serverNonce = cd.str();
+    if (!salt || !iter || iter > 10000000) throw new Error('lidbp: 服务端的 SCRAM 挑战不可用');
+
+    // 引擎里存的就是 PBKDF2-HMAC-SHA256 的输出，所以这里算的 salted 与服务端存的同一个值。
+    const salted = crypto.pbkdf2Sync(String(opts.password || ''), salt, iter, 32, 'sha256');
+    const clientKey = crypto.createHmac('sha256', salted).update('Client Key').digest();
+    const storedKey = crypto.createHash('sha256').update(clientKey).digest();
+    const authMsg = Buffer.from(
+      `LIDBP/1\x00${user}\x00${db}\x00${clientNonce}\x00${serverNonce}\x00${salt}\x00${iter}`, 'utf8');
+    const clientSig = crypto.createHmac('sha256', storedKey).update(authMsg).digest();
+    const proof = Buffer.alloc(32);
+    for (let i = 0; i < 32; i++) proof[i] = clientKey[i] ^ clientSig[i];
+    const serverKey = crypto.createHmac('sha256', salted).update('Server Key').digest();
+    const wantSig = crypto.createHmac('sha256', serverKey).update(authMsg).digest('hex');
+
+    const p = new Enc();
+    p.str(proof.toString('hex')); // 线上一律十六进制，避免二进制塞进变长字符串字段
+    this.sock.write(frame(OP.AUTH_PROOF, 3, p.body()));
+    const ok = await this._await(3);
     if (ok.op === OP.ERROR) throw ok.err;
+    if (ok.op !== OP.AUTH_OK) throw new Error(`lidbp: 期望 AUTH_OK，收到 0x${ok.op.toString(16)}`);
     const ad = new Dec(ok.body);
     ad.str();
     this.scope = ad.str();
     this.database = ad.str();
+    const sig = ad.str();
+    if (sig !== wantSig) throw new Error('lidbp: 服务端的 ServerSignature 不符，可能是冒充者');
   }
 
   _await(stream) {

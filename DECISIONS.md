@@ -1412,3 +1412,43 @@ prepared 复用与释放/批处理原子回滚与行号定位/超限拒绝且不
 不串台/连续取消后连接仍可用/压缩还原/只读账户 42501/事务跨 stream/**畸形帧直接断开**。
 另有 3 条 `fastBatchSQL` 用例（1 组必须匹配 + 9 组必须不匹配）。
 跨语言：`clients/node/lidbproto.js`（零依赖，按规范独立实现）跑通建表/批量/游标/并发/回滚。
+
+## ADR-062：数据库只开一个口，认证改成 SCRAM（0.29.0）
+
+**背景**：0.28.0 同时存在三条客户端面入口——9712 的 `POST /v2/sql`、9718 的 PG v3 线协议、
+9719 的 LIDBP/1。同一个库有三种连法，凭据两套（API Key 与用户名密码），
+行策略只覆盖 HTTP 一条。这是设计失误，不是特性：**同一件事只该有一条路**。
+
+**决定**：
+
+1. **删除 PG 线协议**（`internal/pgwire`、`-pg-addr` 9718）。它存在的理由（"现有生态零改动接进来"）
+   与"一个库一种连法"直接冲突，按后者取舍。代价如实写：psql / DBeaver / psycopg2 / node-postgres
+   都连不上了，驱动只能用本仓库的 Go / Node 客户端，或者照 `docs/PROTOCOL.md` 自己写。
+2. **LIDBP/1 是唯一的数据平面**：TCP、一个端口、用户名 + 密码，和 PG 5432 / MySQL 3306 同形状。
+3. **`POST /v2/sql` 降为控制台内部接口**：网页控制台是浏览器，不会说 LIDBP，它需要一个后端；
+   这个接口只为它存在，`-sql` 开关可关，不再作为对外连接方式写进文档。
+   `lidbctl sql` 属于同一层（运维面，走登录态/Key，经过危险守卫），不是数据面客户端。
+4. **认证从明文口令 AUTH 换成 SCRAM 结构**：`AUTH → AUTH_CHALLENGE → AUTH_PROOF → AUTH_OK`，
+   口令不上线，双向认证（客户端必须校验 `ServerSignature`）。明文 AUTH 直接删除，不留回退开关——
+
+**为什么不兼容 PG 的 SCRAM 报文**：引擎里存的就是 `PBKDF2-HMAC-SHA256(password, salt, 60000, 32)`，
+它恰好等于 SCRAM 的 `SaltedPassword`，所以密码学部分可以零改动复用（不改库、不加列）。
+但 REPORT 体（base64 + SASLprep + `n,,`）是 PG 特有的封装，抄它没有收益：我们不做 SASLprep
+（口令按 UTF-8 原始字节，与建账户一致），字段用二进制长度前缀 + 十六进制。**照抄的是密码学结构，不是报文格式**，
+文档里不许写成"兼容 PG 的 SCRAM"。
+
+**顺带修掉的真 bug（0.28.0 遗留）**：stream 释放时机早于响应 flush，客户端收到 `DONE` 立刻复用同一
+stream id 会被判成"already in flight"。修法是 `outFrame` 带 `release` 回调，在**持写锁、flush 之前**执行，
+保证"释放后新请求的响应必须排在本次 flush 之后"。回归用例 `TestStreamReuseImmediately`
+（原始字节、紧邻复用 stream 1 共 500 次）：回退修复必挂（`read header: EOF`），修复后绿。
+
+**已知遗留（未做，不许假装做了）**：
+
+- 行策略/列掩码仍只施加在 HTTP 入口，9719 拿到的是裸 `Session`。修法是把策略包装挪到连接建立处。
+- 危险操作守卫（`sqlcore.Danger`）只在 api2 里拦，9719 上 `DROP TABLE` 直接执行。协议需要一个
+  "已确认"字段才能真正对齐，属于下一版。
+- `lidbctl sql` 仍走 HTTP（运维面），跨平台安装包里的 CLI 与数据面客户端是两种东西。
+
+**验收**：`go test ./... -count=1` 全绿（pgwire 包随删除消失）；`go test ./lidbproto/ -race` 绿；
+新增 SCRAM 用例 5 条（结构自证 / 线上握手 / 失败断连 / 无 AUTH 的 PROOF / Go 客户端全链路）；
+Node 客户端（`node:crypto` 的 `pbkdf2Sync`）跑通建表/批量/游标/并发/回滚，说明规范能被第三方独立实现。
