@@ -1,7 +1,7 @@
 name: release
 
-# 打 tag（v*）就出六平台包并挂到 GitHub Release；也可以手动触发。
-# 纯标准库、无 cgo，所以六个目标都能在 ubuntu 上交叉编译，不需要矩阵。
+# 打 tag（v*）就出七平台包并挂到 GitHub Release；也可以手动触发。
+# 纯标准库、无 cgo，所以七个目标（含 linux/armv7）都能在 ubuntu 上交叉编译，不需要矩阵。
 on:
   push:
     tags: ["v*"]
@@ -37,7 +37,7 @@ jobs:
       - name: 单元测试
         run: go test ./internal/... -count=1
 
-      - name: 交叉编译六平台
+      - name: 交叉编译七平台
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: ./scripts/release.sh

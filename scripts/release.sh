@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 交叉编译发布包：linux / windows / darwin × amd64 / arm64。
+# 交叉编译发布包：linux / windows / darwin × amd64 / arm64，另加 linux/armv7（32 位 ARM）。
 #
 # 纯 Go 标准库实现，没有 cgo，所以不需要目标平台的 C 工具链，任何一台机器都能交叉编译。
 # 产物：dist/lidb-<version>-<os>-<arch>/ 目录 + 同名 .tar.gz（windows 为 .zip）。
@@ -35,11 +35,22 @@ for d in "$OUT"/lidb-"$VERSION"-*; do
   fi
 done
 
-targets="linux/amd64 linux/arm64 windows/amd64 windows/arm64 darwin/amd64 darwin/arm64"
+targets="linux/amd64 linux/arm64 linux/armv7 windows/amd64 windows/arm64 darwin/amd64 darwin/arm64"
 
 for t in $targets; do
   os="${t%/*}"
   arch="${t#*/}"
+
+  # linux/armv7 是 32 位 ARM（GOARCH=arm + GOARM=7）：电视盒子、老树莓派这类设备。
+  # 它们的内核与用户态都是 32 位，arm64 的包在上面直接 Exec format error，
+  # 所以必须单列一个目标；包名写 armv7 而不是 arm，让人一眼看出是硬浮点 v7。
+  goarch="$arch"
+  goarm=""
+  if [ "$arch" = "armv7" ]; then
+    goarch="arm"
+    goarm="7"
+  fi
+
   name="lidb-${VERSION}-${os}-${arch}"
   dir="$OUT/$name"
   mkdir -p "$dir"
@@ -48,12 +59,15 @@ for t in $targets; do
   [ "$os" = "windows" ] && ext=".exe"
 
   echo "==> $name"
-  GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" -o "$dir/lidb$ext" ./cmd/lidb
-  GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" -o "$dir/lidbctl$ext" ./cmd/lidbctl
-  GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" -o "$dir/replica$ext" ./cmd/replica
+  GOOS="$os" GOARCH="$goarch" GOARM="$goarm" CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" -o "$dir/lidb$ext" ./cmd/lidb
+  GOOS="$os" GOARCH="$goarch" GOARM="$goarm" CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" -o "$dir/lidbctl$ext" ./cmd/lidbctl
+  GOOS="$os" GOARCH="$goarch" GOARM="$goarm" CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" -o "$dir/replica$ext" ./cmd/replica
 
   # 管理台是静态文件，各平台共用同一份
   cp -r web "$dir/web"
+  # 装成服务（独立账户、密钥、自签 TLS）用的脚本，跟着包一起发，
+  # 免得下载下来的人还要另外去仓库里取；解压即用的场景用不到它。
+  cp deploy/install.sh "$dir/install.sh" && chmod 755 "$dir/install.sh"
   cp USAGE.md "$dir/USAGE.md" 2>/dev/null || true
   cp LICENSE "$dir/LICENSE" 2>/dev/null || true
 
