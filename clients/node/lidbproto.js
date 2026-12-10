@@ -8,7 +8,8 @@
 const net = require('net');
 const crypto = require('crypto');
 
-const VERSION = 0x02; // 0.29.0 起：帧头首字节 = 协议版本，v2 = SCRAM 认证
+const WIRE = 0x01;      // 帧信封格式（帧头首字节魔数），帧形状没变过
+const VERSION = 0x02;   // 协议语义版本（HELLO 里协商）：v2 = SCRAM 认证
 const FLAG_COMPRESSED = 0x01;
 const FLAG_CHECKSUM = 0x02;
 const FLAG_MORE = 0x04;
@@ -87,7 +88,7 @@ class Dec {
 // ---------- 帧 ----------
 function frame(op, stream, body, flags) {
   const h = Buffer.allocUnsafe(10);
-  h.writeUInt8(VERSION, 0);
+  h.writeUInt8(WIRE, 0);
   h.writeUInt8((flags || 0) & 0xff, 1);
   h.writeUInt16LE(stream, 2);
   h.writeUInt8(op, 4);
@@ -198,7 +199,7 @@ class Conn {
     this.buf = this.buf.length ? Buffer.concat([this.buf, chunk]) : chunk;
     for (;;) {
       if (this.buf.length < 10) return;
-      if (this.buf.readUInt8(0) !== VERSION) { this.sock.destroy(); return; }
+      if (this.buf.readUInt8(0) !== WIRE) { this.sock.destroy(); return; }
       const flags = this.buf.readUInt8(1);
       const stream = this.buf.readUInt16LE(2);
       const op = this.buf.readUInt8(4);

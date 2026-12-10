@@ -525,7 +525,7 @@ func TestStreamReuseImmediately(t *testing.T) {
 	send := func(stream uint16, op byte, body []byte) {
 		t.Helper()
 		var hdr [headerSize]byte
-		hdr[0] = ProtoVersion
+		hdr[0] = WireFormat
 		hdr[1] = 0
 		binary.LittleEndian.PutUint16(hdr[2:4], stream)
 		hdr[4] = op

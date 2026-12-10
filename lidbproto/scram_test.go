@@ -56,7 +56,7 @@ func dialRaw(t *testing.T, addr string) *rawConn {
 func (c *rawConn) send(stream uint16, op byte, body []byte) {
 	c.t.Helper()
 	var hdr [headerSize]byte
-	hdr[0] = ProtoVersion
+	hdr[0] = WireFormat
 	binary.LittleEndian.PutUint16(hdr[2:4], stream)
 	hdr[4] = op
 	binary.LittleEndian.PutUint32(hdr[6:10], uint32(len(body)))

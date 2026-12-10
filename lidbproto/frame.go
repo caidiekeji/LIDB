@@ -21,11 +21,15 @@ import (
 	"github.com/caidiekeji/LIDB/internal/arc"
 )
 
-// ProtoVersion 是当前线协议版本。破坏性变更才 +1。
+// WireFormat 是帧信封格式（帧头首字节的魔数）。帧形状没变过，所以它一直是 1。
+const WireFormat = 1
+
+// ProtoVersion 是协议语义版本，在 HELLO 里协商。破坏性变更才 +1。
 //
-// v2（0.29.0）：认证从明文 AUTH 换成 SCRAM（AUTH → AUTH_CHALLENGE → AUTH_PROOF），
-// 帧头首字节因此从 0x01 变成 0x02——老客户端连上来会在第一帧就被明确拒掉，
-// 而不是收到一句含糊的「malformed AUTH」。
+// v2（0.29.0）：认证从明文 AUTH 换成 SCRAM（AUTH → AUTH_CHALLENGE → AUTH_PROOF）。
+// 语义变了但帧形状没变，所以只升这个号：v1 客户端在 HELLO 就会收到
+// 「unsupported protocol version 1」，而不是一句含糊的 malformed AUTH，
+// 也不会只看到一个断连。
 const ProtoVersion = 2
 
 // 帧头常量。
@@ -149,8 +153,8 @@ func (fr *framer) read() (frame, error) {
 	if _, err := io.ReadFull(fr.br, hdr[:]); err != nil {
 		return frame{}, err
 	}
-	if hdr[0] != ProtoVersion {
-		return frame{}, fmt.Errorf("%w: got 0x%02x want 0x%02x", errBadVersion, hdr[0], ProtoVersion)
+	if hdr[0] != WireFormat {
+		return frame{}, fmt.Errorf("%w: got 0x%02x want 0x%02x", errBadVersion, hdr[0], WireFormat)
 	}
 	flags := hdr[1]
 	if flags&^byte(flagKnown) != 0 {
@@ -252,7 +256,7 @@ func (fr *framer) pack(f outFrame) error {
 		}
 	}
 	var hdr [headerSize]byte
-	hdr[0] = ProtoVersion
+	hdr[0] = WireFormat
 	hdr[1] = flags
 	binary.LittleEndian.PutUint16(hdr[2:4], stream)
 	hdr[4] = opcode

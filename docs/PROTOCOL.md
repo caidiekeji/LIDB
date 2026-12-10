@@ -1,6 +1,6 @@
 # LIDBP 协议规范（版本 2，0.29.0 起）
 
-版本：1（wire version = `0x01`）
+版本：2（帧信封 `0x01`，协商版本 2；0.28.0 的 v1 用明文 AUTH，已废弃）
 默认端口：**9719**（`-proto-addr`）
 状态：已实现于 `internal/lidbproto`，Go 客户端在 `internal/lidbproto/client`，Node 客户端见 `clients/node/lidbproto.js`。
 
@@ -38,7 +38,7 @@
 
 ```
 偏移  宽度  字段        说明
- 0     1    version    必须为 0x01；不匹配 → ERROR(PROTOCOL) 后关闭
+ 0     1    version    帧信封魔数，必须为 0x01（帧形状没变过）；不匹配 → 断开
  1     1    flags      bit0 COMPRESSED / bit1 CHECKSUM / bit2 MORE；bit3..7 必须为 0
  2     2    stream     0 = 控制通道（CANCEL 等）；1..65535 = 请求号
  4     1    opcode     见 §3
@@ -132,7 +132,7 @@ varint row_count
 ### 6.1 HELLO（0x01）
 
 ```
-u16  proto_version     客户端最高版本，当前 1
+u16  proto_version     客户端最高版本，当前 2；1 = 0.28.0 的明文 AUTH，服务端回 ERROR 并断开
 str  client_name       如 "lidbgo/0.29.0"
 u32  capabilities      bit0 客户端支持压缩（0 表示不压）
 ```
@@ -140,7 +140,7 @@ u32  capabilities      bit0 客户端支持压缩（0 表示不压）
 ### 6.2 READY（0x81）
 
 ```
-u16  proto_version     服务端选定版本（=1）
+u16  proto_version     服务端选定版本（=2）
 str  server_version    如 "LIDB 0.29.0"
 u32  capabilities      bit0 允许压缩 / bit1 支持游标 / bit2 支持 BATCH / bit3 变更订阅（v1 置 0）
 u32  max_frame
