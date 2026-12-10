@@ -181,8 +181,8 @@ go run ./tools/loadgen -url http://127.0.0.1:9712 -token $KEY -n 3000 -dim 64 -q
 
 ## PostgreSQL 线协议（0.27.0 起）
 
-除了 HTTP，还能用 PG 的客户端直接连：`psql`、DBeaver、DataGrip、psycopg2、node-postgres、GORM 的 postgres 驱动都行。
-这是真的 wire protocol（v3，含 extended query），不是把 HTTP 包一层假协议。
+除了 HTTP，还能用 PG 的客户端直接连：`psql`、DBeaver、DataGrip、psycopg2、node-postgres、Go 的 `database/sql` + `lib/pq`（GORM 的默认底座）都行。
+这是真的 wire protocol（v3，含 extended query 与二进制结果格式），不是把 HTTP 包一层假协议。
 
 ```bash
 # 多开一个端口即可，HTTP 端口行为一点不变
@@ -203,6 +203,14 @@ cur.execute("SELECT id, name FROM users WHERE age > %s", (18,))
 print(cur.fetchall())   # [(u1, alice)]  id 是 int，decimal 是 Decimal，bool 是 bool
 ```
 
+```go
+// Go：database/sql + lib/pq（GORM 也可以直接套这个连接串）
+db, _ := sql.Open("postgres", "postgres://admin:PW@127.0.0.1:9718/main?sslmode=disable")
+var id int
+var name string
+err := db.QueryRow("SELECT id, name FROM users WHERE age > $1", 18).Scan(&id, &name)
+```
+
 ```js
 // node-postgres：连接串和连 PG 一模一样
 import pg from 'pg'
@@ -218,7 +226,8 @@ const { rows } = await client.query('SELECT id, name FROM users WHERE age > $1',
 - **`dbname` 就是库名**：连 `dbname=webdb` 就落在 webdb 库，和 HTTP 的 `db` 字段是同一个东西；`dbname` 省略或写 `postgres` 时用默认库 `main`。
 - **参数化是走 Bind 的真参数**，不是客户端拼字符串；`$1`、`::int`、`::text` 这类写法都能用。
 - **事务**：`BEGIN` / `COMMIT` / `ROLLBACK` 与 HTTP 的 `session` 事务是同一套实现，出错后同 PG 一样进入 aborted 状态，直到回滚。
-- 类型映射：`INT`→int4/`BIGINT` 超范围时→int8、`DECIMAL`→numeric（客户端拿字符串或 Decimal，不丢精度）、`BOOL`→bool、`TEXT`→text。
+- 类型映射：`INT`→int8（64 位；node-postgres 按 bigint 规则回字符串，要数字用 `Number(row.id)`）、`DECIMAL`→numeric（字符串或 Decimal，不丢精度）、`BOOL`→bool、`TEXT`→text。
+- **Describe 是真答的**：`ParameterDescription` + `RowDescription` 在 Describe 阶段就发完（lib/pq 靠它建结果集），Execute 只发 `DataRow`；客户端要二进制结果格式（lib/pq 对 int2/4/8 会自动要）时按声明宽度编码。
 - **不支持**（会明确报错，不会假装成功）：`COPY`、`LISTEN/NOTIFY`、游标、二进制格式参数、`INSERT ... RETURNING`；TLS 也没做——别把 9718 直接暴露到公网，要暴露就在前面放 TLS 终结/跳板。
 
 ## SQL 接口（HTTP 自家通道）

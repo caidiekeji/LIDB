@@ -289,9 +289,18 @@ func TestExtendedQueryWithParams(t *testing.T) {
 		t.Fatalf("want BindComplete, got %q", typ)
 	}
 
-	cl.write('D', []byte{'P', 0})
-	if typ, _ := cl.read(); typ != 'n' {
-		t.Fatalf("want NoData, got %q", typ)
+	// Describe 必须在 Execute 之前把列答全：lib/pq 靠这条 RowDescription 建结果集，
+	// 并且把 Execute 阶段再出现的 'T' 判为协议错误。
+	cl.write('D', []byte{'S', 0})
+	if typ, body := cl.read(); typ != 't' {
+		t.Fatalf("want ParameterDescription, got %q", typ)
+	} else if n := int(binary.BigEndian.Uint16(body)); n != 1 {
+		t.Fatalf("ParameterDescription 应报 1 个参数，got %d", n)
+	}
+	if typ, body := cl.read(); typ != 'T' {
+		t.Fatalf("want RowDescription, got %q", typ)
+	} else if n := int(binary.BigEndian.Uint16(body)); n != 1 {
+		t.Fatalf("RowDescription 应报 1 列，got %d", n)
 	}
 
 	var exec bytes.Buffer
@@ -386,5 +395,83 @@ func TestSplitStatementsIgnoresQuotedSemicolon(t *testing.T) {
 	}
 	if got[0] != "SELECT 'a;b'" {
 		t.Fatalf("引号里的分号不该切: %q", got[0])
+	}
+}
+
+// lib/pq 对 int2/4/8 会自动要「二进制结果格式」。服务端必须照它要的宽度编码，
+// 否则客户端拿 8 字节当 4 字节解，值直接错位——这里按字节验一遍。
+func TestBinaryResultFormat(t *testing.T) {
+	_, addr := startTestServer(t, nil)
+	cl := dialTest(t, addr, "admin", "secret")
+	cl.mustAuthOK()
+	cl.simple("CREATE TABLE b (id INT PRIMARY KEY)")
+	cl.simple("INSERT INTO b (id) VALUES (70000)")
+
+	var parse bytes.Buffer
+	parse.WriteByte(0)
+	parse.WriteString("SELECT id FROM b")
+	parse.WriteByte(0)
+	parse.Write([]byte{0, 0})
+	cl.write('P', parse.Bytes())
+	if typ, _ := cl.read(); typ != '1' {
+		t.Fatalf("want ParseComplete, got %q", typ)
+	}
+	cl.write('D', []byte{'S', 0})
+	if typ, _ := cl.read(); typ != 't' {
+		t.Fatalf("want ParameterDescription, got %q", typ)
+	}
+	typ, body := cl.read()
+	if typ != 'T' {
+		t.Fatalf("want RowDescription, got %q", typ)
+	}
+	if n := int(binary.BigEndian.Uint16(body)); n != 1 {
+		t.Fatalf("RowDescription 应 1 列，got %d", n)
+	}
+	// 列结构：name cstr + tableoid(4) + attnum(2) + oid(4)
+	name, i, err := readCStr(body, 2)
+	if err != nil || name != "id" {
+		t.Fatalf("列名应为 id，got %q err=%v", name, err)
+	}
+	// i 指向 tableoid，+4 跳过它，+2 跳过 attnum
+	oid := binary.BigEndian.Uint32(body[i+6:])
+	if oid != 20 {
+		t.Fatalf("INT 列应报 int8(20)，got %d", oid)
+	}
+
+	var bind bytes.Buffer
+	bind.WriteByte(0)
+	bind.WriteByte(0)
+	bind.Write([]byte{0, 0}) // 无参数
+	bind.Write([]byte{0, 0}) // 无参数值
+	bind.Write([]byte{0, 1}) // 结果格式：1 个
+	bind.Write([]byte{0, 1}) // 二进制
+	cl.write('B', bind.Bytes())
+	if typ, _ := cl.read(); typ != '2' {
+		t.Fatalf("want BindComplete, got %q", typ)
+	}
+
+	var exec bytes.Buffer
+	exec.WriteByte(0)
+	exec.Write([]byte{0, 0, 0, 0})
+	cl.write('E', exec.Bytes())
+	cl.write('S', nil)
+	types, bodies := cl.untilReady()
+	if bytes.IndexByte(types, 'T') >= 0 {
+		t.Fatalf("Describe 已发过 RowDescription，Execute 不该再发，got %q", types)
+	}
+	idx := bytes.IndexByte(types, 'D')
+	if idx < 0 {
+		t.Fatalf("没有 DataRow，got %q", types)
+	}
+	d := bodies[idx]
+	if n := int(binary.BigEndian.Uint16(d)); n != 1 {
+		t.Fatalf("应 1 列，got %d", n)
+	}
+	l := binary.BigEndian.Uint32(d[2:])
+	if l != 8 {
+		t.Fatalf("二进制 int8 应 8 字节，got %d", l)
+	}
+	if got := int64(binary.BigEndian.Uint64(d[6:])); got != 70000 {
+		t.Fatalf("want 70000, got %d", got)
 	}
 }

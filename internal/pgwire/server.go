@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"strconv"
 	"strings"
@@ -224,11 +225,20 @@ type prepared struct {
 	sql string
 	// 客户端在 Parse 里给的参数类型 OID；目前只用于诊断，不做严格类型校验
 	paramOIDs []uint32
+	// Describe 推断出的结果列（nil = 这条语句没有结果集，要回 NoData）
+	cols     []sqlcore.ColInfo
+	descDone bool
 }
 
 type portal struct {
 	stmt   *prepared
 	params []sqlcore.Value
+	// 该 portal 是否已经把 RowDescription 发出去过（发过就不能在 Execute 再发，
+	// lib/pq 见到 Execute 阶段的 RowDescription 会直接判协议错误）
+	descSent bool
+	// Bind 里客户端要的结果格式码：空 = 全文本，1 个 = 全部同格式，n 个 = 逐列。
+	// lib/pq 对 int2/4/8/bytea/uuid 会自动要二进制，不照办就会解出错值。
+	fmts []uint16
 }
 
 func (c *conn) loop() {
@@ -252,7 +262,7 @@ func (c *conn) loop() {
 			stmts[name] = &prepared{sql: sql, paramOIDs: oids}
 			c.writeMsg('1', nil) // ParseComplete
 		case 'B': // Bind
-			name, stmtName, vals, berr := parseBind(payload)
+			name, stmtName, vals, fmts, berr := parseBind(payload)
 			if berr != nil {
 				c.fail("08P01", berr.Error())
 				continue
@@ -262,12 +272,64 @@ func (c *conn) loop() {
 				c.fail("26000", fmt.Sprintf("prepared statement %q does not exist", stmtName))
 				continue
 			}
-			portals[name] = &portal{stmt: st, params: vals}
+			portals[name] = &portal{stmt: st, params: vals, fmts: fmts}
 			c.writeMsg('2', nil) // BindComplete
 		case 'D': // Describe
-			// 只回 NoData：真结果集在执行时随 RowDescription 一起给。psycopg2 / pg /
-			// psql 都接受，客户端拿到的 description 来自 Execute 后那条 RowDescription。
-			c.writeMsg('n', nil)
+			// 必须在这里就把列元信息答全：lib/pq（database/sql / GORM 的底座）在
+			// prepareTo -> readStatementDescribeResponse 里读 ParameterDescription，
+			// 拿不到就认为语句没有参数；并且 postExecuteWorkaround 把 Execute 阶段
+			// 出现的 RowDescription 判为 "unexpected message during extended query
+			// execution"，直接 ErrBadConn。所以 Describe 回够了，Execute 只发 DataRow。
+			if len(payload) < 1 {
+				c.fail("08P01", "malformed Describe message")
+				continue
+			}
+			kind := payload[0]
+			name := strings.TrimRight(string(payload[1:]), "\x00")
+			var st *prepared
+			var pt *portal
+			if kind == 'P' {
+				pt = portals[name]
+				if pt == nil {
+					c.fail("34000", fmt.Sprintf("portal %q does not exist", name))
+					continue
+				}
+				st = pt.stmt
+			} else {
+				st = stmts[name]
+				if st == nil {
+					c.fail("26000", fmt.Sprintf("prepared statement %q does not exist", name))
+					continue
+				}
+			}
+			if !st.descDone {
+				st.cols, _ = c.sess.Describe(st.sql)
+				st.descDone = true
+			}
+			if kind != 'P' {
+				// ParameterDescription：个数必须是 SQL 里真实的 $n 最大值，
+				// lib/pq 用 len(paramTyps) 校验客户端给了几个参数。
+				n, _ := sqlcore.ParamCount(st.sql)
+				var b bytes.Buffer
+				be16(&b, uint16(n))
+				for i := 0; i < n; i++ {
+					be32(&b, 0) // 0 = 未指定类型，由服务端自行判断
+				}
+				c.writeMsg('t', b.Bytes())
+			}
+			if len(st.cols) > 0 {
+				names := make([]string, len(st.cols))
+				oids := make([]uint32, len(st.cols))
+				for i, col := range st.cols {
+					names[i], oids[i] = col.Name, typeOID(col.Type)
+				}
+				c.sendDesc(names, oids)
+				if pt != nil {
+					pt.descSent = true
+				}
+			} else {
+				c.writeMsg('n', nil)
+			}
 		case 'E': // Execute
 			pname, _, perr := parseExecute(payload)
 			if perr != nil {
@@ -279,7 +341,8 @@ func (c *conn) loop() {
 				c.fail("34000", fmt.Sprintf("portal %q does not exist", pname))
 				continue
 			}
-			c.execOne(p.stmt.sql, p.params)
+			descSent := p.descSent || (p.stmt.descDone && len(p.stmt.cols) > 0)
+			c.execOne(p.stmt.sql, p.params, descSent, p.stmt.cols, p.fmts)
 		case 'S': // Sync
 			c.sendReady()
 		case 'H': // Flush
@@ -301,7 +364,7 @@ func (c *conn) handleSimple(sql string) {
 		if strings.TrimSpace(one) == "" {
 			continue
 		}
-		if !c.execOne(one, nil) {
+		if !c.execOne(one, nil, false, nil, nil) {
 			break
 		}
 	}
@@ -309,15 +372,20 @@ func (c *conn) handleSimple(sql string) {
 }
 
 // execOne 执行一条语句并把它编码成协议消息；返回 false 表示出错（事务内标记为失败）。
-func (c *conn) execOne(sql string, params []sqlcore.Value) bool {
+func (c *conn) execOne(sql string, params []sqlcore.Value, descSent bool, cols []sqlcore.ColInfo, fmts []uint16) bool {
 	up := strings.ToUpper(strings.TrimSpace(sql))
-	switch up {
-	case "BEGIN", "BEGIN WORK", "START TRANSACTION", "BEGIN TRANSACTION":
+	// 事务边界按前缀认，不按整串精确匹配：lib/pq 发 "BEGIN ISOLATION LEVEL ...
+	// READ WRITE"，psycopg2 发 "BEGIN"/"START TRANSACTION"。
+	switch {
+	case up == "BEGIN" || strings.HasPrefix(up, "BEGIN ") || strings.HasPrefix(up, "START TRANSACTION"):
 		c.inTx = true
-	case "COMMIT", "COMMIT WORK", "END":
+		sql = normalizeTx(up)
+	case up == "COMMIT" || strings.HasPrefix(up, "COMMIT ") || up == "END":
 		c.inTx, c.txErr = false, false
-	case "ROLLBACK", "ABORT", "ROLLBACK WORK":
+		sql = "COMMIT"
+	case up == "ROLLBACK" || strings.HasPrefix(up, "ROLLBACK ") || up == "ABORT":
 		c.inTx, c.txErr = false, false
+		sql = "ROLLBACK"
 	}
 	if c.txErr {
 		c.fail("25P02", "current transaction is aborted, commands ignored until end of transaction block")
@@ -345,7 +413,7 @@ func (c *conn) execOne(sql string, params []sqlcore.Value) bool {
 		return true
 	}
 	if len(res.Columns) > 0 {
-		c.sendRows(res)
+		c.sendRows(res, !descSent, colOIDs(res, cols), fmts)
 	}
 	tag := res.Tag
 	if tag == "" {
@@ -353,6 +421,25 @@ func (c *conn) execOne(sql string, params []sqlcore.Value) bool {
 	}
 	c.writeMsg('C', cstr(tag))
 	return true
+}
+
+// normalizeTx 把 PG 的事务控制语句收敛成 LIDB SQL 层认的形状：
+// "BEGIN ISOLATION LEVEL SERIALIZABLE, READ WRITE" -> "BEGIN ISOLATION LEVEL SERIALIZABLE"。
+// READ ONLY / READ WRITE 是 PG 的事务访问模式，LIDB 的只读是账户级 scope，
+// 不在事务上表达——照原样传下去只会被词法/语法层拒掉。
+func normalizeTx(up string) string {
+	i := strings.Index(up, "ISOLATION LEVEL")
+	if i < 0 {
+		return "BEGIN"
+	}
+	rest := up[i:]
+	if j := strings.IndexByte(rest, ','); j >= 0 {
+		rest = rest[:j]
+	}
+	if k := strings.Index(rest, " READ "); k >= 0 {
+		rest = rest[:k]
+	}
+	return "BEGIN " + strings.TrimSpace(rest)
 }
 
 func (c *conn) run(sql string, params []sqlcore.Value) (*sqlcore.Result, error) {
@@ -491,40 +578,47 @@ func (c *conn) listColumns(sql string) *sqlcore.Result {
 
 // ---------- 结果编码 ----------
 
-func (c *conn) sendRows(res *sqlcore.Result) {
-	oids := make([]uint32, len(res.Columns))
-	for i := range res.Columns {
-		oids[i] = 25 // 默认 text：没有行可推断时，错也错在「都能当字符串读」这一侧
-	}
-	if len(res.Rows) > 0 {
-		for i := range res.Columns {
-			if i < len(res.Rows[0]) {
-				oids[i] = valueOID(res.Rows[0][i])
-			}
-		}
-	}
+// sendDesc 发 RowDescription：Describe 阶段用 sqlcore 推断出来的列，Execute 阶段
+// （客户端没发过 Describe 时）用第一行的实际值兜底。两处共用同一个编码，避免
+// 「Describe 报的列」和「真返回的列」对不上。
+func (c *conn) sendDesc(names []string, oids []uint32) {
 	var b bytes.Buffer
-	be16(&b, uint16(len(res.Columns)))
-	for i, name := range res.Columns {
+	be16(&b, uint16(len(names)))
+	for i, name := range names {
+		oid := oids[i]
 		b.WriteString(name)
 		b.WriteByte(0)
-		be32(&b, 0)              // table oid
-		be16(&b, 0)              // attnum
-		be32(&b, oids[i])        // type oid
+		be32(&b, 0)   // table oid
+		be16(&b, 0)   // attnum
+		be32(&b, oid) // type oid
 		var tl [2]byte
-		binary.BigEndian.PutUint16(tl[:], uint16(typeLen(oids[i])))
+		binary.BigEndian.PutUint16(tl[:], uint16(typeLen(oid)))
 		b.Write(tl[:])
-		be32(&b, 0xFFFFFFFF)     // typmod = -1
-		be16(&b, 0)              // format = text
+		be32(&b, 0xFFFFFFFF) // typmod = -1
+		be16(&b, 0)          // format = text
 	}
 	c.writeMsg('T', b.Bytes())
+}
 
+func (c *conn) sendRows(res *sqlcore.Result, withDesc bool, oids []uint32, fmts []uint16) {
+	if withDesc {
+		c.sendDesc(res.Columns, oids)
+	}
 	for _, row := range res.Rows {
 		var d bytes.Buffer
 		be16(&d, uint16(len(row)))
-		for _, v := range row {
+		for i, v := range row {
 			if v.IsNull() {
 				be32(&d, 0xFFFFFFFF)
+				continue
+			}
+			oid := uint32(25)
+			if i < len(oids) {
+				oid = oids[i]
+			}
+			if raw, ok := binValue(v, oid, fmtOf(fmts, i)); ok {
+				be32(&d, uint32(len(raw)))
+				d.Write(raw)
 				continue
 			}
 			txt := cellText(v)
@@ -533,6 +627,123 @@ func (c *conn) sendRows(res *sqlcore.Result) {
 		}
 		c.writeMsg('D', d.Bytes())
 	}
+}
+
+// colOIDs 决定每列报什么 OID。两处必须一致：Describe 阶段用推断出来的列类型，
+// Execute 阶段若客户端没先 Describe 才退回按首行实际值判断——先 Describe 过就必须
+// 沿用同一份 OID，否则二进制编码宽度和客户端解码宽度会错位。
+func colOIDs(res *sqlcore.Result, cols []sqlcore.ColInfo) []uint32 {
+	oids := make([]uint32, len(res.Columns))
+	if len(cols) == len(res.Columns) {
+		for i, col := range cols {
+			oids[i] = typeOID(col.Type)
+		}
+		return oids
+	}
+	for i := range res.Columns {
+		oids[i] = 25
+		if len(res.Rows) > 0 && i < len(res.Rows[0]) {
+			oids[i] = valueOID(res.Rows[0][i])
+		}
+	}
+	return oids
+}
+
+// fmtOf 取第 i 列的结果格式码：0 个 = 全文本，1 个 = 全部同格式，n 个 = 逐列。
+func fmtOf(fmts []uint16, i int) uint16 {
+	switch {
+	case len(fmts) == 0:
+		return 0
+	case len(fmts) == 1:
+		return fmts[0]
+	case i < len(fmts):
+		return fmts[i]
+	}
+	return 0
+}
+
+// binValue 按「RowDescription 里报的 OID + 客户端要的格式」编码一个值。
+// 只有 int2/int4/int8/float4/float8/bool/bytea 有二进制版本被真驱动用到
+// （lib/pq 只对 int2/4/8/bytea/uuid 要二进制）；其余类型一律走文本，
+// 返回 false 让调用方按文本发。
+func binValue(v sqlcore.Value, oid uint32, fmtCode uint16) ([]byte, bool) {
+	if fmtCode == 0 {
+		return nil, false
+	}
+	switch oid {
+	case 20, 23, 21:
+		n, ok := valueInt(v)
+		if !ok {
+			return nil, false
+		}
+		switch oid {
+		case 20:
+			var b [8]byte
+			binary.BigEndian.PutUint64(b[:], uint64(n))
+			return b[:], true
+		case 23:
+			var b [4]byte
+			binary.BigEndian.PutUint32(b[:], uint32(int32(n)))
+			return b[:], true
+		default:
+			var b [2]byte
+			binary.BigEndian.PutUint16(b[:], uint16(int16(n)))
+			return b[:], true
+		}
+	case 700:
+		f, ok := valueFloat(v)
+		if !ok {
+			return nil, false
+		}
+		var b [4]byte
+		binary.BigEndian.PutUint32(b[:], math.Float32bits(float32(f)))
+		return b[:], true
+	case 701:
+		f, ok := valueFloat(v)
+		if !ok {
+			return nil, false
+		}
+		var b [8]byte
+		binary.BigEndian.PutUint64(b[:], math.Float64bits(f))
+		return b[:], true
+	case 16:
+		if v.K != sqlcore.KBool {
+			return nil, false
+		}
+		if v.B {
+			return []byte{1}, true
+		}
+		return []byte{0}, true
+	case 17: // bytea：二进制就是原始字节
+		return []byte(v.Text()), true
+	}
+	return nil, false
+}
+
+func valueInt(v sqlcore.Value) (int64, bool) {
+	switch v.K {
+	case sqlcore.KInt:
+		return v.I, true
+	case sqlcore.KFloat:
+		return int64(v.F), true
+	case sqlcore.KDec, sqlcore.KText:
+		n, err := strconv.ParseInt(strings.TrimSpace(v.Text()), 10, 64)
+		return n, err == nil
+	}
+	return 0, false
+}
+
+func valueFloat(v sqlcore.Value) (float64, bool) {
+	switch v.K {
+	case sqlcore.KFloat:
+		return v.F, true
+	case sqlcore.KInt:
+		return float64(v.I), true
+	case sqlcore.KDec, sqlcore.KText:
+		f, err := strconv.ParseFloat(strings.TrimSpace(v.Text()), 64)
+		return f, err == nil
+	}
+	return 0, false
 }
 
 func cellText(v sqlcore.Value) string {
@@ -570,6 +781,28 @@ func valueOID(v sqlcore.Value) uint32 {
 }
 
 // typeOID 把 LIDB 的列类型名映射成 PG 的 OID，供 \d 显示。
+// oidTypeName 是 typeOID 的反向映射，只覆盖 typeOID 认识的类型。
+func oidTypeName(oid uint32) string {
+	switch oid {
+	case 20, 23:
+		return "int"
+	case 701:
+		return "float"
+	case 1700:
+		return "decimal"
+	case 16:
+		return "bool"
+	case 1082:
+		return "date"
+	case 1114:
+		return "timestamp"
+	case 114:
+		return "json"
+	default:
+		return "text"
+	}
+}
+
 func typeOID(typ string) uint32 {
 	switch strings.ToLower(strings.TrimSpace(typ)) {
 	case "int", "bigint":
@@ -713,7 +946,7 @@ func parseParse(payload []byte) (name, sql string, oids []uint32, err error) {
 	return name, sql, oids, nil
 }
 
-func parseBind(payload []byte) (portalName, stmtName string, vals []sqlcore.Value, err error) {
+func parseBind(payload []byte) (portalName, stmtName string, vals []sqlcore.Value, resFmts []uint16, err error) {
 	i := 0
 	portalName, i, err = readCStr(payload, i)
 	if err != nil {
@@ -725,26 +958,26 @@ func parseBind(payload []byte) (portalName, stmtName string, vals []sqlcore.Valu
 	}
 	// 参数格式码
 	if i+2 > len(payload) {
-		return "", "", nil, fmt.Errorf("Bind 消息截断")
+		return "", "", nil, nil, fmt.Errorf("Bind 消息截断")
 	}
 	fn := int(binary.BigEndian.Uint16(payload[i:]))
 	i += 2
 	formats := make([]int, fn)
 	for k := 0; k < fn; k++ {
 		if i+2 > len(payload) {
-			return "", "", nil, fmt.Errorf("Bind 格式码截断")
+			return "", "", nil, nil, fmt.Errorf("Bind 格式码截断")
 		}
 		formats[k] = int(binary.BigEndian.Uint16(payload[i:]))
 		i += 2
 	}
 	if i+2 > len(payload) {
-		return "", "", nil, fmt.Errorf("Bind 消息截断")
+		return "", "", nil, nil, fmt.Errorf("Bind 消息截断")
 	}
 	pn := int(binary.BigEndian.Uint16(payload[i:]))
 	i += 2
 	for k := 0; k < pn; k++ {
 		if i+4 > len(payload) {
-			return "", "", nil, fmt.Errorf("Bind 参数截断")
+			return "", "", nil, nil, fmt.Errorf("Bind 参数截断")
 		}
 		l := int32(binary.BigEndian.Uint32(payload[i:]))
 		i += 4
@@ -753,7 +986,7 @@ func parseBind(payload []byte) (portalName, stmtName string, vals []sqlcore.Valu
 			continue
 		}
 		if i+int(l) > len(payload) {
-			return "", "", nil, fmt.Errorf("Bind 参数长度越界")
+			return "", "", nil, nil, fmt.Errorf("Bind 参数长度越界")
 		}
 		raw := payload[i : i+int(l)]
 		i += int(l)
@@ -764,12 +997,22 @@ func parseBind(payload []byte) (portalName, stmtName string, vals []sqlcore.Valu
 			format = formats[k]
 		}
 		if format != 0 {
-			// 二进制参数：psycopg2 默认发文本，遇到二进制就明确拒绝，别猜
-			return "", "", nil, fmt.Errorf("pgwire: 暂不支持二进制参数格式")
+			// 二进制参数：我们在 ParameterDescription 里报的是「未指定类型」，
+			// 不知道类型就没法正确解二进制，明确拒绝而不是猜
+			return "", "", nil, nil, fmt.Errorf("pgwire: 二进制参数格式暂不支持（请用文本参数，lib/pq 默认即文本）")
 		}
 		vals = append(vals, textValue(string(raw)))
 	}
-	return portalName, stmtName, vals, nil
+	// 结果格式码：客户端要什么格式就得按什么格式回，lib/pq 对 int/bytea 会要二进制
+	if i+2 <= len(payload) {
+		n := int(binary.BigEndian.Uint16(payload[i:]))
+		i += 2
+		for k := 0; k < n && i+2 <= len(payload); k++ {
+			resFmts = append(resFmts, binary.BigEndian.Uint16(payload[i:]))
+			i += 2
+		}
+	}
+	return portalName, stmtName, vals, resFmts, nil
 }
 
 func parseExecute(payload []byte) (portalName string, maxRows uint32, err error) {

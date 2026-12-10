@@ -22,9 +22,19 @@ func (s *Session) Describe(sql string) ([]ColInfo, error) {
 	if !ok {
 		return nil, nil
 	}
-	sc, err := s.loadSchema(sel.Table)
-	if err != nil {
-		return nil, err
+	if len(sel.Joins) > 0 || sel.FromSub != nil {
+		// 多表 / 子查询：列可能来自不同表，按单表推断会给出错误的类型，索性不给
+		return nil, nil
+	}
+	var sc *Schema
+	if sel.Table != "" {
+		loaded, err := s.loadSchema(sel.Table)
+		if err != nil {
+			return nil, err
+		}
+		sc = loaded
+	} else {
+		sc = &Schema{}
 	}
 	var out []ColInfo
 	for _, it := range sel.Items {
@@ -106,6 +116,10 @@ func ParamCount(sql string) (int, error) {
 			if x.N > max {
 				max = x.N
 			}
+		case *CastExpr:
+			// $1::int 这种：不拆开就会数出 0 个参数，客户端带上参数时报
+			// "got 1 parameters but the statement requires 0"
+			walk(x.X)
 		case *UnaryExpr:
 			walk(x.X)
 		case *BinaryExpr:
