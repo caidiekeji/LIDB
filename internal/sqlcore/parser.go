@@ -580,7 +580,9 @@ func (p *Parser) parseCreate() (Stmt, error) {
 			if err := p.expectKw("references"); err != nil {
 				return nil, err
 			}
-			parent, err := p.ident()
+			// 父表同样要落当前库：否则非默认库里建的外键会去默认库找同名表，
+			// 找到就静默连错、找不到就报 unknown table（见 0.26.1 修复）。
+			parent, err := p.tableRef()
 			if err != nil {
 				return nil, err
 			}
@@ -668,7 +670,7 @@ func (p *Parser) parseCreate() (Stmt, error) {
 				def.Default = exprString(de)
 				continue
 			case p.acceptKw("references"):
-				parent, err := p.ident()
+				parent, err := p.tableRef()
 				if err != nil {
 					return nil, err
 				}

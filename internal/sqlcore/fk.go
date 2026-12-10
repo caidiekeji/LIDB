@@ -22,8 +22,10 @@ import (
 )
 
 // parseRef 拆出 "表.列"；只写了表名时列名默认为 id（与主键默认规则一致）。
+// parseRef 把 "<表>[.<列>]" 拆成表名与列名。
+// 表名可能是库限定形式（lcj.categories），所以按**最后一个**点切：列名永远在末尾。
 func parseRef(ref string) (string, string) {
-	if i := strings.IndexByte(ref, '.'); i > 0 {
+	if i := strings.LastIndexByte(ref, '.'); i > 0 {
 		return ref[:i], ref[i+1:]
 	}
 	return ref, "id"

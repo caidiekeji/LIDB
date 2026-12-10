@@ -112,3 +112,56 @@ func TestCTENameNotQualified(t *testing.T) {
 	mustExec(t, s, `INSERT INTO src (id, n) VALUES ('x', 7)`)
 	checkRows(t, mustExec(t, s, `WITH t AS (SELECT n FROM src) SELECT n FROM t`), "7")
 }
+
+// 外键必须连本库的表（0.26.1 修复）。
+// 修复前的症状：非默认库里 REFERENCES 用的是裸表名，查父表时落回默认库——
+// 默认库有同名表就连到那张（静默连错），没有就直接报 unknown table，
+// 表现为「同一个 DROP/CREATE 脚本，换个库就建不出带外键的表」。
+func TestForeignKeyScopedToDatabase(t *testing.T) {
+	db := New(newMemStore())
+	s := db.Session()
+
+	// 默认库先放一张 customers，它就是那个「会被误连到的同名表」
+	mustExec(t, s, `CREATE TABLE customers (id TEXT PRIMARY KEY, name TEXT)`)
+	mustExec(t, s, `INSERT INTO customers (id, name) VALUES ('c-main', 'main 用户')`)
+
+	if _, err := s.Exec(`CREATE DATABASE shop`, nil); err != nil {
+		t.Fatalf("create database: %v", err)
+	}
+	mustExec(t, s, `USE shop`)
+
+	// shop 里没有 customers：建外键必须失败，而不是悄悄连到 main.customers
+	_, err := s.Exec(`CREATE TABLE orders (id TEXT PRIMARY KEY, customer_id TEXT REFERENCES customers(id))`, nil)
+	if err == nil || !strings.Contains(err.Error(), "unknown table") {
+		t.Fatalf("want unknown table error, got %v", err)
+	}
+
+	// shop 里建自己的 customers，外键就能建，且校验走本库
+	mustExec(t, s, `CREATE TABLE customers (id TEXT PRIMARY KEY, name TEXT)`)
+	mustExec(t, s, `INSERT INTO customers (id, name) VALUES ('c-shop', 'shop 用户')`)
+	mustExec(t, s, `CREATE TABLE orders (id TEXT PRIMARY KEY, customer_id TEXT REFERENCES customers(id))`)
+	mustExec(t, s, `INSERT INTO orders (id, customer_id) VALUES ('o1', 'c-shop')`)
+
+	// main 里的 c-main 在 shop 不合法；shop 的 c-shop 在 main 也不合法 —— 两边不能串
+	if _, err := s.Exec(`INSERT INTO orders (id, customer_id) VALUES ('o2', 'c-main')`, nil); err == nil {
+		t.Fatalf("shop.orders accepted main.customers row: foreign key leaked across databases")
+	}
+	mustExec(t, s, `USE main`)
+	if _, err := s.Exec(`INSERT INTO orders (id, customer_id) VALUES ('x', 'c-shop')`, nil); err == nil {
+		// main 根本没有 orders 表时这条会因别的错误失败，先建一张再验
+		mustExec(t, s, `CREATE TABLE orders (id TEXT PRIMARY KEY, customer_id TEXT REFERENCES customers(id))`)
+		if _, err := s.Exec(`INSERT INTO orders (id, customer_id) VALUES ('x', 'c-shop')`, nil); err == nil {
+			t.Fatalf("main.orders accepted shop.customers row: foreign key leaked across databases")
+		}
+	}
+
+	// 显式库限定写法 lcj.categories 也认
+	mustExec(t, s, `USE shop`)
+	mustExec(t, s, `CREATE TABLE cat (id TEXT PRIMARY KEY)`)
+	mustExec(t, s, `CREATE TABLE prod (id TEXT PRIMARY KEY, cat_id TEXT REFERENCES shop.cat(id))`)
+	mustExec(t, s, `INSERT INTO cat (id) VALUES ('k1')`)
+	mustExec(t, s, `INSERT INTO prod (id, cat_id) VALUES ('p1', 'k1')`)
+	if _, err := s.Exec(`INSERT INTO prod (id, cat_id) VALUES ('p2', 'nope')`, nil); err == nil {
+		t.Fatalf("qualified REFERENCES did not enforce the parent row")
+	}
+}
