@@ -18,7 +18,7 @@
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
     });
   }
-  function ic(n, cls) { return '<svg class="ic' + (cls ? ' ' + cls : '') + '"><use href="assets/icons.svg#i-' + n + '"></use></svg>'; }
+  function ic(n, cls) { return '<svg class="ic' + (cls ? ' ' + cls : '') + '"><use href="#i-' + n + '"></use></svg>'; }
   function now() { return (window.performance && performance.now) ? performance.now() : Date.now(); }
   function fmt(n) { return n == null ? '—' : String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
   function bytes(n) {
@@ -255,6 +255,7 @@
       { label: '浏览数据', icon: 'grid', fn: function () { S.sel = t; renderTree(); openData(t); } },
       { label: '查看结构', icon: 'list', fn: function () { S.sel = t; renderTree(); openStruct(t); } },
       { label: '设计表', icon: 'wrench', fn: function () { S.sel = t; renderTree(); openDesign(t); } },
+      { label: '插入行', icon: 'plus', fn: function () { S.sel = t; renderTree(); startNewRow(t); } },
       { label: '新建查询', icon: 'terminal', fn: function () { openQuery('SELECT * FROM ' + t + ' LIMIT 100;'); } },
       { sep: true },
       { label: '复制表名', icon: 'copy', fn: function () { copyText(t); } },
@@ -419,8 +420,9 @@
   }
 
   /* ---------------- 公共：工具条按钮 ---------------- */
-  function btn(a, icon, label) {
-    return '<button class="tb" data-a="' + a + '">' + ic(icon) + '<span>' + label + '</span></button>';
+  function btn(a, icon, label, cls) {
+    return '<button class="tb' + (cls ? ' ' + cls : '') + '" data-a="' + a + '">'
+      + ic(icon) + '<span>' + label + '</span></button>';
   }
 
   /* ---------------- 数据视图 ---------------- */
@@ -432,7 +434,7 @@
     p.innerHTML =
       '<div class="ptool">'
       + btn('reload', 'refresh', '刷新')
-      + btn('add', 'plus', '新增行')
+      + btn('add', 'plus', '新增行', 'pri')
       + btn('del', 'trash', '删除行')
       + '<span class="sep"></span>'
       + '<input class="where" data-role="where" placeholder="WHERE 子句，回车应用" value="" spellcheck="false" autocomplete="off">'
@@ -527,6 +529,10 @@
       });
       h += '<td class="filler"></td></tr>';
     });
+    if (!tab.st.newRow) {
+      h += '<tr class="dg-add" data-addrow="1"><td class="ck"></td><td class="rn">+</td>'
+        + '<td class="addcell" colspan="' + (tab.columns.length + 1) + '">新增一行</td></tr>';
+    }
     h += '</tbody></table>';
     grid.innerHTML = h;
     grid.scrollTop = 0;
@@ -577,7 +583,8 @@
       var b = e.target.closest('[data-a]');
       if (b) { actData(tab, b.getAttribute('data-a')); return; }
       var th = e.target.closest('th[data-sort]');
-      if (th) { sortBy(tab, th.getAttribute('data-sort')); }
+      if (th) { sortBy(tab, th.getAttribute('data-sort')); return; }
+      if (e.target.closest('tr[data-addrow]')) { actData(tab, 'add'); }
     });
     p.addEventListener('change', function (e) {
       var el = e.target;
@@ -612,6 +619,28 @@
       else if (e.target.matches('[data-nv]') && e.key === 'Enter') { saveNew(tab); }
       else if (e.key === 'Escape' && tab.st.newRow) { tab.st.newRow = false; renderGrid(tab); renderFoot(tab); }
     });
+  }
+
+  // 从对象树右键「插入行」进来：可能还没开这个表的数据页，先把页开出来并等结构就绪
+  function startNewRow(table) {
+    var t = dataTabOf(table);
+    if (!t) {
+      openData(table);
+      t = dataTabOf(table);
+    }
+    if (!t) { toast('打开数据页失败', 'error'); return; }
+    activateTab(t.id);
+    var go = function () { actData(t, 'add'); };
+    if (t.pk && t.pk.length) { go(); return; }
+    colsOf(table).then(function (cols) {
+      t.cols = cols;
+      t.pk = cols.filter(function (c) { return c.key === 'PRI'; }).map(function (c) { return c.column; });
+      go();
+    }).catch(function (e) { toast(e.message || String(e), 'error'); });
+  }
+
+  function dataTabOf(table) {
+    return S.tabs.filter(function (x) { return x.type === 'data' && x.table === table; })[0];
   }
 
   function actData(tab, a) {
@@ -1295,9 +1324,9 @@
     document.documentElement.setAttribute('data-theme', next);
     try { localStorage.setItem(THEME_KEY, next); } catch (e) { /* 隐私模式忽略 */ }
     var use = document.querySelector('#wb-theme-ic use');
-    if (use) use.setAttribute('href', 'assets/icons.svg#i-' + (next === 'dark' ? 'sun' : 'moon'));
+    if (use) use.setAttribute('href', '#i-' + (next === 'dark' ? 'sun' : 'moon'));
     var u2 = document.querySelector('#theme-ic use');
-    if (u2) u2.setAttribute('href', 'assets/icons.svg#i-' + (next === 'dark' ? 'sun' : 'moon'));
+    if (u2) u2.setAttribute('href', '#i-' + (next === 'dark' ? 'sun' : 'moon'));
   }
 
   document.getElementById('wb-theme').addEventListener('click', toggleTheme);
@@ -1377,7 +1406,7 @@
     if (th === 'dark') {
       document.documentElement.setAttribute('data-theme', 'dark');
       var use = document.querySelector('#wb-theme-ic use');
-      if (use) use.setAttribute('href', 'assets/icons.svg#i-sun');
+      if (use) use.setAttribute('href', '#i-sun');
     }
     route();
     if (!token()) {

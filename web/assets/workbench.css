@@ -157,11 +157,14 @@ body.wb-mode { overflow: hidden; font-size: 12px; }
 .wb-tab .ic { width: 13px; height: 13px; flex: 0 0 auto; }
 .wb-tab .lb { overflow: hidden; text-overflow: ellipsis; }
 .wb-tab .x {
-  width: 16px; height: 16px; display: grid; place-items: center;
-  border: 0; border-radius: 2px; background: transparent;
-  color: var(--color-text-muted); cursor: pointer; font-size: 13px; line-height: 1;
+  width: 18px; height: 18px; margin-right: 2px; padding: 0;
+  display: grid; place-items: center;
+  border: 0; border-radius: 4px; background: transparent;
+  color: var(--color-text-muted); cursor: pointer; font-size: 14px; line-height: 1;
+  opacity: .5;
 }
-.wb-tab .x:hover { background: var(--color-border); color: var(--color-text); }
+.wb-tab:hover .x, .wb-tab.active .x { opacity: 1; }
+.wb-tab .x:hover { background: var(--color-border-strong); color: var(--color-text); }
 .wb-tab:hover { background: color-mix(in srgb, var(--color-surface) 60%, var(--color-surface-2)); }
 .wb-tab.active {
   background: var(--color-surface); color: var(--color-text);
@@ -441,3 +444,12 @@ table.dg td.zero { text-align: center; color: var(--color-text-muted); font-fami
   max-height: 46vh; overflow: auto;
 }
 .wbc-btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+
+/* 网格末尾的常驻新增行：客户端里「新建记录」的第一入口，比工具栏按钮更容易被发现 */
+.dg tr.dg-add td { color: var(--color-text-muted); cursor: pointer; }
+.dg tr.dg-add td.addcell { font-size: 12px; }
+.dg tr.dg-add:hover td { color: var(--color-primary); background: var(--color-primary-soft); }
+
+/* 工具栏里的主操作（新增行）要比其它灰按钮显眼 */
+.ptool .tb.pri { color: var(--color-primary); font-weight: 600; }
+.ptool .tb.pri:hover { background: var(--color-primary-soft); }

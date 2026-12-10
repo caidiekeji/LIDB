@@ -206,7 +206,7 @@
   // 图标：Feather（MIT，见 assets/icons.svg 头注释）。外部 sprite + <use>，
   // CSP default-src 'self' 允许同源引用；不写内联 style，尺寸走 .ic 类。
   function ic(name, cls) {
-    return '<svg class="ic' + (cls ? ' ' + cls : '') + '" aria-hidden="true"><use href="assets/icons.svg#i-' + name + '"></use></svg>';
+    return '<svg class="ic' + (cls ? ' ' + cls : '') + '" aria-hidden="true"><use href="#i-' + name + '"></use></svg>';
   }
 
   var NAV = [
@@ -2617,7 +2617,7 @@
     localStorage.setItem(THEME_KEY, t);
     // 按钮里已经是 <svg><use>，只换 href；写 textContent 会把图标整个冲掉
     var use = document.querySelector('#theme-ic use');
-    if (use) use.setAttribute('href', 'assets/icons.svg#i-' + (dark ? 'sun' : 'moon'));
+    if (use) use.setAttribute('href', '#i-' + (dark ? 'sun' : 'moon'));
     var b = document.getElementById('btn-theme');
     if (b) b.setAttribute('aria-label', dark ? '切到亮色' : '切到暗色');
   }

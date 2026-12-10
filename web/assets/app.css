@@ -308,6 +308,7 @@ td.num, th.num, .num { font-variant-numeric: tabular-nums; text-align: right; }
 /* ---------- 图标 ---------- */
 /* 统一盒子：1em 见方、随字号缩放，颜色永远继承文字色（currentColor）。
    不写死 px，是为了让同一枚图标在按钮、导航、标题里都不需要单独调尺寸。 */
+.sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
 .ic { width: 1em; height: 1em; flex: none; vertical-align: -0.15em; fill: none; stroke: currentColor; }
 .btn .ic, button .ic { margin-right: var(--space-4); }
 button.icon-only { padding-left: var(--space-8); padding-right: var(--space-8); }
