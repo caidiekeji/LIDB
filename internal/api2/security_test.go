@@ -27,6 +27,7 @@ type secServer struct {
 	base  string
 	eng   *engine.Engine
 	admin string
+	app   *App
 }
 
 func newSecServer(t *testing.T) *secServer {
@@ -41,9 +42,10 @@ func newSecServer(t *testing.T) *secServer {
 		t.Fatalf("issue admin key: %v", err)
 	}
 	db := sqlcore.New(sqlcore.EngineStore{S: eng})
-	srv := httptest.NewServer(New(eng).WithSQL(db).Routes())
+	app := New(eng).WithSQL(db)
+	srv := httptest.NewServer(app.Routes())
 	t.Cleanup(srv.Close)
-	return &secServer{t: t, base: srv.URL, eng: eng, admin: admin}
+	return &secServer{t: t, base: srv.URL, eng: eng, admin: admin, app: app}
 }
 
 func (s *secServer) do(method, path, body, key string) (int, []byte, http.Header) {

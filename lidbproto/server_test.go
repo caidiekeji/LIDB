@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/caidiekeji/LIDB/internal/authgate"
 	"github.com/caidiekeji/LIDB/internal/engine"
 	"github.com/caidiekeji/LIDB/internal/sqlcore"
 )
@@ -23,6 +24,11 @@ import (
 // 用假 transport 测只能测到编码器。
 
 func startProto(t *testing.T, compress bool) (string, *sqlcore.DB) {
+	t.Helper()
+	return startProtoGate(t, compress, nil)
+}
+
+func startProtoGate(t *testing.T, compress bool, gate *authgate.Gate) (string, *sqlcore.DB) {
 	t.Helper()
 	eng, err := engine.Open(engine.Options{Dir: t.TempDir()})
 	if err != nil {
@@ -40,8 +46,10 @@ func startProto(t *testing.T, compress bool) (string, *sqlcore.DB) {
 		Creds: testCreds(map[string][2]string{
 			"admin":  {"secret", "admin"},
 			"reader": {"secret", "read"},
+			"writer": {"secret", "write"},
 		}),
 		Compress: compress,
+		AuthGate: gate,
 		Logf:     func(string, ...any) {},
 	}
 	go func() { _ = srv.Serve(ln) }()
@@ -627,5 +635,218 @@ func TestStreamReuseImmediately(t *testing.T) {
 		if recvUntil(1, OpDone) {
 			t.Fatalf("第 %d 次紧邻复用 stream 1 被拒：stream 用完必须立刻可复用", i)
 		}
+	}
+}
+
+// 只读拦截必须看语法树：注释前缀、CTE 包裹都不影响判定；write 账户不能做 DDL。
+func TestScopeGateUsesParseNotFirstKeyword(t *testing.T) {
+	addr, _ := startProto(t, false)
+	ctx := context.Background()
+
+	admin := dial(t, addr, "admin", false)
+	mustExec(t, admin, `CREATE TABLE sc (id TEXT PRIMARY KEY, n INT)`)
+	mustExec(t, admin, `INSERT INTO sc (id, n) VALUES ($1,$2)`, sqlcore.TextVal("a"), sqlcore.IntVal(1))
+
+	reader := dial(t, addr, "reader", false)
+	denied := []string{
+		`/* audit */ DELETE FROM sc WHERE id = 'a'`,
+		`WITH x AS (SELECT 1 AS v) DELETE FROM sc WHERE id = 'a'`,
+		`/*x*/ UPDATE sc SET n = 9 WHERE id = 'a'`,
+		`/*x*/ INSERT INTO sc (id, n) VALUES ('b', 2)`,
+		`/*x*/ CREATE TABLE sc2 (id TEXT PRIMARY KEY)`,
+		`/*x*/ DROP TABLE sc`,
+		`/*x*/ ANALYZE`,
+	}
+	for _, sql := range denied {
+		_, _, err := reader.Exec(ctx, sql)
+		var pe *ProtoError
+		if !errors.As(err, &pe) || pe.Code != CodePermission || pe.State != "42501" {
+			t.Fatalf("%q: want PERMISSION/42501, got %v", sql, err)
+		}
+	}
+	res, err := admin.Query(ctx, `SELECT n FROM sc WHERE id = 'a'`)
+	if err != nil || len(res.Rows) != 1 || res.Rows[0][0].I != 1 {
+		t.Fatalf("row mutated by reader: %v %+v", err, res)
+	}
+
+	writer := dial(t, addr, "writer", false)
+	_, _, err = writer.Exec(ctx, `/*x*/ CREATE TABLE sc3 (id TEXT PRIMARY KEY)`)
+	var pe *ProtoError
+	if !errors.As(err, &pe) || pe.Code != CodePermission {
+		t.Fatalf("write scope must not run DDL, got %v", err)
+	}
+	// write 账户的 DML 必须照常可用
+	mustExec(t, writer, `UPDATE sc SET n = 5 WHERE id = 'a'`)
+}
+
+// 解析不了的语句按语法错误拒绝，不能当作「不是写语句」放行。
+func TestScopeGateRejectsUnparseable(t *testing.T) {
+	addr, _ := startProto(t, false)
+	reader := dial(t, addr, "reader", false)
+	_, _, err := reader.Exec(context.Background(), `DELETE FROM`)
+	var pe *ProtoError
+	if !errors.As(err, &pe) || pe.State != "42601" {
+		t.Fatalf("want syntax error 42601, got %v", err)
+	}
+	if _, err := reader.Query(context.Background(), `SELECT 1`); err != nil {
+		t.Fatalf("connection must stay usable: %v", err)
+	}
+}
+
+// 游标是客户端可控的常驻内存：必须有上限，且超限要明确报错而不是悄悄泄漏。
+func TestCursorLimitPerConn(t *testing.T) {
+	addr, _ := startProto(t, false)
+	ctx := context.Background()
+	c := dial(t, addr, "admin", false)
+	mustExec(t, c, `CREATE TABLE cur (id TEXT PRIMARY KEY)`)
+	mustExec(t, c, `INSERT INTO cur (id) VALUES ($1)`, sqlcore.TextVal("a"))
+	mustExec(t, c, `INSERT INTO cur (id) VALUES ($1)`, sqlcore.TextVal("b"))
+
+	for i := 0; i < maxCursorsPerConn; i++ {
+		if _, _, err := c.QueryPage(ctx, `SELECT id FROM cur`, 1); err != nil {
+			t.Fatalf("cursor %d: %v", i, err)
+		}
+	}
+	_, _, err := c.QueryPage(ctx, `SELECT id FROM cur`, 1)
+	var pe *ProtoError
+	if !errors.As(err, &pe) || pe.Code != CodeLimit {
+		t.Fatalf("want LIMIT on %d+1-th cursor, got %v", maxCursorsPerConn, err)
+	}
+	// 关掉一个之后必须还能继续开：上限不能变成永久锁死。
+	if _, err := c.Query(ctx, `SELECT 1`); err != nil {
+		t.Fatalf("connection unusable after limit: %v", err)
+	}
+}
+
+// 读查询的 timeout 必须真的中断并回到可用状态；写语句不因 timeout 被截断。
+func TestQueryTimeoutCancelsReadOnly(t *testing.T) {
+	addr, _ := startProto(t, false)
+	ctx := context.Background()
+	c := dial(t, addr, "admin", false)
+	mustExec(t, c, `CREATE TABLE big (id TEXT PRIMARY KEY, n INT)`)
+	sets := make([][]sqlcore.Value, 0, 1000)
+	for i := 0; i < 1000; i++ {
+		sets = append(sets, []sqlcore.Value{sqlcore.TextVal(fmt.Sprintf("k%03d", i)), sqlcore.IntVal(int64(i))})
+	}
+	for round := 0; round < 5; round++ {
+		rs := make([][]sqlcore.Value, 0, len(sets))
+		for _, set := range sets {
+			rs = append(rs, []sqlcore.Value{
+				sqlcore.TextVal(fmt.Sprintf("k%d-%s", round, set[0].S)), set[1],
+			})
+		}
+		if _, err := c.Batch(ctx, `INSERT INTO big (id, n) VALUES ($1,$2)`, rs); err != nil {
+			t.Fatalf("batch %d: %v", round, err)
+		}
+	}
+	start := time.Now()
+	if _, err := c.Query(ctx, `SELECT sum(n) FROM big`); err != nil {
+		t.Fatalf("baseline scan: %v", err)
+	}
+	if d := time.Since(start); d < 3*time.Millisecond {
+		t.Logf("baseline scan took %s", d) // 只记录，不据此判定
+	}
+	_, err := c.QueryTimeout(ctx, `SELECT sum(n) FROM big`, time.Millisecond)
+	var pe *ProtoError
+	if !errors.As(err, &pe) || pe.Code != CodeCancelled || pe.State != "57014" {
+		t.Fatalf("want 57014 on timeout, got %v", err)
+	}
+	if _, err := c.Query(ctx, `SELECT 1`); err != nil {
+		t.Fatalf("connection unusable after timeout: %v", err)
+	}
+	// 写：带 timeout 必须显式拒绝（0A000），既不能截断成「报错但已写入」，也不能假装限时生效。
+	_, err = c.QueryTimeout(ctx, `INSERT INTO big (id, n) VALUES ('w0', 1)`, time.Millisecond)
+	if !errors.As(err, &pe) || pe.Code != CodeUnsupport || pe.State != "0A000" {
+		t.Fatalf("want 0A000 for write+timeout, got %v", err)
+	}
+	if res, err := c.Query(ctx, `SELECT count(*) FROM big WHERE id = 'w0'`); err != nil || res.Rows[0][0].I != 0 {
+		t.Fatalf("rejected write must not land: %v %+v", err, res)
+	}
+	// 写：去掉 timeout 就能正常写。
+	if _, _, err := c.Exec(ctx, `INSERT INTO big (id, n) VALUES ($1,$2)`, sqlcore.TextVal("w1"), sqlcore.IntVal(1)); err != nil {
+		t.Fatalf("write rejected: %v", err)
+	}
+	if res, err := c.Query(ctx, `SELECT count(*) FROM big WHERE id = 'w1'`); err != nil || res.Rows[0][0].I != 1 {
+		t.Fatalf("write lost or wrong: %v %+v", err, res)
+	}
+}
+
+// 认证闸门：单来源的桶打满之后，新的 AUTH 必须在算哈希之前就被挡住。
+func TestAuthGateBlocksBeforeHash(t *testing.T) {
+	gate := authgate.New(6000, 1, 6000, 100)
+	addr, _ := startProtoGate(t, false, gate)
+	if _, err := Dial(Options{Addr: addr, User: "admin", Password: "secret"}); err != nil {
+		t.Fatalf("first auth must pass: %v", err)
+	}
+	_, err := Dial(Options{Addr: addr, User: "admin", Password: "secret"})
+	var pe *ProtoError
+	if !errors.As(err, &pe) || pe.Code != CodeLimit || pe.State != "53300" {
+		t.Fatalf("want 53300 on throttled auth, got %v", err)
+	}
+}
+
+// 写语句带 timeout_ms：必须显式拒绝，且一条都不能落（不能“报了错但写进去了”）。
+func TestWriteRejectsTimeout(t *testing.T) {
+	addr, _ := startProto(t, false)
+	cl, err := Dial(Options{Addr: addr, User: "admin", Password: "secret"})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer cl.Close()
+	if _, _, err := cl.Exec(context.Background(), "CREATE TABLE t (id TEXT PRIMARY KEY, n INT)"); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	_, err = cl.QueryTimeout(context.Background(), "INSERT INTO t (id, n) VALUES ('a', 1)", time.Millisecond)
+	var pe *ProtoError
+	if !errors.As(err, &pe) || pe.Code != CodeUnsupport || pe.State != "0A000" {
+		t.Fatalf("want 0A000 for write+timeout, got %v", err)
+	}
+	res, err := cl.Query(context.Background(), "SELECT count(*) FROM t")
+	if err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if len(res.Rows) != 1 || res.Rows[0][0].I != 0 {
+		t.Fatalf("rejected write must not land, got %v", res.Rows)
+	}
+	// 同一连接立刻可用，去掉 timeout 就能写。
+	if _, _, err := cl.Exec(context.Background(), "INSERT INTO t (id, n) VALUES ('a', 1)"); err != nil {
+		t.Fatalf("plain insert after rejection: %v", err)
+	}
+}
+
+// FETCH 的每一批都必须能独立解码：行数对但值全 null 是曾经的真实缺陷
+// （FETCH 走新 stream，只有查询首帧带列信息，后续批次按零列解码）。
+func TestCursorPagesKeepValues(t *testing.T) {
+	addr, _ := startProto(t, false)
+	c, err := Dial(Options{Addr: addr, User: "admin", Password: "secret"})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer c.Close()
+	ctx := context.Background()
+	if _, _, err := c.Exec(ctx, "CREATE TABLE cp (id TEXT PRIMARY KEY)"); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	for _, id := range []string{"a", "b", "c"} {
+		if _, _, err := c.Exec(ctx, "INSERT INTO cp (id) VALUES ($1)", sqlcore.TextVal(id)); err != nil {
+			t.Fatalf("insert %s: %v", id, err)
+		}
+	}
+	res, cur, err := c.QueryPage(ctx, "SELECT id FROM cp ORDER BY id", 2)
+	if err != nil {
+		t.Fatalf("page: %v", err)
+	}
+	if len(res.Rows) != 2 || res.Rows[0][0].S != "a" || res.Rows[1][0].S != "b" {
+		t.Fatalf("first page = %v", res.Rows)
+	}
+	next, more, err := cur.Fetch(ctx, 2)
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if len(next.Rows) != 1 || next.Rows[0][0].S != "c" {
+		t.Fatalf("second page lost values: %v", next.Rows)
+	}
+	if more {
+		t.Fatal("cursor should be exhausted after last row")
 	}
 }

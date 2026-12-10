@@ -1,6 +1,7 @@
 package api2
 
 import (
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -77,7 +78,8 @@ func (a *App) WithReplicaHold(d time.Duration) *App {
 }
 
 func (a *App) replTokenOK(w http.ResponseWriter, r *http.Request) bool {
-	if a.replTok == "" || r.Header.Get("X-Arc-Repl-Token") != a.replTok {
+	// 常量时间比较：这个 token 能拉走全库，逐字节比较的短路时序足够被远程测出前缀。
+	if a.replTok == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Arc-Repl-Token")), []byte(a.replTok)) != 1 {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{
 			"error": "replication token required (X-Arc-Repl-Token)",
 		})

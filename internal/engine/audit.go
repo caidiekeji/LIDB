@@ -187,14 +187,20 @@ func (e *Engine) Audit(en AuditEntry) error {
 		e.auditMu.Unlock()
 		return err
 	}
-	if _, err := e.db.Put(key, val); err != nil {
+	// 记录、链尾、排序 ts 必须一次原子写入。分三次 Put 时，中间崩溃会留下
+	// 「记录已落盘、链尾还是上一条」的状态：重启后接着写的那条 Prev 指向旧 MAC，
+	// 整条链从此永久断裂（首轮实测 bad_seq 命中）。WriteBatch 一次 append 一个 ts，
+	// 要么三条都在，要么三条都不在。
+	batch := map[string][]byte{
+		key:          val,
+		auditTailKey: []byte(en.Mac),
+		auditTsKey:   []byte(strconv.FormatUint(ts, 10)),
+	}
+	if _, err := e.db.WriteBatch(batch, nil); err != nil {
 		e.auditMu.Unlock()
 		return err
 	}
 	e.auditLast = en.Mac
-	// 链尾单独存一份：重启后从这里接着写，不必为了拿一个 MAC 扫全表。
-	_, _ = e.db.Put(auditTailKey, []byte(en.Mac))
-	_, _ = e.db.Put(auditTsKey, []byte(strconv.FormatUint(ts, 10)))
 	sink := e.auditSink
 	e.auditMu.Unlock()
 	// 库外镜像：拿到完整记录（含 MAC）才能校验，所以由引擎回调出去写文件。
@@ -415,6 +421,9 @@ type AuditVerifyReport struct {
 	// 它们既不是通过也不是篡改，必须如实暴露，否则「加了密钥」会看起来像「链被改了」。
 	Unverifiable int    `json:"unverifiable"`
 	Tail         string `json:"tail,omitempty"`
+	// TailMismatch 表示存储里的链尾指针（#auditmeta|tail）与扫描出来的链尾不一致。
+	// 只可能是「删掉/改掉了末尾若干条记录」——扫描本身看不出来，因为剩下的链仍然自洽。
+	TailMismatch bool `json:"tail_mismatch,omitempty"`
 }
 
 // VerifyAudit 从头到尾重算整条链：既校验每条自己的 MAC，也校验 Prev 是否指向上一条的 MAC。
@@ -486,6 +495,13 @@ func (e *Engine) VerifyAudit() (AuditVerifyReport, error) {
 		prev = en.Mac
 	}
 	rep.Tail = prev
+	// 末尾截断检测：扫描只证明「剩下的记录彼此自洽」。删掉最后一条时，新的末尾
+	// 的 Prev 仍然指向它前面那条，链看起来完全正常；只有和单独存的链尾指针比才看得出来。
+	if stored, err := e.db.Get(auditTailKey); err == nil && len(stored) > 0 && string(stored) != prev {
+		rep.OK = false
+		rep.TailMismatch = true
+		rep.BadReason = "存储的链尾 mac 与扫描出的链尾不一致（末尾记录被删除或被替换）"
+	}
 	if rep.Unverifiable > 0 {
 		// 有记录算不出来就不能报 ok：那等于把「不知道」说成「没问题」。
 		rep.OK = false

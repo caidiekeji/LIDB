@@ -116,6 +116,7 @@ func (d *DB) SnapshotTo(dst string) (SnapshotInfo, error) {
 	// 只刷一次也不行——进来时若 imm 非空，一次 flush 只处理 imm，
 	// mem 里更新的写仍只在 WAL 里。实测就漏过 shard 0 的 43 条写
 	// （副本自称 ts=2，活库已经到 45）。
+	stallStart := time.Now()
 	d.flushMu.Lock()
 	d.writeMu.Lock()
 	var flushErr error
@@ -151,6 +152,7 @@ func (d *DB) SnapshotTo(dst string) (SnapshotInfo, error) {
 	d.mu.RUnlock()
 	d.writeMu.Unlock()
 	d.flushMu.Unlock()
+	d.noteSnapshotStall(time.Since(stallStart))
 	if flushErr != nil {
 		return info, fmt.Errorf("%w: %v", ErrBackpressure, flushErr)
 	}

@@ -496,6 +496,16 @@ func (c *Conn) Query(ctx context.Context, sql string, args ...sqlcore.Value) (*s
 	return c.queryOpts(ctx, 0, sql, 0, args)
 }
 
+// QueryTimeout 执行查询并给服务端一个墙钟上限（毫秒）。超时后服务端返回 57014，
+// 连接保持可用——读路径是可取消的，取消不会留下副作用。
+//
+// 写语句（INSERT/UPDATE/DELETE/DDL）带 timeout 会被服务端拒绝（0A000）：写不可中断，
+// 静默忽略超时会让调用方以为写被限时了。要限时就在客户端用 ctx，或把批量写包进事务。
+func (c *Conn) QueryTimeout(ctx context.Context, sql string, timeout time.Duration, args ...sqlcore.Value) (*sqlcore.Result, error) {
+	res, _, err := c.queryPageOptsTimeout(ctx, 0, sql, 0, timeout, args)
+	return res, err
+}
+
 // QueryPage 用服务端游标分页：先返回第一批 page 行，余下用 Cursor.Fetch 取。
 func (c *Conn) QueryPage(ctx context.Context, sql string, page int, args ...sqlcore.Value) (*sqlcore.Result, *Cursor, error) {
 	res, curID, err := c.queryPageOpts(ctx, 0, sql, page, args)
@@ -515,6 +525,10 @@ func (c *Conn) queryOpts(ctx context.Context, stmt uint32, sql string, page int,
 
 // queryPageOpts 是 Query/QueryPage/Stmt 的共同实现，额外吐出服务端游标号。
 func (c *Conn) queryPageOpts(ctx context.Context, stmt uint32, sql string, page int, args []sqlcore.Value) (*sqlcore.Result, uint32, error) {
+	return c.queryPageOptsTimeout(ctx, stmt, sql, page, 0, args)
+}
+
+func (c *Conn) queryPageOptsTimeout(ctx context.Context, stmt uint32, sql string, page int, timeout time.Duration, args []sqlcore.Value) (*sqlcore.Result, uint32, error) {
 	if page < 0 {
 		return nil, 0, errors.New("lidbp: page must be >= 0")
 	}
@@ -539,7 +553,7 @@ func (c *Conn) queryPageOpts(ctx context.Context, stmt uint32, sql string, page 
 		encodeParam(&e, a)
 	}
 	e.u32(uint32(page))
-	e.u32(0)
+	e.u32(uint32(timeout / time.Millisecond))
 
 	op := byte(OpQuery)
 	if stmt != 0 {

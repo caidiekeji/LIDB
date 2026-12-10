@@ -21,12 +21,17 @@ import (
 const (
 	sessionIdleTTL = 2 * time.Minute
 	sessionMax     = 512
+	// sessionPerKey 是单把 Key 的会话上限。只有全局 512 时，一把 write Key 用 512 个
+	// 不同会话名就能把池占满，随后每个新会话都会把别人的事务挤掉——配额必须按 Key 分。
+	sessionPerKey = 64
 )
 
 type sqlSession struct {
 	mu   sync.Mutex
 	ss   *sqlcore.Session
 	last time.Time
+	// fp 是创建这个会话的 Key 指纹：会话池按它做配额，别让一把 Key 挤掉别人的会话。
+	fp string
 	// pol 是该会话绑定的行/列策略指纹；非空时会话用自己的 DB（策略包在 Store 外面），
 	// 而不是共享 a.sql——否则同一个 session id 被另一把 Key 复用时，事务状态会跨权限串。
 	pol string
@@ -43,12 +48,12 @@ type sessionPool struct {
 
 // abortSession 把该请求所在的事务标记为出错。语句在 authSQL 里就被拒（策略、守卫）
 // 时调用：它没有进 SQL 层，若不在这里置位，同一事务前面已经缓冲的写会在 COMMIT 时落盘。
-func (a *App) abortSession(body sqlRequest, meta engine.KeyMeta) {
+func (a *App) abortSession(body sqlRequest, meta engine.KeyMeta, fp string) {
 	id := sessionID(body.Session)
 	if id == "" {
 		return
 	}
-	e := a.sqlSessions.acquire(id + "|" + policyTag(meta.Policy))
+	e := a.sqlSessions.acquire(sessionKey(id, meta, fp), fp)
 	e.mu.Lock()
 	if e.ss != nil {
 		e.ss.Abort()
@@ -61,41 +66,61 @@ func newSessionPool() *sessionPool {
 }
 
 // acquire 取（或新建）一个会话，并顺手清掉过期的。
-func (p *sessionPool) acquire(id string) *sqlSession {
+func (p *sessionPool) acquire(id, fp string) *sqlSession {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
 	for k, s := range p.m {
 		if now.Sub(s.last) > sessionIdleTTL {
 			delete(p.m, k)
-			// 过期时事务还没结束：回滚掉，别把半截写留在内存里
-			s.mu.Lock()
-			if s.ss.InTx() {
-				_, _ = s.ss.Exec("ROLLBACK", nil)
-			}
-			s.mu.Unlock()
+			s.rollback()
 		}
 	}
 	if s, ok := p.m[id]; ok {
 		s.last = now
 		return s
 	}
-	if len(p.m) >= sessionMax {
-		// 满了先踢最旧的一个，保证新会话可用
-		var oldestKey string
-		var oldest time.Time
-		for k, s := range p.m {
-			if oldestKey == "" || s.last.Before(oldest) {
-				oldestKey, oldest = k, s.last
-			}
+	// 单 Key 配额：满了只踢这把 Key 自己最旧的会话，别人的会话一个都不动。
+	var own int
+	var oldestKey string
+	var oldest time.Time
+	for k, s := range p.m {
+		if s.fp != fp {
+			continue
 		}
-		if oldestKey != "" {
-			delete(p.m, oldestKey)
+		own++
+		if oldestKey == "" || s.last.Before(oldest) {
+			oldestKey, oldest = k, s.last
 		}
 	}
-	s := &sqlSession{ss: nil, last: now}
+	if oldestKey != "" && own >= sessionPerKey {
+		delete(p.m, oldestKey)
+	}
+	if len(p.m) >= sessionMax {
+		// 全局兜底：各 Key 都没超配额却挤满了，只能踢全局最旧的一个，保证新会话可用
+		var victim string
+		var oldestGlobal time.Time
+		for k, s := range p.m {
+			if victim == "" || s.last.Before(oldestGlobal) {
+				victim, oldestGlobal = k, s.last
+			}
+		}
+		if victim != "" {
+			delete(p.m, victim)
+		}
+	}
+	s := &sqlSession{ss: nil, last: now, fp: fp}
 	p.m[id] = s
 	return s
+}
+
+// rollback 丢弃会话里未结束的事务：会话被清出池子时不能把半截写留在内存里。
+func (s *sqlSession) rollback() {
+	s.mu.Lock()
+	if s.ss != nil && s.ss.InTx() {
+		_, _ = s.ss.Exec("ROLLBACK", nil)
+	}
+	s.mu.Unlock()
 }
 
 // bindDB 让会话池知道该用哪个 SQL 入口（App 挂 SQL 时调用一次）。
@@ -141,6 +166,13 @@ func (p *sessionPool) open(s *sqlSession, pol *policy.Policy) *sqlcore.Session {
 }
 
 // policyTag 是策略的短指纹：不同策略必须落到不同会话，否则事务状态会跨权限串。
+// sessionKey 是会话池的键：会话名 + Key 指纹 + 策略指纹，三者缺一不可。
+// 只带策略指纹时，两把策略相同（常见：都没有策略）的 Key 用同一个 session 名
+// 就能拿到同一条 sqlcore.Session——读到对方未提交的行，或者干脆把对方的事务回滚掉。
+func sessionKey(id string, meta engine.KeyMeta, fp string) string {
+	return id + "|" + fp + "|" + policyTag(meta.Policy)
+}
+
 func policyTag(p policy.Policy) string {
 	if p.Empty() {
 		return ""

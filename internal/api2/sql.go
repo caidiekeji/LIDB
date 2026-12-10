@@ -2,6 +2,7 @@ package api2
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -72,9 +73,20 @@ func (a *App) sqlExec(w http.ResponseWriter, r *http.Request) {
 		params = append(params, jsonToValue(p))
 	}
 	meta, _ := metaOf(r)
-	res, err := a.execSQL(body, params, meta)
+	res, err := a.execSQL(r.Context(), body, params, meta, keyFPOf(r))
 	if err != nil {
 		a.errs.Add(1)
+		// 客户端断开 / 服务端超时：读路径已被取消，回 499/504 比「sql_error 400」更贴近事实。
+		if errors.Is(err, context.Canceled) {
+			writeJSON(w, 499, map[string]any{"error": map[string]string{
+				"code": "cancelled", "message": "client cancelled the request"}})
+			return
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			writeJSON(w, http.StatusGatewayTimeout, map[string]any{"error": map[string]string{
+				"code": "timeout", "message": "query exceeded the server deadline"}})
+			return
+		}
 		// 策略拒绝是 403，不是 400：400 会被调用方当成「语句写错了」去改 SQL，
 		// 而真正的原因是这条 Key 看不到/写不了这些行。
 		if errors.Is(err, policy.ErrForbidden) || errors.Is(err, sqlcore.ErrForbidden) {
@@ -115,14 +127,14 @@ func (a *App) sqlExec(w http.ResponseWriter, r *http.Request) {
 }
 
 // execSQL 按有没有 session 走两条路。
-func (a *App) execSQL(body sqlRequest, params []sqlcore.Value, meta engine.KeyMeta) (*sqlcore.Result, error) {
+func (a *App) execSQL(ctx context.Context, body sqlRequest, params []sqlcore.Value, meta engine.KeyMeta, fp string) (*sqlcore.Result, error) {
 	var pol *policy.Policy
 	if !meta.PolicyEmpty() {
 		pol = &meta.Policy
 	}
 	if id := sessionID(body.Session); id != "" {
-		// 会话名带策略指纹：同名会话在不同策略的 Key 之间不能共享事务状态。
-		e := a.sqlSessions.acquire(id + "|" + policyTag(meta.Policy))
+		// 会话名带 Key 指纹与策略指纹：同名会话在不同 Key / 不同策略之间不能共享事务状态。
+		e := a.sqlSessions.acquire(sessionKey(id, meta, fp), fp)
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		ss := a.sqlSessions.open(e, pol)
@@ -133,7 +145,7 @@ func (a *App) execSQL(body sqlRequest, params []sqlcore.Value, meta engine.KeyMe
 		if body.DB != "" {
 			ss.SetDB(body.DB)
 		}
-		return ss.Exec(body.SQL, params)
+		return ss.ExecContext(ctx, body.SQL, params)
 	}
 	if sqlcore.IsTxKeyword(sqlcore.FirstKeyword(body.SQL)) {
 		return nil, errNoSessionTx
@@ -146,7 +158,7 @@ func (a *App) execSQL(body sqlRequest, params []sqlcore.Value, meta engine.KeyMe
 	}
 	sess := db.Session()
 	sess.SetDB(body.DB)
-	return sess.Exec(body.SQL, params)
+	return sess.ExecContext(ctx, body.SQL, params)
 }
 
 // jsonToValue 把 JSON 标量转成 SQL 值。数字按字面量判断整数还是浮点。
@@ -232,14 +244,14 @@ func (a *App) authSQL(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if _, msg := a.guardSQL(meta, body.SQL); msg != "" {
-			a.abortSession(body, meta)
+			a.abortSession(body, meta, keyFPOf(req))
 			a.deny(w, req, http.StatusForbidden, "forbidden", msg, "sql.denied")
 			return
 		}
 		// 危险操作守卫在策略之后判：先回答「这条 Key 有没有资格碰这张表」，
 		// 再回答「这条语句是不是一把抹掉整张表」——顺序反了会把策略拒绝伪装成守卫拒绝。
 		if !a.guardDanger(w, req, body.SQL, meta) {
-			a.abortSession(body, meta)
+			a.abortSession(body, meta, keyFPOf(req))
 			return
 		}
 		next(w, req)

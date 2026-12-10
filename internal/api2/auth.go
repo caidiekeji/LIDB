@@ -19,16 +19,49 @@ import (
 	"strings"
 	"time"
 
+	"github.com/caidiekeji/LIDB/internal/authgate"
 	"github.com/caidiekeji/LIDB/internal/engine"
 )
 
 const maxLoginBodyLen = 1 << 16
 
 func clientIP(r *http.Request) string {
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		return host
+	host := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		host = h
 	}
-	return r.RemoteAddr
+	// 只有对端是本机时才采信转发头：反向隧道 / 本机反代看到的是 127.0.0.1，
+	// 不采信就让「按 IP 登录锁定」变成全局锁——攻击者错 5 次就把 admin 封死。
+	// 对端不是回环时一律用连接地址，避免公网客户端自带 XFF 伪造。
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		if v := firstValidIP(r.Header.Get("CF-Connecting-IP")); v != "" {
+			return v
+		}
+		if v := firstValidIP(r.Header.Get("X-Forwarded-For")); v != "" {
+			return v
+		}
+	}
+	return host
+}
+
+// firstValidIP 取逗号分隔列表里第一个能解析的 IP（XFF 最左是原始客户端）。
+func firstValidIP(raw string) string {
+	for _, part := range strings.Split(raw, ",") {
+		if ip := net.ParseIP(strings.TrimSpace(part)); ip != nil {
+			return ip.String()
+		}
+	}
+	return ""
+}
+
+// authThrottle 返回进程内的认证闸门（惰性创建，参数固定，不受 -rate-limit 影响）。
+func (a *App) authThrottle() *authgate.Gate {
+	a.authGateMu.Lock()
+	defer a.authGateMu.Unlock()
+	if a.authGate == nil {
+		a.authGate = authgate.Default()
+	}
+	return a.authGate
 }
 
 // login: POST /v2/auth/login {username, password, ttl_seconds?}
@@ -47,11 +80,26 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := strings.TrimSpace(body.Username)
-	key := name + "|" + clientIP(r)
+	ip := clientIP(r)
+	// 认证闸门排在最前：认证单次约 0.5 s CPU，必须在校验任何东西之前先扣额度，
+	// 否则攻击者换用户名就能让「失败退避」完全不生效。
+	at := a.authThrottle()
+	if ok, wait := at.Allow(ip); !ok {
+		a.authBlocked.Add(1)
+		a.audit(engine.AuditEntry{Actor: "login:" + name, Action: "login.throttled",
+			Result: "denied", Detail: fmt.Sprintf("gate: retry in %ds", wait), Remote: ip})
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", wait))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": map[string]string{
+			"code":    "too_many_attempts",
+			"message": fmt.Sprintf("too many authentication attempts from this address, retry in %ds", wait),
+		}})
+		return
+	}
+	key := name + "|" + ip
 	if d := a.eng.LoginLocked(key); d > 0 {
 		a.errs.Add(1)
 		a.audit(engine.AuditEntry{Actor: "login:" + name, Action: "login.locked",
-			Result: "denied", Detail: "locked " + d.Round(time.Second).String(), Remote: clientIP(r)})
+			Result: "denied", Detail: "locked " + d.Round(time.Second).String(), Remote: ip})
 		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(d.Seconds())+1))
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": map[string]string{
 			"code":    "too_many_attempts",

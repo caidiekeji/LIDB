@@ -27,6 +27,7 @@ type ctxKey int
 const (
 	ctxKeyMeta ctxKey = iota
 	ctxKeyActor
+	ctxKeyKeyFP
 )
 
 // WithMetricsPublic 决定 /v2/metrics 是否需要 Key。默认 false：
@@ -89,6 +90,14 @@ func metaOf(r *http.Request) (engine.KeyMeta, bool) {
 	return m, ok
 }
 
+// keyFPOf 取回当前请求所用 Key 的指纹（sha256 前 12 位，不回传原文）。
+func keyFPOf(r *http.Request) string {
+	if s, ok := r.Context().Value(ctxKeyKeyFP).(string); ok {
+		return s
+	}
+	return ""
+}
+
 // actorOf 取回当前请求的行动者标识。
 func actorOf(r *http.Request) string {
 	if s, ok := r.Context().Value(ctxKeyActor).(string); ok {
@@ -128,7 +137,13 @@ func (a *App) doAuth(w http.ResponseWriter, r *http.Request, need string) (*http
 		return r, engine.KeyMeta{}, false
 	}
 	actor := keyActor(info, tok)
-	r = r.WithContext(context.WithValue(context.WithValue(r.Context(), ctxKeyMeta, info), ctxKeyActor, actor))
+	// Key 指纹跟着请求走：SQL 会话池要靠它区分「同名会话、不同 Key」，
+	// 否则拿到别人的 session 名就能读到未提交的行、甚至 ROLLBACK 掉别人的事务。
+	fp := engine.KeyFingerprint(engine.TokenHash(tok))
+	ctx := context.WithValue(r.Context(), ctxKeyMeta, info)
+	ctx = context.WithValue(ctx, ctxKeyActor, actor)
+	ctx = context.WithValue(ctx, ctxKeyKeyFP, fp)
+	r = r.WithContext(ctx)
 	if !scopeAllows(info.Scope, need) {
 		a.deny(w, r, http.StatusForbidden, "forbidden",
 			"key scope "+info.Scope+" cannot "+need, "sql.denied")
@@ -151,11 +166,12 @@ func (a *App) doAuth(w http.ResponseWriter, r *http.Request, need string) (*http
 			return r, info, false
 		}
 	}
-	// 全库级读端点：变更流会把每张表的写入都吐出来，表级白名单的 Key 不能读它，
-	// 否则「只能看 orders」的 Key 从 /v2/changes 就能读到 secrets 的内容。
-	if len(info.Tables) > 0 && r.URL.Path == "/v2/changes" {
+	// 全库级读端点：变更流按底层键导出，不经过 SQL 执行器，因此行/列策略与
+	// 表白名单在这里都是失效的。带任何限制的 Key 一律不给读变更流：
+	// 表级是为了不越表，策略级是为了不绕过掩码（掩码列原文就在变更里）。
+	if r.URL.Path == "/v2/changes" && (len(info.Tables) > 0 || !info.PolicyEmpty()) {
 		a.deny(w, r, http.StatusForbidden, "table_forbidden",
-			"the changes feed exports every table; a table-scoped key must read its tables via /v2/tables/{table} or SQL", "sql.denied")
+			"the changes feed exports raw keys and bypasses row/column policy; a restricted key must read data via /v2/tables/{table} or SQL", "sql.denied")
 		return r, info, false
 	}
 	return r, info, true

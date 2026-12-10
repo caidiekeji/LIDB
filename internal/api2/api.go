@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/caidiekeji/LIDB/internal/arc"
+	"github.com/caidiekeji/LIDB/internal/authgate"
 	"github.com/caidiekeji/LIDB/internal/cluster"
 	"github.com/caidiekeji/LIDB/internal/engine"
 	"github.com/caidiekeji/LIDB/internal/policy"
@@ -125,6 +126,12 @@ type App struct {
 	// rl 非空时开启令牌桶限流（per-key + 全局）；rls 是被拒请求计数。
 	rl  *limiter
 	rls atomic.Uint64
+
+	// authGate 是认证尝试闸门（按来源 IP + 全局），始终开启：口令哈希单次约 0.5 s CPU，
+	// 匿名可达，不能等运维记得开 -rate-limit。authBlocked 是被挡下的尝试数。
+	authGateMu  sync.Mutex
+	authGate    *authgate.Gate
+	authBlocked atomic.Uint64
 
 	// replTok / replSlots / replSrc 非空时开放复制端点（主库侧）。
 	replTok   string
@@ -484,6 +491,10 @@ func (a *App) metrics(w http.ResponseWriter, _ *http.Request) {
 	fmt.Fprintf(&b, "lidb_flush_fails_total %d\n", st.FlushFails)
 	fmt.Fprintf(&b, "lidb_retained_wal %d\n", st.RetainWAL)
 	fmt.Fprintf(&b, "lidb_tx_pending %d\n", st.TxPending)
+	// 快照会短暂停写：备份变慢时业务只感觉「偶发卡顿」，没有这两个指标就查不到源头。
+	fmt.Fprintf(&b, "lidb_snapshot_total %d\n", st.SnapCount)
+	fmt.Fprintf(&b, "lidb_snapshot_stall_millis_total %d\n", st.SnapStallMs)
+	fmt.Fprintf(&b, "lidb_snapshot_stall_millis_max %d\n", st.SnapStallMaxMs)
 	fmt.Fprintf(&b, "lidb_compaction_millis_total %d\n", st.CompactMs)
 	if a.coord != nil {
 		cs := a.coord.Status()

@@ -226,8 +226,24 @@ str    sql
 varint param_count
 param_count × ( u8 type + value )
 u32    page_size      仅 PAGE 有效，0 视为不分页
-u32    timeout_ms     0 = 无超时（服务端仍受全局上限约束）
+u32    timeout_ms     0 = 无超时；>0 = 墙钟上限（见下）
 ```
+
+`timeout_ms > 0` 时的语义按语句类型分开：
+
+- **读（SELECT 及只读的 `other`）**：可取消。扫描/连接/聚合的外层循环每页或每 N 行轮询一次取消信号，
+  超时或 `CANCEL_STREAM` 到达即中止，返回 `ERROR`（`57014`，`query timeout exceeded` / `cancelled`），
+  **连接保持可用**，可以继续发下一条语句。客户端看到的是「这条查询被取消」，不是「连接没了」。
+- **写（INSERT/UPDATE/DELETE/DDL）**：`timeout_ms > 0` 直接返回 `ERROR`（`0A000`，
+  `timeout_ms is not supported for write statements`），语句**不执行**。写路径一旦开始落记录就不能
+  与取消点交错——否则「报错」与「已提交一半」会同时成立，客户端无从判断该重试还是该回滚；
+  而静默忽略超时又会让人误以为写被限时。要把批量写限时，请在客户端用 ctx 或 `BEGIN/COMMIT` 切块。
+  写的匹配/扫描阶段本身仍可被取消（那时尚未写入）。
+
+`CANCEL_STREAM` 只打断读语句；对写语句它什么也不做（返回的仍是那条写语句的真实结果）。
+
+连接级配额：单连接同时存在的游标上限 **64**、预备语句上限 **256**，超限返回
+`ERROR 54000`（`too many open cursors` / `too many prepared statements`），已打开的仍然可用。
 
 响应序列：
 
@@ -288,6 +304,10 @@ u32    timeout_ms
 ```
 
 体结构与 `QUERY` 后半段一致，只是把 `sql` 换成句柄。
+
+FETCH 的响应**同样以 `ROWS_HEADER` 开头**（同一 cursor id、同一列描述、`total` 是全量行数），
+之后才是 `ROW_BATCH`* 与 `DONE`。这不是冗余：FETCH 走新的 stream，若只在查询首帧带列信息，
+客户端只能按「零列」解码——行数对、值全 null。
 
 **它省什么、不省什么**：省掉每条语句的 SQL 文本（长 SQL 在回环链路上是可测的字节数与拷贝开销），
 也省掉客户端的拼串/转义。**不省解析**——`sqlcore` 没有 AST 缓存，而且优化器会在执行期改写 AST

@@ -335,7 +335,12 @@ func (s *Session) runPlan(ctx *joinCtx, p *plan, args []Value) ([]*jRow, error) 
 	pred := andAll(first.preds)
 	rows := make([]*jRow, 0, 64)
 	if t.rows != nil {
-		for _, vals := range t.rows {
+		for i, vals := range t.rows {
+			if i%1024 == 0 {
+				if err := s.stopErr(); err != nil {
+					return nil, err
+				}
+			}
 			if pred != nil {
 				ok, known, err := evalBool(pred, vals, args)
 				if err != nil {
@@ -423,7 +428,12 @@ func (s *Session) applyJoin(ctx *joinCtx, rows []*jRow, step joinStep, args []Va
 			return nil, fmt.Errorf("sql: CROSS JOIN would produce %d rows, exceeds the safety limit; add an ON condition",
 				int64(len(rows))*int64(len(rightRows)))
 		}
-		for _, lr := range rows {
+		for i, lr := range rows {
+			if i%256 == 0 {
+				if err := s.stopErr(); err != nil {
+					return nil, err
+				}
+			}
 			for _, rr := range rightRows {
 				emit(lr, rr)
 			}
@@ -474,7 +484,12 @@ func (s *Session) applyJoin(ctx *joinCtx, rows []*jRow, step joinStep, args []Va
 			return out, nil
 		}
 		nulls := nullRow(tn.cols)
-		for _, lr := range rows {
+		for i, lr := range rows {
+			if i%256 == 0 {
+				if err := s.stopErr(); err != nil {
+					return nil, err
+				}
+			}
 			hits, err := probe(lr.m[leftKeys[0]])
 			if err != nil {
 				return nil, err
@@ -505,7 +520,12 @@ func (s *Session) applyJoin(ctx *joinCtx, rows []*jRow, step joinStep, args []Va
 		}
 		matched := make([]bool, len(rightRows))
 		nulls := nullRow(tn.cols)
-		for _, lr := range rows {
+		for i, lr := range rows {
+			if i%256 == 0 {
+				if err := s.stopErr(); err != nil {
+					return nil, err
+				}
+			}
 			k, ok := joinKey(lr.m, leftKeys)
 			hit := false
 			if ok {

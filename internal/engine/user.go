@@ -33,9 +33,11 @@ import (
 const userPrefix = "#usr|"
 const sessPrefix = "#sess|"
 
-// DefaultPBKDF2Iter 是新建账户的迭代次数。登录一次约 60 ms（2 vCPU 沙箱实测量级），
-// 既让离线爆破变贵，又不至于让登录变成体验问题。
-const DefaultPBKDF2Iter = 60000
+// DefaultPBKDF2Iter 是新建账户的迭代次数。6 万轮在 2026 年已经不够：
+// 一块消费级显卡对 PBKDF2-SHA256 6 万轮的离线速度到了每秒十几万次，
+// 8 位随机口令也撑不了太久。60 万轮 ≈ 10 倍成本，登录一次约 0.5 s（2 vCPU 沙箱），
+// 对交互式登录可接受；旧账户在下次登录成功时就地升级（verifyUser 里的 rehash）。
+const DefaultPBKDF2Iter = 600000
 
 // Session 是一次成功登录的身份：作用域与「是否必须改密」。
 type Session struct {
@@ -289,7 +291,24 @@ func (e *Engine) VerifyUser(name, password string) (Session, bool) {
 	if err != nil || subtle.ConstantTimeCompare(sum, want) != 1 {
 		return Session{}, false
 	}
+	// 拿到明文口令的这一刻是唯一能升级哈希的时机：旧迭代次数的账户登录成功后
+	// 就地换成新盐 + 新迭代次数。失败不影响本次登录（下次再试）。
+	if u.Iter < DefaultPBKDF2Iter {
+		e.upgradePasswordHash(u, password)
+	}
 	return Session{Username: u.Username, Scope: u.Scope, MustChange: u.MustChange}, true
+}
+
+// upgradePasswordHash 把一条旧迭代次数的账户记录升级到当前的迭代参数。
+func (e *Engine) upgradePasswordHash(u userRec, password string) {
+	salt, err := newSalt()
+	if err != nil {
+		return
+	}
+	sum := pbkdf2SHA256([]byte(password), []byte(salt), DefaultPBKDF2Iter, 32)
+	u.Salt, u.Hash, u.Iter = salt, hex.EncodeToString(sum), DefaultPBKDF2Iter
+	u.Updated = e.db.LastTs()
+	_ = e.putUser(u)
 }
 
 // DeleteUser 删账户并作废其会话。

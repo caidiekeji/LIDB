@@ -1,0 +1,41 @@
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache: true
+      - name: vet
+        run: go vet ./...
+      - name: unit + integration
+        run: go test ./... -count=1
+      - name: race (核心包)
+        run: go test -race ./lidbproto ./internal/sqlcore ./internal/api2 ./internal/authgate ./internal/engine -count=1
+      - name: build
+        run: |
+          go build -trimpath -o dist/lidb ./cmd/lidb
+          go build -trimpath -o dist/lidbctl ./cmd/lidbctl
+          ls -l dist
+
+  smoke:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache: true
+      # smoke.sh 自己构建 lidb/lidbctl/协议探针，起真进程（TLS + 严格模式），
+      # 覆盖崩溃一致性、备份恢复、权限绕过等 63 项检查。
+      - name: smoke
+        run: bash tools/smoke/smoke.sh "$RUNNER_TEMP/lidb-smoke"

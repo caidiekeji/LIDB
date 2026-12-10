@@ -65,21 +65,30 @@ func (e *Engine) Export(since uint64, after string, limit int) (ExportResult, er
 		if c.Ts > res.MaxTs {
 			res.MaxTs = c.Ts
 		}
-		if strings.HasPrefix(c.Key, authPrefix) {
-			continue
-		}
-		// #merge| 是本地裁决水位，不是数据：副本各自维护，导出只会让对端互相污染。
-		if strings.HasPrefix(c.Key, mergePrefix) {
-			continue
-		}
-		if strings.HasPrefix(c.Key, idxPrefix) || strings.HasPrefix(c.Key, sortPrefix) ||
-			strings.HasPrefix(c.Key, expPrefix) || strings.HasPrefix(c.Key, idemPrefix) {
+		// 白名单而不是黑名单：内部键空间今后还会长（会话、锁、审计、凭据…），
+		// 黑名单每加一个键就得回来改一次，漏一次就是把凭据原文推给副本和任意 Key。
+		if !exportableKey(c.Key) {
 			continue
 		}
 		out = append(out, Change{Key: c.Key, Ts: c.Ts, Del: c.Del, Value: c.Value})
 	}
 	res.Changes = out
 	return res, nil
+}
+
+// exportableKey 判定某个键是否属于「可复制的数据」。只放行明确的数据前缀：
+// 记录 d|、向量 v|、集合元数据 #collections|、TTL x|。
+// 派生索引（idx| 字段索引、o| 排序索引、e| 到期索引）不导出：副本的写路径会自己重建，
+// 重放它们只会制造重复条目。
+// 其它一律不导出——#usr| 里有 salt/hash、#sess| 是会话、#audit|/#auditmeta| 是审计链、
+// #lock|/#idem|/#merge| 是本地状态、idx|/e| 是派生索引、#auth| 是可写凭据。
+func exportableKey(key string) bool {
+	switch {
+	case strings.HasPrefix(key, recPrefix), strings.HasPrefix(key, vecPrefix),
+		strings.HasPrefix(key, colPrefix), strings.HasPrefix(key, ttlPrefix):
+		return true
+	}
+	return false
 }
 
 // ApplyChange 把一条变更重放到本库。未知前缀直接忽略并返回 false，

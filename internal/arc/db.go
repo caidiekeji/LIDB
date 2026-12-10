@@ -123,6 +123,10 @@ type DB struct {
 	// 所以直接进只读，直到重启（重启靠 WAL 回放决定真相）。
 	syncErr   error
 	syncFails uint64
+	// 快照停写统计：导出快照会短暂持 writeMu（所有提交被挡），必须可观测。
+	snapCount    atomic.Uint64
+	snapStallMs  atomic.Int64
+	snapStallMax atomic.Int64
 	// bgErr 是「致命到必须拒绝写」的后台错误：刷盘写不出 SST、MANIFEST 落不了盘。
 	// 参照 RocksDB 的 Background Error Handling：这类错误默认把库切成只读，
 	// 拒绝后续写，而不是继续收写然后假装刷盘成功。

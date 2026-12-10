@@ -40,9 +40,9 @@ const (
 // 每个分片的本地水位是否等于主库水位（追平），以及最后一次成功对话距今多久（未知窗口）。
 type replWatch struct {
 	mu      sync.Mutex
-	lastOK  time.Time   // 最后一次成功从主库取到回应（哪怕没有新记录）
-	local   []uint64    // 各分片本地已应用水位
-	head    []uint64    // 各分片主库水位（最后一次拉取时主库自报）
+	lastOK  time.Time // 最后一次成功从主库取到回应（哪怕没有新记录）
+	local   []uint64  // 各分片本地已应用水位
+	head    []uint64  // 各分片主库水位（最后一次拉取时主库自报）
 	lastErr error
 }
 
@@ -229,11 +229,10 @@ func runFailover(ctx context.Context, store api2.Store, w *replWatch, cfg failov
 		log.Printf("failover: PROMOTED — this instance now accepts writes (lease %q until %s)",
 			cfg.holder, exp.Format(time.RFC3339))
 		// 提升后继续续租：不续的话 TTL 一到，别的节点就能把它踢掉。
+		// 丢租约必须和主库走同一条降级路径（只读 + 落标记），否则「提升过一次」
+		// 就等于「从此不再受仲裁约束」：新主上位后旧主还在写，两个写者同时改同一份数据。
 		k := &witness.Keeper{C: cfg.client(), Logf: log.Printf}
-		go k.Run(ctx)
-		go func() {
-			<-ctx.Done()
-		}()
+		go demoteOnLeaseLoss(ctx, store, cfg.dir, k)
 		return
 	}
 }
@@ -250,21 +249,26 @@ Starting anyway would allow two writers on this dataset, which is unrecoverable.
       restart with -force-primary
 `, cfg.witnessURL, err)
 	}
-	go func() {
-		k.Run(ctx)
-		if k.Lost() {
-			// 丢租约 = 可能已有别的节点成为主库。立刻停写，并落标记：
-			// 重启后也不许悄悄回来当主库（否则上一次提升白做、数据还可能对不上）。
-			if ro, ok := store.(interface{ SetReadOnly(bool) }); ok {
-				ro.SetReadOnly(true)
-			}
-			mark := filepath.Join(cfg.dir, leaseLostMark)
-			_ = os.WriteFile(mark, []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o600)
-			log.Printf("lease lost: this instance is now READ-ONLY and will refuse to be primary again "+
-				"on restart (marker %s). Re-bootstrap it as a replica: lidbctl snapshot (new primary) + "+
-				"lidbctl restore (here), then start with -replica-of.", mark)
-		}
-	}()
+	go demoteOnLeaseLoss(ctx, store, cfg.dir, k)
+}
+
+// demoteOnLeaseLoss 在 keeper 退出且确认丢租约后把本实例降为只读，并落重启标记。
+// 主库启动路径与「提升后」路径共用它：两条路径的降级语义必须完全一致。
+func demoteOnLeaseLoss(ctx context.Context, store api2.Store, dir string, k *witness.Keeper) {
+	k.Run(ctx)
+	if !k.Lost() {
+		return
+	}
+	// 丢租约 = 可能已有别的节点成为主库。立刻停写，并落标记：
+	// 重启后也不许悄悄回来当主库（否则上一次提升白做、数据还可能对不上）。
+	if ro, ok := store.(interface{ SetReadOnly(bool) }); ok {
+		ro.SetReadOnly(true)
+	}
+	mark := filepath.Join(dir, leaseLostMark)
+	_ = os.WriteFile(mark, []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o600)
+	log.Printf("lease lost: this instance is now READ-ONLY and will refuse to be primary again "+
+		"on restart (marker %s). Re-bootstrap it as a replica: lidbctl snapshot (new primary) + "+
+		"lidbctl restore (here), then start with -replica-of.", mark)
 }
 
 // leaseResumeSafe 回答「我上次丢租约之后，有没有别的节点当过主库」。

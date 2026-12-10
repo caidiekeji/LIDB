@@ -96,6 +96,8 @@ func main() {
 	resetAdmin := flag.Bool("reset-admin", false, "offline: create/reset the admin account with a random password and exit (no server, use when the admin credentials are lost)")
 	passwdUser := flag.String("passwd", "", "offline: set the password of this account (reads the new password from stdin or LIDB_PASSWORD) and exit")
 	tlsCert := flag.String("tls-cert", envOr("LIDB_TLS_CERT", ""), "PEM certificate file; with -tls-key the listener serves HTTPS only")
+	requireHardening := flag.Bool("require-hardening", os.Getenv("LIDB_REQUIRE_HARDENING") == "1",
+		"refuse to start unless fsync/at-rest encryption/audit key+anchor/TLS are all in place and key files live outside the data dir")
 	tlsKey := flag.String("tls-key", envOr("LIDB_TLS_KEY", ""), "PEM private key file; must be given together with -tls-cert")
 	backupRoot := flag.String("backup-root", envOr("LIDB_BACKUP_ROOT", ""), "directory that online snapshots are written under (empty = POST /v2/admin/snapshot not served)")
 	restoreRoot := flag.String("restore-root", envOr("LIDB_RESTORE_ROOT", ""), "directory that restores (POST /v2/admin/restore) write new data dirs into (empty = restore endpoint not served; verify still works)")
@@ -311,10 +313,12 @@ window can race the acknowledgement.)`, *replSync)
 	}
 
 	engOpts := engine.Options{
-		Dir:                *dir,
-		AuditKey:           auditKey,
-		NodeID:             *nodeID,
-		SyncWrites:         os.Getenv("LIDB_FSYNC") == "1",
+		Dir:      *dir,
+		AuditKey: auditKey,
+		NodeID:   *nodeID,
+		// 默认开 fsync：不开时进程崩溃/断电会丢掉「已提交」的写，WAL 只保证进程内顺序。
+		// 只有显式 LIDB_FSYNC=0 才关（压测/一次性导入），关掉时下面会打警告。
+		SyncWrites:         os.Getenv("LIDB_FSYNC") != "0",
 		BlockCacheSize:     *cacheMB << 20,
 		CompactBytesPerSec: *compactMBps << 20,
 		TTLSweepInterval:   *ttlSweep,
@@ -732,6 +736,24 @@ If you accept the data loss and only want automatic leader election, restart wit
 		log.Printf("replica mode: following %s as %s (local writes disabled)", *replicaOf, *replicaID)
 	}
 	defer stop()
+
+	base := baselineOpts{
+		Dir:          *dir,
+		EncKeyFile:   *encKeyFile,
+		AuditKeyFile: *auditKeyFile,
+		AuditAnchor:  *auditAnchor,
+		AuditMirror:  *auditMirror,
+		ReplToken:    *replToken,
+		Witness:      *witnessURL,
+		SyncWrites:   os.Getenv("LIDB_FSYNC") != "0",
+		TLS:          *tlsCert != "",
+	}
+	log.Printf("%s", formatFindings(base))
+	if *requireHardening {
+		if bad := securityBlockers(base); len(bad) > 0 {
+			log.Fatalf("refusing to start (-require-hardening): %v — fix these, or drop the flag if this instance is intentionally degraded (a laptop/dev box)", bad)
+		}
+	}
 
 	// 先 Listen 再打印：端口被占用时不该先喊「已在监听」。
 	ln, err := net.Listen("tcp", *addr)

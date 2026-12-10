@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // 锚定的价值：能抓到「整链重算」——verify 看不出来的那种。
@@ -67,6 +68,10 @@ func TestAuditAnchorDetectsChainRewrite(t *testing.T) {
 		if _, err := e2.db.Put(string(p.Key), val); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// 称职的对手会连链尾指针一起改：否则 VerifyAudit 自己就能发现末尾被替换。
+	if _, err := e2.db.Put(auditTailKey, []byte(prev)); err != nil {
+		t.Fatal(err)
 	}
 	if rep, err := e2.VerifyAudit(); err != nil || !rep.OK {
 		t.Fatalf("rewritten chain passes verify by design, got %+v %v", rep, err)
@@ -236,5 +241,115 @@ func TestAuditAnchorFileTamperDetected(t *testing.T) {
 	}
 	if rep.OK || rep.BadLine != 1 || !strings.Contains(rep.Reason, "锚定") {
 		t.Fatalf("tampered anchor file must be caught: %+v", rep)
+	}
+}
+
+// 崩溃窗口：锚定行已 fsync、库里的指针还没写。这是「文件比指针多」，
+// 不是「尾部被删」——以前会误报，这条固定住正确方向。
+func TestAnchorPointerBehindIsNotDeletion(t *testing.T) {
+	dir := t.TempDir()
+	anchorPath := filepath.Join(t.TempDir(), "audit.anchor")
+	key := bytes.Repeat([]byte{3}, 32)
+	e, err := Open(Options{Dir: dir, AuditKey: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.db.Close()
+	e.SetAuditAnchor(anchorPath)
+
+	if err := e.Audit(AuditEntry{Actor: "user:admin", Action: "a", Result: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	first, err := e.AnchorAudit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Audit(AuditEntry{Actor: "user:admin", Action: "b", Result: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	second, err := e.AnchorAudit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 模拟「第二行落盘了、指针没写成」：把指针退回第一条。
+	ptr, _ := json.Marshal(anchorPtr{N: first.N, Mac: first.Mac})
+	if _, err := e.db.Put(anchorPtrKey, ptr); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := e.VerifyAnchor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.OK || rep.Pending != 1 {
+		t.Fatalf("pointer behind file must still verify, pending=1: %+v", rep)
+	}
+
+	// 反过来：真的删掉最后一行锚定，必须被抓到。
+	raw, err := os.ReadFile(anchorPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := bytes.Split(bytes.TrimSpace(raw), []byte("\n"))
+	if len(lines) != 2 {
+		t.Fatalf("want 2 anchor lines, got %d", len(lines))
+	}
+	if err := os.WriteFile(anchorPath, append(lines[0], '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ptr2, _ := json.Marshal(anchorPtr{N: second.N, Mac: second.Mac})
+	if _, err := e.db.Put(anchorPtrKey, ptr2); err != nil {
+		t.Fatal(err)
+	}
+	rep, err = e.VerifyAnchor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.OK || !strings.Contains(rep.Reason, "被删") {
+		t.Fatalf("deleted tail anchor must fail: %+v", rep)
+	}
+}
+
+// TSA 孤儿 token：token 先写、锚定行没写成。以前会被判成「尾部锚定行被删」。
+func TestTSAOrphanTokenIsNotDeletion(t *testing.T) {
+	f := newFakeTSA(t)
+	srv := f.serve(t)
+	defer srv.Close()
+
+	dir := t.TempDir()
+	anchorPath := filepath.Join(t.TempDir(), "audit.anchor")
+	e, err := Open(Options{Dir: dir, AuditKey: []byte("0123456789abcdef0123456789abcdef")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.db.Close()
+	e.SetAuditAnchor(anchorPath)
+	e.SetAuditTSA(srv.URL, nil, 5*time.Second)
+	if err := e.Audit(AuditEntry{Actor: "user:admin", Action: "a", Result: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.AnchorAudit(); err != nil {
+		t.Fatal(err)
+	}
+	// 追加一条没人引用的 token（模拟 requestTSA 成功、锚定行写失败）。
+	orphan, _ := json.Marshal(tsLine{Ts: 1, GenTime: 1, Hash: "0011223344556677", Token: "AAAA"})
+	fh, err := os.OpenFile(tsaPathFor(anchorPath), os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fh.Write(append(orphan, '\n')); err != nil {
+		t.Fatal(err)
+	}
+	if err := fh.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := e.VerifyAnchor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.OK {
+		t.Fatalf("orphan token must not fail verification: %+v", rep)
+	}
+	if rep.TSA.Orphans != 1 {
+		t.Fatalf("want 1 orphan, got %+v", rep.TSA)
 	}
 }

@@ -2,25 +2,9 @@ package sqlcore
 
 import "strings"
 
-// IsWriteSQL 判断一条语句是否会写数据。
-//
-// 只做首词判定：这是给「接入层」用的快速阀门（只读账户 / 只读连接），
-// 真正的权限判定在引擎的策略层。它只负责挡掉明显是写的语句，
-// 挡不住的（比如带 CTE 的 INSERT）由策略层兜底——两层都在，不做单点防御。
-func IsWriteSQL(sql string) bool {
-	f := strings.ToUpper(strings.TrimSpace(sql))
-	// 只列会改数据的动词；事务控制（BEGIN/COMMIT）不算写——
-	// 只读账户完全可以开事务跑 SELECT，用 IsTxControl 单独判定。
-	for _, kw := range []string{
-		"INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "TRUNCATE",
-		"GRANT", "REVOKE",
-	} {
-		if strings.HasPrefix(f, kw) {
-			return true
-		}
-	}
-	return false
-}
+// 说明：这里曾经有一个 IsWriteSQL（按首词判断是否写），它诱发了「只读账户可写」的洞——
+// 首词匹配挡不住 INSERT ... WITH、也挡不住注释前缀。权限判定必须走 Analyze 的 Kind，
+// 所以这个阀门已经删除，不留「看起来能用」的第二个入口。
 
 // IsTxControl 判断是否事务控制语句。接入层用它决定「这条语句要不要占会话锁」。
 func IsTxControl(sql string) bool {

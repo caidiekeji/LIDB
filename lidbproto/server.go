@@ -1,6 +1,7 @@
 package lidbproto
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/caidiekeji/LIDB/internal/authgate"
 	"github.com/caidiekeji/LIDB/internal/sqlcore"
 )
 
@@ -33,11 +35,34 @@ type Server struct {
 	MaxInflight int
 	// Compress 允许压缩（仍需客户端在 HELLO 里声明支持）。
 	Compress bool
+	// AuthGate 是认证尝试闸门；nil 时用进程默认参数（按来源 IP + 全局）。
+	// 口令哈希单次约 0.5 s CPU，AUTH 是匿名可达的，不设闸门就是一个放大器。
+	AuthGate *authgate.Gate
+	gateOnce sync.Once
 }
 
 // CredsFunc 返回 (salt, iter, SaltedPassword, scope, ok)。
 // ok=false 时也必须返回可用的假材料，让服务端照常跑完证明再失败。
 type CredsFunc func(user string) (salt string, iter int, saltedPW []byte, scope string, ok bool)
+
+// remoteIP 返回对端 IP（不带端口），作为认证闸门的计数维度。
+func (c *serverConn) remoteIP() string {
+	host := c.nc.RemoteAddr().String()
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		return h
+	}
+	return host
+}
+
+// authGate 返回认证闸门（未注入时惰性创建默认参数版本）。
+func (s *Server) authGate() *authgate.Gate {
+	s.gateOnce.Do(func() {
+		if s.AuthGate == nil {
+			s.AuthGate = authgate.Default()
+		}
+	})
+	return s.AuthGate
+}
 
 func (s *Server) logf(format string, args ...any) {
 	if s.Logf != nil {
@@ -84,6 +109,25 @@ func (s *Server) Serve(ln net.Listener) error {
 type reqState struct {
 	op        byte
 	cancelled atomic.Bool
+	// cancel 由执行该请求的 goroutine 注册：CANCEL_STREAM 直接打断正在跑的读查询，
+	// 而不是等它跑完才回一个「已取消」。
+	cmu    sync.Mutex
+	cancel context.CancelFunc
+}
+
+func (r *reqState) setCancel(fn context.CancelFunc) {
+	r.cmu.Lock()
+	r.cancel = fn
+	r.cmu.Unlock()
+}
+
+func (r *reqState) doCancel() {
+	r.cmu.Lock()
+	fn := r.cancel
+	r.cmu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 type preparedStmt struct {
@@ -91,6 +135,14 @@ type preparedStmt struct {
 	cols   []colDesc
 	params int
 }
+
+// maxCursorsPerConn 是单连接同时打开的游标上限。游标持有整份 Result（含全部行），
+// 不设上限时一条 SQL 就能用 CREATE_CURSOR 把服务端内存按住不放到断连。
+const maxCursorsPerConn = 64
+
+// maxStatementsPerConn 是单连接同时存在的预备语句上限（每条只存 SQL 与列描述，成本小，
+// 但同样是客户端可控的常驻内存，必须有上界）。
+const maxStatementsPerConn = 256
 
 type cursor struct {
 	res   *sqlcore.Result
@@ -310,6 +362,14 @@ func (c *serverConn) handleAuth(f frame) {
 		return
 	}
 	c.pendingDB = db
+	// 闸门在算任何哈希之前：ScramCredentials 对存在的用户名要跑 60 万轮 PBKDF2，
+	// 不放行就不该花这笔 CPU。
+	if ok, wait := c.srv.authGate().Allow(c.remoteIP()); !ok {
+		c.sendErrorFinal(f.stream, CodeLimit, "53300",
+			fmt.Sprintf("too many authentication attempts from this address, retry in %ds", wait), "", 'I')
+		c.close()
+		return
+	}
 
 	var salt string
 	var iter int
@@ -401,13 +461,24 @@ func (c *serverConn) txStatus() byte {
 // 否则两个 stream 的写会在事务缓冲里交错。事务外的语句各用一份新 Session，
 // 因此 SELECT 之间是真并行——这是 HTTP 接口与 PG 单连接都做不到的。
 func (c *serverConn) run(sql string, params []sqlcore.Value) (*sqlcore.Result, error) {
+	return c.runCtx(nil, sql, params)
+}
+
+// runCtx 同 run，但把 ctx 交给执行器：读路径的扫描循环会因此可被取消。
+func (c *serverConn) runCtx(ctx context.Context, sql string, params []sqlcore.Value) (*sqlcore.Result, error) {
+	exec := func(sess *sqlcore.Session) (*sqlcore.Result, error) {
+		if ctx == nil {
+			return sess.Exec(sql, params)
+		}
+		return sess.ExecContext(ctx, sql, params)
+	}
 	c.smu.Lock()
 	if c.sess != nil && (c.sess.InTx() || sqlcore.IsTxControl(sql)) {
 		c.txMu.Lock()
 		sess := c.sess
 		c.smu.Unlock()
 		defer c.txMu.Unlock()
-		return sess.Exec(sql, params)
+		return exec(sess)
 	}
 	db := ""
 	if c.sess != nil {
@@ -417,7 +488,57 @@ func (c *serverConn) run(sql string, params []sqlcore.Value) (*sqlcore.Result, e
 
 	sess := c.srv.DB.Session()
 	sess.SetDB(db)
-	return sess.Exec(sql, params)
+	return exec(sess)
+}
+
+// execWithCancel 执行一条语句，并把「可取消 / 超时」的语义按语句种类区分：
+//
+//   - 读（select/other）：注册取消钩子，CANCEL_STREAM 立即打断，timeout 到点返回 57014，
+//     连接保持可用（扫描循环在读侧轮询 ctx，不会留下任何副作用）；
+//   - 写（insert/update/delete/ddl/write）：不注册取消，也不接受超时。写到一半停下会留下
+//     半截修改，那比「超时没生效」严重得多；而静默忽略 timeout 会让人以为写被限时了，
+//     所以带 timeout 的写语句直接报 0A000，由客户端决定去掉 timeout 还是包 BEGIN/COMMIT。
+func (c *serverConn) execWithCancel(stream uint16, rs *reqState, sql string, params []sqlcore.Value, info sqlcore.StmtInfo, timeout time.Duration) (*sqlcore.Result, bool) {
+	readOnly := info.Kind == "select" || info.Kind == "other"
+	if !readOnly {
+		if timeout > 0 {
+			c.sendErrorFinal(stream, CodeUnsupport, "0A000",
+				"timeout_ms is not supported for write statements: execution is not interruptible, so a timeout could report failure after part of the write landed; drop timeout_ms (or wrap the batch in BEGIN/COMMIT)", "", c.txStatus())
+			return nil, false
+		}
+		res, err := c.run(sql, params)
+		if err != nil {
+			c.sendSQLError(stream, err)
+			return nil, false
+		}
+		return res, true
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	rs.setCancel(cancel)
+	defer func() {
+		rs.setCancel(nil)
+		cancel()
+	}()
+	if timeout > 0 {
+		var tc context.CancelFunc
+		ctx, tc = context.WithTimeout(ctx, timeout)
+		defer tc()
+	}
+	res, err := c.runCtx(ctx, sql, params)
+	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			msg := "cancelled"
+			state := "57014"
+			if errors.Is(cerr, context.DeadlineExceeded) {
+				msg = "query timeout exceeded"
+			}
+			c.sendErrorFinal(stream, CodeCancelled, state, msg, "", c.txStatus())
+			return nil, false
+		}
+		c.sendSQLError(stream, err)
+		return nil, false
+	}
+	return res, true
 }
 
 func (c *serverConn) handleQuery(f frame, rs *reqState) {
@@ -435,7 +556,7 @@ func (c *serverConn) handleQuery(f frame, rs *reqState) {
 		params = append(params, v)
 	}
 	page := int(d.u32())
-	_ = d.u32() // timeout_ms：v1 只接受不解释，见 PROTOCOL.md §7.1
+	timeoutMS := int(d.u32())
 	if flags&ReqFlagPage == 0 {
 		page = 0 // 没声明 PAGE 就不能悄悄开游标
 	}
@@ -443,16 +564,12 @@ func (c *serverConn) handleQuery(f frame, rs *reqState) {
 		c.sendErrorFinal(f.stream, CodeProtocol, "08P01", d.err.Error(), "", c.txStatus())
 		return
 	}
-	if !c.checkScopeAt(f.stream, sql) {
+	info, ok := c.checkScopeAt(f.stream, sql)
+	if !ok {
 		return
 	}
-	res, err := c.run(sql, params)
-	if err != nil {
-		c.sendSQLError(f.stream, err)
-		return
-	}
-	if rs.cancelled.Load() {
-		c.sendErrorFinal(f.stream, CodeCancelled, "57014", "cancelled", "", c.txStatus())
+	res, ok := c.execWithCancel(f.stream, rs, sql, params, info, time.Duration(timeoutMS)*time.Millisecond)
+	if !ok {
 		return
 	}
 	c.sendResult(f.stream, res, page)
@@ -486,6 +603,13 @@ func (c *serverConn) handlePrepare(f frame) {
 	}
 
 	c.cmu.Lock()
+	if len(c.stmts) >= maxStatementsPerConn {
+		c.cmu.Unlock()
+		c.sendErrorFinal(f.stream, CodeLimit, "54000",
+			fmt.Sprintf("too many prepared statements on this connection (limit %d): deallocate some first", maxStatementsPerConn),
+			"", c.txStatus())
+		return
+	}
 	id := c.nextStmt
 	c.nextStmt++
 	c.stmts[id] = &preparedStmt{sql: sql, cols: cols}
@@ -516,7 +640,7 @@ func (c *serverConn) handleExecute(f frame, rs *reqState) {
 		params = append(params, v)
 	}
 	page := int(d.u32())
-	_ = d.u32()
+	timeoutMS := int(d.u32())
 	if flags&ReqFlagPage == 0 {
 		page = 0
 	}
@@ -532,16 +656,12 @@ func (c *serverConn) handleExecute(f frame, rs *reqState) {
 			"it may have been deallocated, or belonged to another connection", c.txStatus())
 		return
 	}
-	if !c.checkScopeAt(f.stream, st.sql) {
+	info, ok := c.checkScopeAt(f.stream, st.sql)
+	if !ok {
 		return
 	}
-	res, err := c.run(st.sql, params)
-	if err != nil {
-		c.sendSQLError(f.stream, err)
-		return
-	}
-	if rs.cancelled.Load() {
-		c.sendErrorFinal(f.stream, CodeCancelled, "57014", "cancelled", "", c.txStatus())
+	res, ok := c.execWithCancel(f.stream, rs, st.sql, params, info, time.Duration(timeoutMS)*time.Millisecond)
+	if !ok {
 		return
 	}
 	c.sendResult(f.stream, res, page)
@@ -586,7 +706,7 @@ func (c *serverConn) handleBatch(f frame, rs *reqState) {
 		c.sendErrorFinal(f.stream, CodeProtocol, "08P01", d.err.Error(), "", c.txStatus())
 		return
 	}
-	if !c.checkScopeAt(f.stream, sql) {
+	if _, ok := c.checkScopeAt(f.stream, sql); !ok {
 		return
 	}
 	if len(sets) > MaxBatchRows {
@@ -703,7 +823,11 @@ func (c *serverConn) handleFetch(f frame) {
 		maxRows = total - cur.pos
 	}
 	to := cur.pos + maxRows
-	out, err := c.appendRows(nil, f.stream, cur.res, cur.types, cur.pos, to)
+	// FETCH 也要带 ROWS_HEADER：客户端每次 FETCH 是一条新的 stream，若只在查询首帧带列信息，
+	// 后续批次就只能按「零列」解码——行数对、值全是 null。这个头重复一次成本可以忽略。
+	out := []outFrame{{opcode: OpRowsHeader, stream: f.stream, body: encodeRowsHeader(id, cur.cols, uint64(total))}}
+	var err error
+	out, err = c.appendRows(out, f.stream, cur.res, cur.types, cur.pos, to)
 	if err != nil {
 		c.srv.logf("lidbp: write row batch: %v", err)
 		c.close()
@@ -777,6 +901,8 @@ func (c *serverConn) handleCancel(f frame) {
 		return
 	}
 	rs.cancelled.Store(true)
+	// 只对读路径生效：写语句中途停下会留下半截修改，所以写路径根本不注册 ctx 取消。
+	rs.doCancel()
 	_ = c.fr.write(OpDone, 0, 0, encodeDone("CANCEL", 0, false, c.txStatus()))
 }
 
@@ -800,8 +926,15 @@ func (c *serverConn) sendResult(stream uint16, res *sqlcore.Result, page int) {
 	total := len(res.Rows)
 
 	if page > 0 && total > page {
-		cur := &cursor{res: res, types: types, cols: cols, pos: page}
 		c.cmu.Lock()
+		if len(c.cursors) >= maxCursorsPerConn {
+			c.cmu.Unlock()
+			c.sendErrorFinal(stream, CodeLimit, "54000",
+				fmt.Sprintf("too many open cursors on this connection (limit %d): close some with CLOSE_CURSOR", maxCursorsPerConn),
+				"", c.txStatus())
+			return
+		}
+		cur := &cursor{res: res, types: types, cols: cols, pos: page}
 		id := c.nextCur
 		c.nextCur++
 		c.cursors[id] = cur
@@ -864,15 +997,6 @@ func (c *serverConn) appendRows(out []outFrame, stream uint16, res *sqlcore.Resu
 	return out, nil
 }
 
-// sendBatchRange 用于 FETCH：单独一帧组（只有数据帧）。
-func (c *serverConn) sendBatchRange(stream uint16, res *sqlcore.Result, types []byte, from, to int) error {
-	out, err := c.appendRows(nil, stream, res, types, from, to)
-	if err != nil {
-		return err
-	}
-	return c.fr.writeAll(out)
-}
-
 // ---------- 错误发送 ----------
 
 func (c *serverConn) sendError(stream uint16, code uint32, state, msg, detail string, tx byte) {
@@ -901,12 +1025,31 @@ func (c *serverConn) sendErrorFinal(stream uint16, code uint32, state, msg, deta
 }
 
 // checkScopeAt 是 checkScope 的带流版本（错误要回给发起的那条 stream）。
-func (c *serverConn) checkScopeAt(stream uint16, sql string) bool {
-	if c.scope == "read" && sqlcore.IsWriteSQL(sql) {
-		c.sendErrorFinal(stream, CodePermission, "42501", "permission denied: read-only account", sql, c.txStatus())
-		return false
+//
+// 判定必须按语法树（sqlcore.Analyze）而不是首词：`/*x*/ DELETE ...`、`WITH x AS (...)
+// DELETE ...` 的首词都不是 DELETE，首词匹配等于给只读账户留了写入口。解析失败一律拒绝。
+func (c *serverConn) checkScopeAt(stream uint16, sql string) (sqlcore.StmtInfo, bool) {
+	info, err := sqlcore.Analyze(sql)
+	if err != nil {
+		c.sendErrorFinal(stream, CodeSQL, "42601", "cannot parse statement: "+err.Error(), "", c.txStatus())
+		return info, false
 	}
-	return true
+	if c.scope == "admin" {
+		return info, true
+	}
+	if info.NeedsDDL {
+		c.sendErrorFinal(stream, CodePermission, "42501",
+			"permission denied: DDL requires an admin account", sql, c.txStatus())
+		return info, false
+	}
+	// read 账户只允许读：select / explain / describe / 事务控制 / SET 都归在 select 与 other。
+	// ANALYZE 与 DML 归类在 insert/update/delete/write，一律拒绝。
+	if c.scope == "read" && info.Kind != "select" && info.Kind != "other" {
+		c.sendErrorFinal(stream, CodePermission, "42501",
+			"permission denied: read-only account cannot run "+info.Kind, sql, c.txStatus())
+		return info, false
+	}
+	return info, true
 }
 
 func (c *serverConn) sendSQLError(stream uint16, err error) {

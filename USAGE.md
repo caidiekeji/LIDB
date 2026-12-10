@@ -259,7 +259,39 @@ lidbctl key add -name cs-ro -scope read -tables orders \
 | **列级权限** | `key add -deny-col "orders.card_no,orders.phone"` | 语句里出现被禁列即 403（含 WHERE / ORDER BY / 写入列）。`SELECT *` 不报错，但结果里没有该列（值是 null）——显式引用才会被拒 |
 | **向量集合隔离** | 与 `-tables` 共用同一份白名单 | 集合名和表名同一命名空间：`-tables orders,vectors` 才能碰 `vectors` 集合；集合列表也只列出白名单内的 |
 | **抗篡改审计** | `-audit-key-file audit.bin` + 可选 `-audit-mirror audit.log` | 每条审计带 `prev`/`mac`，形成 HMAC-SHA256 链；`GET /v2/audit/verify` 从头重算并指出第一处断裂。镜像文件是库外 append-only，库被清也在 |
+| **认证闸门** | 始终开启，无开关 | 按来源 IP 的令牌桶（60 次/分、突发 20）+ 全进程桶（120 次/分、突发 40），在**算哈希之前**扣额度：被挡时 HTTP 返 429 `too_many_attempts` + `Retry-After`，协议层返 `53300` 并断开。理由：一次 PBKDF2 60 万轮约 0.5 s CPU，不设闸门时换用户名就能单连接烧满 CPU；这和「数据面限流」是两套东西，后者仍需 `-rate-limit` |
 | **内置限流** | `-rate-limit 1200 -rate-burst 2400` | 令牌桶，per-key（按 Key 指纹，换 IP 不刷新）+ 全局，超限 429 带 `Retry-After`。默认**关闭**，因为打开会改变既有部署的时延曲线 |
+
+### 迁移到严格启动（`-require-hardening`）
+
+默认值仍是「只告警」，因为存量部署的密钥大概率就躺在数据目录里，一升级就起不来不是好的默认。
+生产建议显式打开：`-require-hardening` 或 `LIDB_REQUIRE_HARDENING=1`。打开后有六项硬条件，
+任一不满足就 `exit 1`，并在日志里列出全部不满足项（不是遇到第一个就停，省得来回试）：
+
+| 阻断项 | 为什么是它 |
+|---|---|
+| fsync 开着（没设 `LIDB_FSYNC=0`） | 关掉之后「写成功」只代表进了页缓存，断电就丢，承诺没兑现 |
+| 配了 `-enc-key-file` 且**不在数据目录内** | 密钥与数据同目录，拿到目录即拿到钥，静态加密等于没做 |
+| 配了 `-audit-key-file` 且不在数据目录内 | 否则审计链可被重算 |
+| 配了 `-audit-anchor` 且不在数据目录内 | 否则删库与删锚定能一次完成 |
+| 配了 `-tls-cert/-tls-key` | 否则 Key 与数据在链路上明文 |
+| 上述三个密钥/锚定文件**权限不宽于 0600** | 放在 `/etc` 下但 `chmod 644`，同机任何账户都能读走，等于形式达标 |
+
+`-audit-mirror`、`-witness`、`-repl-token` **故意不在**阻断清单里：它们分别是异地取证、
+第三方仲裁、多机复制能力，缺了不影响「这台机器上的数据是否可信」，列进去只会让单机部署
+永远开不了严格模式（它们仍会出现在启动告警里）。
+
+迁移按这五步做，全程不需要重建库：
+
+1. `lidbctl audit anchor`（或等一轮 `-audit-anchor-interval`）把锚定写出来，确认锚定文件已存在。
+2. 停服务，把 `enc.key` / `audit.key` / 锚定文件移到数据目录外（如 `/etc/lidb/`），`chmod 600`，属主改成运行 `lidb` 的账户。
+3. 准备证书：`-tls-cert` / `-tls-key`；内网自签也行，但要确认客户端信任链。
+4. 用新路径 + `-require-hardening` 启动。**同一把密钥换个路径不影响已加密的数据**（文件头记的是 keyID，不是路径）。
+5. 抽查：读一条迁移前的记录、`GET /v2/audit/verify`、`GET /v2/audit/anchor`，都通过再撤掉旧启动参数。
+
+演练过的结果（临时目录、自签证书、真实二进制）：存量风格（密钥在数据目录内、644、无 TLS）不带 flag
+能起来并写入数据；同一套参数加 `-require-hardening` 直接 `exit 1` 并列出 6 项；把密钥移到目录外
+改成 `0600` + 配上 TLS 后正常监听、迁移前写入的那行数据读回一致；仅把权限改回 `644` 又会被拒。
 
 ### 0.18.0 起：策略 v2、危险操作守卫、在线轮换、审计锚定
 
@@ -506,6 +538,7 @@ lidbctl audit -limit 50             # 看它在你发现之前干了什么
 | `-rate-limit` | `0` | 单 Key 每秒请求数（0=关闭）。生产建议打开 |
 | `-rate-burst` | `0` | 单 Key 突发容量；0 表示取 `2 × rate-limit` |
 | `-rate-limit-global` | `0` | 全进程每秒上限；0 表示取 `20 × rate-limit` |
+| `-require-hardening` | `false` | 严格启动：fsync、静态加密、审计密钥、审计锚定、TLS 任一缺失，或密钥/锚定文件落在数据目录内，就**拒绝启动**（`LIDB_REQUIRE_HARDENING=1` 等价）。生产建议开，开发机别开 |
 | `-version` | — | 打印版本与平台后退出 |
 
 **端口固定 9712**：管理台、JSON API、SQL 通道都走它。1024 以上的端口不需要 root。
@@ -513,12 +546,12 @@ lidbctl audit -limit 50             # 看它在你发现之前干了什么
 
 环境变量同名可用：`ADDR`、`LIDB_DIR`、`LIDB_WEB`、`LIDB_SHARDS`、`LIDB_NODE`、`LIDB_PEERS`、
 `LIDB_CLUSTER_TOKEN`、`LIDB_SQL`、`LIDB_TLS_CERT`、`LIDB_TLS_KEY`、`LIDB_METRICS_PUBLIC`、
-`LIDB_FSYNC=1`（每次提交都 fsync）、`LIDB_ENC_KEY_FILE`、`LIDB_AUDIT_KEY_FILE`、`LIDB_AUDIT_MIRROR`、
+`LIDB_FSYNC=0`（关闭默认的每提交 fsync）、`LIDB_ENC_KEY_FILE`、`LIDB_AUDIT_KEY_FILE`、`LIDB_AUDIT_MIRROR`、
 `LIDB_RATE_LIMIT`、`LIDB_RATE_BURST`、`LIDB_RATE_LIMIT_GLOBAL`、
 `LIDB_AUDIT_ANCHOR`、`LIDB_ENC_KEY_OLD`、`LIDB_GUARD`、`LIDB_GUARD_ALLOW`（`-audit-anchor-interval` 没有环境变量，用命令行给）。
 
-`LIDB_FSYNC=1` 是唯一需要认真考虑的开关：默认是组提交的异步 fsync（掉电可能丢最后几十毫秒），
-打开后每次提交都落盘，写入吞吐会明显下降。**钱相关的数据打开它。**
+`LIDB_FSYNC` 默认开启（每次提交都 fsync）。把它设成 `0` 会变成组提交的异步 fsync：
+掉电可能丢最后几十毫秒的已确认写入，写入吞吐略升。只有在可重放的导入/压测场景才该关。
 
 ---
 

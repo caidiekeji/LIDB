@@ -40,6 +40,24 @@ type Stats struct {
 	EarliestTs uint64
 	// TxPending 是还没补完的跨分片事务数（分片层填充，单库恒为 0）。
 	TxPending int64
+	// 快照的停写开销：导出快照期间持 writeMu 的时长（会挡住所有提交）。
+	// 不暴露它，备份慢下来的唯一表现就是「业务偶发卡顿」，没人能定位到备份。
+	SnapCount      uint64
+	SnapStallMs    int64 // 累计停写毫秒
+	SnapStallMaxMs int64 // 单次最长停写毫秒
+}
+
+// noteSnapshotStall 记录一次快照导出的停写时长。
+func (d *DB) noteSnapshotStall(dur time.Duration) {
+	ms := dur.Milliseconds()
+	d.snapCount.Add(1)
+	d.snapStallMs.Add(ms)
+	for {
+		old := d.snapStallMax.Load()
+		if ms <= old || d.snapStallMax.CompareAndSwap(old, ms) {
+			return
+		}
+	}
 }
 
 // Stats 返回当前引擎统计。
@@ -48,7 +66,9 @@ func (d *DB) Stats() Stats {
 	defer d.mu.RUnlock()
 	st := Stats{MemBytes: d.mem.size(), Immutable: d.imm != nil, LastTs: d.man.LastTs,
 		FlushFails: d.flushFails, RetainWAL: len(d.retainWAL), EarliestTs: d.man.EarliestTs,
-		SyncFails: d.syncFails}
+		SyncFails: d.syncFails,
+		SnapCount: d.snapCount.Load(), SnapStallMs: d.snapStallMs.Load(),
+		SnapStallMaxMs: d.snapStallMax.Load()}
 	if d.bgErr != nil {
 		st.BgErr = d.bgErr.Error()
 	}

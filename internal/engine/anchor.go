@@ -29,8 +29,21 @@ import (
 	"time"
 )
 
+// anchorPtrKey 存「锚定文件写到第几条、最后一行 mac」。
+// 文件里的行只靠自己串不成链尾证据：删掉最后 N 行，剩下的行仍然首尾自洽。
+// 把 (N, mac) 另存一份在库里，删除尾部锚定行就必须同时改库里的指针，
+// 而库里这个键又会被下一次 verify 与文件比对——两处都改才不报警，成本更高。
+const anchorPtrKey = "#auditmeta|anchor"
+
+type anchorPtr struct {
+	N   int    `json:"n"`
+	Mac string `json:"mac"`
+}
+
 // AnchorRecord 是一条锚定。
 type AnchorRecord struct {
+	// N 是锚定序号（从 1 递增）。0 表示 0.19 之前写下的旧行，只跳过序号校验。
+	N       int    `json:"n,omitempty"`
 	Checked int    `json:"checked"` // 该时刻链上的记录条数
 	Tail    string `json:"tail"`    // 链尾 MAC
 	Ts      uint64 `json:"ts"`      // Unix 秒
@@ -210,6 +223,7 @@ func (e *Engine) AnchorAudit() (AnchorRecord, error) {
 		e.anchor.last, e.anchor.lastN, e.anchor.loaded = last, n, true
 	}
 	rec.Prev = e.anchor.last
+	rec.N = e.anchor.lastN + 1
 	e.auditMu.Lock()
 	tsaURL := e.tsaURL
 	e.auditMu.Unlock()
@@ -238,7 +252,12 @@ func (e *Engine) AnchorAudit() (AnchorRecord, error) {
 	if err := f.Sync(); err != nil {
 		return rec, err
 	}
-	e.anchor.last, e.anchor.lastN = rec.Mac, rec.Checked
+	// 锚定文件已落盘，再把指针写进库：顺序反过来会出现「库里说有第 N 条、文件里没有」。
+	ptr, _ := json.Marshal(anchorPtr{N: rec.N, Mac: rec.Mac})
+	if _, err := e.db.Put(anchorPtrKey, ptr); err != nil {
+		return rec, fmt.Errorf("audit anchor: record written but pointer update failed: %w", err)
+	}
+	e.anchor.last, e.anchor.lastN = rec.Mac, rec.N
 	return rec, nil
 }
 
@@ -279,14 +298,18 @@ type AuditAnchorReport struct {
 	NowTail    string `json:"now_tail"`           // 当前链在同等条数处的链尾
 	BadLine    int    `json:"bad_line,omitempty"` // 锚定文件里第一条自校验失败的行号（1 起）
 	// Unverifiable 是用当前密钥算不出 mac 的锚定行数：不算「被改」，但也无法确认。
-	Unverifiable int    `json:"unverifiable"`
-	Reason       string `json:"reason,omitempty"`
+	Unverifiable int `json:"unverifiable"`
+	// Pending 是「文件里已有、库里指针还没跟上」的锚定条数：崩溃窗口的正常产物，不是篡改。
+	Pending int    `json:"pending_anchors,omitempty"`
+	Reason  string `json:"reason,omitempty"`
 	// TSA 是第三方时间戳的校验情况：Checked 为通过条数，Missing 为「锚定说有时间戳、
 	// 但 .tsa 里找不到或验不过」的条数（>0 即 ok=false）。
 	TSA struct {
-		Enabled    bool   `json:"enabled"`
-		Checked    int    `json:"checked"`
-		Missing    int    `json:"missing"`
+		Enabled bool `json:"enabled"`
+		Checked int  `json:"checked"`
+		Missing int  `json:"missing"`
+		// Orphans 是 .tsa 里没被任何锚定行引用的 token 数（token 先写、锚定行没写成），不是篡改证据。
+		Orphans    int    `json:"orphans"`
 		ChainFails int    `json:"chain_fails"`
 		ChainError string `json:"chain_error,omitempty"`
 		ChainOK    bool   `json:"chain_ok"`
@@ -311,7 +334,22 @@ func (e *Engine) VerifyAnchor() (AuditAnchorReport, error) {
 		return rep, err
 	}
 	rep.Anchors = len(recs)
+
+	// 库里的指针（(N, mac)）是「最后一条已提交的锚定」。它比文件落后是正常的：
+	// 先追加文件、再写指针，中间崩溃就会出现「文件多一行、指针没动」。反过来
+	// （文件比指针少、或指针位置那一行的 mac 变了）才是删行/替换。
+	var ptr anchorPtr
+	ptrOK := false
+	if raw, err := e.db.Get(anchorPtrKey); err == nil && len(raw) > 0 {
+		if json.Unmarshal(raw, &ptr) == nil && ptr.N > 0 && ptr.Mac != "" {
+			ptrOK = true
+		}
+	}
 	if len(recs) == 0 {
+		if ptrOK {
+			rep.Reason = fmt.Sprintf("锚定文件是空的，但库里记录已写到第 %d 条：锚定文件被清空或整体替换了", ptr.N)
+			return rep, nil
+		}
 		return rep, fmt.Errorf("%w: no anchor records yet", ErrInvalid)
 	}
 
@@ -321,6 +359,11 @@ func (e *Engine) VerifyAnchor() (AuditAnchorReport, error) {
 		if i > 0 && r.Prev != prevMac {
 			rep.BadLine = i + 1
 			rep.Reason = fmt.Sprintf("锚定文件第 %d 行的 prev 与上一行 mac 不匹配：锚定被改动或被删行", i+1)
+			return rep, nil
+		}
+		if i > 0 && r.N != 0 && recs[i-1].N != 0 && r.N != recs[i-1].N+1 {
+			rep.BadLine = i + 1
+			rep.Reason = fmt.Sprintf("锚定文件第 %d 行的序号是 %d，上一行是 %d：中间有锚定行被删", i+1, r.N, recs[i-1].N)
 			return rep, nil
 		}
 		ok, verifiable := anchorMacOK(e.auditKey, r)
@@ -338,6 +381,35 @@ func (e *Engine) VerifyAnchor() (AuditAnchorReport, error) {
 	if rep.Unverifiable > 0 {
 		rep.Reason = fmt.Sprintf("有 %d 条锚定用当前密钥算不出 mac（不是被改，也无法确认）：换回当时配置的 -audit-key-file 再校验", rep.Unverifiable)
 		return rep, nil
+	}
+
+	// 1b) 尾部锚定行被整段删掉时，文件自己仍然自洽（首尾都对），只能和库里的指针比：
+	// 指针指向的那一条必须还在、且 mac 一致；文件比指针多出来的行是「指针没写成」的残留，不算删。
+	if ptrOK {
+		found := -1
+		maxN := 0
+		for i, r := range recs {
+			if r.N == ptr.N {
+				found = i
+			}
+			if r.N > maxN {
+				maxN = r.N
+			}
+		}
+		switch {
+		case found >= 0 && recs[found].Mac != ptr.Mac:
+			rep.Reason = fmt.Sprintf("锚定文件第 %d 条的 mac 与库里指针不一致：这一条锚定被替换了", ptr.N)
+			return rep, nil
+		case maxN < ptr.N:
+			rep.Reason = fmt.Sprintf("锚定文件最大序号是 %d，库里记录已写到第 %d 条：尾部的锚定行被删了", maxN, ptr.N)
+			return rep, nil
+		case found < 0:
+			rep.Reason = fmt.Sprintf("库里指针指向第 %d 条，锚定文件里找不到这一条（序号被改过）", ptr.N)
+			return rep, nil
+		}
+		if maxN > ptr.N {
+			rep.Pending = maxN - ptr.N
+		}
 	}
 
 	// 2) 第三方时间戳：每条带 tsa_hash 的锚定都要能在 .tsa 里找到对应 token，
@@ -402,6 +474,25 @@ func (e *Engine) verifyAnchorsTSA(recs []AnchorRecord, tsPath string, rep *Audit
 		byHash[ln.Hash] = ln
 	}
 	rep.TSA.Enabled = enabled
+	withTSA := 0
+	for _, r := range recs {
+		if r.TsaHash != "" {
+			withTSA++
+		}
+	}
+	// .tsa 是 append-only，顺序是「先写 token、再写锚定行」：多出来的 token 是那条锚定行
+	// 没写成（崩溃窗口）留下的孤儿，不是删行的证据——尾部删行由 1b 的指针比对负责。
+	referenced := make(map[string]bool, withTSA)
+	for _, r := range recs {
+		if r.TsaHash != "" {
+			referenced[r.TsaHash] = true
+		}
+	}
+	for _, ln := range tokens {
+		if !referenced[ln.Hash] {
+			rep.TSA.Orphans++
+		}
+	}
 	for _, r := range recs {
 		if r.TsaHash == "" {
 			// 旧锚定（启用前写下的）没有时间戳：不算失败，但也不计入 checked。

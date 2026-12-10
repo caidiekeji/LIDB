@@ -154,10 +154,19 @@ func collectTables(st Stmt, ctes map[string]bool, out map[string]bool, info *Stm
 			collectTables(p, ctes, out, info)
 		}
 	case *WithStmt:
-		for _, c := range x.CTEs {
-			collectTables(c.Sel, ctes, out, info)
-		}
+		// 主体先收集：Kind 由主体决定。CTE 里的 SELECT 如果先跑，会把
+		// `WITH x AS (SELECT 1) DELETE ...` 判成 select，只读账户就绕过去了。
 		collectTables(x.Body, ctes, out, info)
+		for _, c := range x.CTEs {
+			sub := StmtInfo{}
+			collectTables(c.Sel, ctes, out, &sub)
+			if sub.NeedsDDL {
+				info.NeedsDDL = true
+			}
+			if sub.AllTables {
+				info.AllTables = true
+			}
+		}
 	case *ExplainStmt:
 		if info.Kind == "" {
 			info.Kind = "select"

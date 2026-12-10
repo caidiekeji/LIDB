@@ -226,6 +226,21 @@ func cmpValues(a, b Value) (int, bool) {
 	if a.K == KNull || b.K == KNull {
 		return 0, true
 	}
+	// 一侧文本、另一侧数值：文本能解析成数值就按数值比，解析不了就 UNKNOWN。
+	// 这条规则必须与「表 / 表达式策略」共享：PolicyStore 的表达式规则走的也是这个函数，
+	// 如果这里退化成文本比较，把 amount 存成字符串 "5" 就能让 amount >= 1000 成立。
+	if a.K == KText && isNumericKind(b.K) {
+		if n, ok := numericText(a.S); ok {
+			return cmpValues(n, b)
+		}
+		return 0, true
+	}
+	if b.K == KText && isNumericKind(a.K) {
+		if n, ok := numericText(b.S); ok {
+			return cmpValues(a, n)
+		}
+		return 0, true
+	}
 	// 定点：与整数、其它定点之间按标度后整数精确比较，避免 float64 末位误差
 	if a.K == KDec || b.K == KDec {
 		ai, aok := decOf(a)
@@ -240,8 +255,8 @@ func cmpValues(a, b Value) (int, bool) {
 			return 0, false
 		}
 	}
-	// 数值之间按数值比；字符串与数字混比时按字符串比，与 PG 的隐式转换不同，
-	// 这里选择「不猜」，宁可让类型不匹配的比较结果为 UNKNOWN。
+	// 数值之间按数值比。类型不匹配（文本对数字、JSON 对数字）在上面已经返回 UNKNOWN，
+	// 不再落到文本比较——「不猜」比「给出一个看起来对的结果」安全。
 	if fa, oka := a.AsFloat(); oka && a.K != KText {
 		if fb, okb := b.AsFloat(); okb && b.K != KText {
 			switch {
@@ -262,14 +277,45 @@ func cmpValues(a, b Value) (int, bool) {
 		}
 		return 1, false
 	}
-	as, bs := a.Text(), b.Text()
-	switch {
-	case as < bs:
-		return -1, false
-	case as > bs:
-		return 1, false
+	// 两边要么都是字符串，要么其它可文本化类型（JSON 等）：按文本序比较。
+	if isTextualKind(a.K) && isTextualKind(b.K) {
+		as, bs := a.Text(), b.Text()
+		switch {
+		case as < bs:
+			return -1, false
+		case as > bs:
+			return 1, false
+		}
+		return 0, false
 	}
-	return 0, false
+	return 0, true
+}
+
+func isNumericKind(k ValKind) bool {
+	return k == KInt || k == KDec || k == KFloat
+}
+
+func isTextualKind(k ValKind) bool {
+	return k == KText || k == KJSON
+}
+
+// numericText 把「看起来像数字」的文本转成数值：先整数、再定点、最后浮点。
+// 解析不出来返回 ok=false，调用方据此返回 UNKNOWN，而不是退回字符串比较。
+func numericText(s string) (Value, bool) {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return Value{}, false
+	}
+	if i, err := strconv.ParseInt(t, 10, 64); err == nil {
+		return IntVal(i), true
+	}
+	if d, err := ParseDec(t); err == nil {
+		return Value{K: KDec, I: d.I}, true
+	}
+	if f, err := strconv.ParseFloat(t, 64); err == nil {
+		return FloatVal(f), true
+	}
+	return Value{}, false
 }
 
 // decOf 把整数/定点/十进制文本转成标度后的整数；浮点与其它类型返回 ok=false。

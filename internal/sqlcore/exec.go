@@ -1,6 +1,7 @@
 package sqlcore
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -137,6 +138,10 @@ type Session struct {
 	ctes map[string]*cteTable
 	// dbname 是会话当前库；空串等同 DefaultDB（表名不带前缀）。USE 与 HTTP 的 db 参数都落在这里。
 	dbname string
+	// stop 是当前语句的取消探针（ExecContext 设置，语句结束清空）。
+	// 只在读路径的循环里轮询：写路径一旦开始提交就不能原地中断，
+	// 否则会留下半截修改——要可中断的批量写，用 BEGIN/COMMIT 包起来。
+	stop func() error
 }
 
 // SetDB 设置会话当前库（控制台与连接池用来把「选中的库」带进会话）。
@@ -187,6 +192,32 @@ func (s *Session) Abort() {
 	if s.tx != nil {
 		s.tx.failed = true
 	}
+}
+
+// ExecContext 是 Exec 的可取消版本。ctx 结束后，读路径的扫描循环会返回 ctx.Err()
+// （context.Canceled / DeadlineExceeded），并且不再消费更多行。
+//
+// 边界说明：取消只在读路径（扫描、连接、过滤、表达式求值）生效；UPDATE/DELETE/INSERT
+// 的写循环不轮询取消——写到一半停下会留下部分提交，那比「取消没生效」更危险。
+// 写语句的扫描阶段（匹配行）仍然可以被取消，因为那时还没有任何写入。
+func (s *Session) ExecContext(ctx context.Context, sql string, args []Value) (*Result, error) {
+	if ctx == nil {
+		return s.Exec(sql, args)
+	}
+	s.stop = func() error { return ctx.Err() }
+	defer func() { s.stop = nil }()
+	return s.Exec(sql, args)
+}
+
+// stopErr 在读路径的循环里调用：返回非 nil 表示该语句已被取消。
+func (s *Session) stopErr() error {
+	if s.stop == nil {
+		return nil
+	}
+	if err := s.stop(); err != nil {
+		return err
+	}
+	return nil
 }
 
 // Exec 执行一条 SQL，参数按 $1..$n 或 ? 顺序绑定。
@@ -1257,6 +1288,9 @@ func (s *Session) snapStore() (interface {
 
 // scanPage 按当前读视图翻页：可重复读时读定格快照，否则读最新。
 func (s *Session) scanPage(table, after string, limit int) ([]Row, bool, error) {
+	if err := s.stopErr(); err != nil {
+		return nil, false, err
+	}
 	if s.readTs != 0 {
 		if ss, ok := s.snapStore(); ok {
 			return ss.ScanPageAt(table, after, limit, s.readTs)
@@ -1266,6 +1300,9 @@ func (s *Session) scanPage(table, after string, limit int) ([]Row, bool, error) 
 }
 
 func (s *Session) scanFieldPage(table, field string, val Value, after string, limit int) ([]Row, bool, error) {
+	if err := s.stopErr(); err != nil {
+		return nil, false, err
+	}
 	if s.readTs != 0 {
 		if ss, ok := s.snapStore(); ok {
 			return ss.ByFieldAt(table, field, val, after, limit, s.readTs)

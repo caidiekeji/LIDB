@@ -184,7 +184,7 @@ index 条目: keyLen|lastKey|ts|off|size   （lastKey 是块内最后一个内�
 
 | 关注点 | 手段 |
 |---|---|
-| 数据是否落盘 | 写入返回仅代表「已进 WAL」；`WaitIdle()` 或 `LIDB_FSYNC=1` 才是落盘保证 |
+| 数据是否落盘 | 默认每次提交 fsync（落盘保证）；`LIDB_FSYNC=0` 时写入返回仅代表「已进 WAL」，要确认落盘用 `WaitIdle()` |
 | 缓存效果 | `lidb_block_cache_hits_total` / `_misses` / `_bytes` |
 | 压实是否堆积 | `lidb_level_files{level}`、`lidb_compactions_total` |
 | 慢接口 | `lidb_route_latency_avg_microseconds{route}` / `_max_`（标签用路由模板，不含具体 id） |
