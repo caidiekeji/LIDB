@@ -23,11 +23,37 @@ SRC=${SRC:-$(cd "$(dirname "$0")/.." && pwd)}
 
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
 
-say "1/6 构建二进制（源码 $SRC）"
-mkdir -p "$PREFIX/bin"
-(cd "$SRC" && go build -trimpath -ldflags "-s -w" -o "$PREFIX/bin/lidb" ./cmd/lidb)
-(cd "$SRC" && go build -trimpath -ldflags "-s -w" -o "$PREFIX/bin/lidbctl" ./cmd/lidbctl)
-chmod 755 "$PREFIX/bin/"*
+# SKIP_BUILD=1：目标机没有 Go（或架构不同，要拷交叉编译好的二进制）时，
+# 跳过构建、直接用 $PREFIX/bin 里已有的 lidb / lidbctl。必须显式给，
+# 不能自动判断——重装时 $PREFIX/bin 里本来就是上一版二进制，自动跳过等于永远不更新。
+if [ "${SKIP_BUILD:-0}" = "1" ]; then
+  say "1/6 跳过构建（SKIP_BUILD=1），复用 $PREFIX/bin 里的二进制"
+  if [ ! -x "$PREFIX/bin/lidb" ] || [ ! -x "$PREFIX/bin/lidbctl" ]; then
+    echo "SKIP_BUILD=1 但 $PREFIX/bin 里没有可执行的 lidb / lidbctl" >&2
+    exit 1
+  fi
+  "$PREFIX/bin/lidb" -version 2>/dev/null || echo "（二进制不认识 -version，继续）"
+else
+  # sudo 会重置 PATH：调用者直接 `sudo bash deploy/install.sh` 时常常找不到 go，
+  # 报出来的是 "go: command not found" 这种看不出该干什么的错。这里先找一遍常见位置，
+  # 再给一句能落地的提示（没有 Go 就用 SKIP_BUILD=1 预置二进制）。
+  if ! command -v go >/dev/null 2>&1; then
+    for c in /usr/local/go/bin/go /usr/lib/go/bin/go /opt/go/bin/go /usr/local/bin/go; do
+      if [ -x "$c" ]; then PATH="$(dirname "$c"):$PATH"; export PATH; break; fi
+    done
+  fi
+  if ! command -v go >/dev/null 2>&1; then
+    echo "找不到 go：这台机器没有 Go 工具链。二选一——" >&2
+    echo "  · 装 Go 1.23+ 后重跑；或" >&2
+    echo "  · 预先把交叉编译好的 lidb / lidbctl 放到 $PREFIX/bin，再用 SKIP_BUILD=1 跑本脚本" >&2
+    exit 1
+  fi
+  say "1/6 构建二进制（源码 $SRC，$(go version | awk '{print $3}')）"
+  mkdir -p "$PREFIX/bin"
+  (cd "$SRC" && go build -trimpath -ldflags "-s -w" -o "$PREFIX/bin/lidb" ./cmd/lidb)
+  (cd "$SRC" && go build -trimpath -ldflags "-s -w" -o "$PREFIX/bin/lidbctl" ./cmd/lidbctl)
+  chmod 755 "$PREFIX/bin/"*
+fi
 
 say "2/6 目录与账户"
 mkdir -p "$DATA" "$ETC" "$PREFIX/logs"
