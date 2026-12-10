@@ -12,6 +12,11 @@
 /ops/api | D1=3 D2=2 D3=2 D4=1 | T0 | /v2 契约分组 + curl 示例
 /sql/designer | D1=3 D2=2 D3=2 D4=1 | T0 | 新建表列编辑器 + 实时 DDL 预览、加列/删列/改列名/建索引/改表名、删表危险区（守卫拦截后可带 X-LIDB-Danger 确认重发）
 /ops/server | D1=3 D2=2 D3=2 D4=1 | T0 | /v2/server/info 能力开关 + 主/从/仲裁拓扑（拓扑节点用 .topo .node，dim 表示未确认）
+/wb (工作台) | D1=4 D2=3 D3=1 D4=1 | T0 | 对象树 232px（表/系统表分组、twisty 懒加载列 + 类型 + 主键锁、搜索 220ms debounce、右键 6 项）+ 多标签（data/query/design/struct，右键关闭其他/全部）+ 数据网格（行号列、sticky 表头、双击改值、新增行、勾选删除、WHERE 筛选、CSV、50–500 分页、footer 真实 SQL）+ 右侧属性栏 + 底部状态栏
+/wb/data | D1=4 D2=3 D3=1 D4=1 | T0 | 数据网格页：SELECT … ORDER BY 主键 LIMIT n OFFSET m，双击单元格 UPDATE … WHERE 主键=，无主键表只读
+/wb/query | D1=4 D2=3 D3=1 D4=1 | T0 | SQL 编辑器：gutter、Ctrl/Cmd+Enter、选区执行、EXPLAIN、结果复用网格
+/wb/design | D1=4 D2=3 D3=1 D4=1 | T0 | 表设计器：列网格（列名/类型/非空/主键/默认值）+ 实时 ALTER 预览 + 新建表 CREATE TABLE；不支持改列类型（引擎无 MODIFY）
+/wb/struct | D1=4 D2=3 D3=1 D4=1 | T0 | 表结构页：列/类型/键/索引/约束 + 主键推断
 legacy: #/records→/data/records #/vectors→/data/vectors #/keys→/security/keys #/users→/security/users #/api→/ops/api
 SideNav | status=locked | v:2 | st:2/9（232px 固定栏、分组标签、选中蓝底 + 左 2px 标线）
 DataTable | status=locked | v:2 | st:6/9（stretch/shrink 列机制、单元格 nowrap、sticky 表头）
@@ -19,3 +24,11 @@ ApiClient | status=v2 | st:4/9 | /v2 + Bearer，错误取 error.code/message
 TopBar | status=v1 | st:3/9 | 面包屑 + 凭据状态点 + 凭据按钮 + 明暗切换
 CredDialog | status=v1 | st:3/9 | <dialog> 双入口：账户登录换 token / API Key 手填；token+username 存 localStorage
 Toast | status=v1 | st:2/9 | 右下固定提示，成功/失败两态
+WorkbenchShell | status=locked | v:1 | st:5/9（body.wb-mode 三栏 flex + [hidden] 兜底，双壳共享 cred-dlg/toast-host）
+ObjectTree | status=locked | v:1 | st:5/9（232px、twisty 懒加载、搜索 debounce、右键菜单定位用 CSSOM style 不用内联 style）
+TabBar | status=locked | v:1 | st:4/9（30px 高，四类 tab，同 type+table 合并，右键批量关）
+DataGrid | status=locked | v:1 | st:6/9（width:100% + th width:1% min-width:min-content + filler 吸收空白；sticky thead 与行号列）
+SqlEditor | status=v1 | st:4/9 | gutter + textarea 同步滚动、Ctrl/Cmd+Enter、选区执行
+Designer | status=v1 | st:4/9 | 列网格 table.des-g 固定布局、rename 与 drop 互斥、data-bound 防重绑
+Inspector | status=v1 | st:3/9 | 右侧属性栏：表属性/列清单/连接与 HA
+StatusBar | status=v1 | st:3/9 | 连接、地址、版本、表数、行区间、耗时、HA 租约

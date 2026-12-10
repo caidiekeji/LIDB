@@ -3,65 +3,107 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>LIDB 管理台</title>
-  <link rel="stylesheet" href="assets/app.css?v=0250">
+  <title>LIDB</title>
+  <link rel="stylesheet" href="assets/app.css?v=0251">
+  <link rel="stylesheet" href="assets/workbench.css?v=0251">
 </head>
 <body>
-  <div class="shell">
-    <aside class="side">
-      <div class="brand"><b>LIDB</b><span id="brand-ver">管理台</span></div>
-      <nav class="nav" id="nav">
-        <div class="nav-group">数据库</div>
-        <a href="#/overview" data-group="overview"><svg class="ic"><use href="assets/icons.svg#i-activity"></use></svg>概览</a>
-        <a href="#/sql/query" data-group="sql"><svg class="ic"><use href="assets/icons.svg#i-terminal"></use></svg>SQL 与表</a>
-        <a href="#/data/records" data-group="data"><svg class="ic"><use href="assets/icons.svg#i-database"></use></svg>数据</a>
-        <div class="nav-group">治理</div>
-        <a href="#/security/keys" data-group="security"><svg class="ic"><use href="assets/icons.svg#i-shield"></use></svg>安全</a>
-        <div class="nav-group">运维</div>
-        <a href="#/ops/backup" data-group="ops"><svg class="ic"><use href="assets/icons.svg#i-archive"></use></svg>备份与运维</a>
-      </nav>
-      <div class="side-foot">
-        <p class="side-note" id="side-note">自研 LSM 引擎<br>SQL · 向量 · 复制</p>
-      </div>
-    </aside>
 
-    <div class="main">
-      <header class="topbar">
-        <span class="where" id="where">概览</span>
-        <span class="sp"></span>
-        <span class="cred" id="cred-state">未登录</span>
-        <button class="ghost sm" id="btn-cred"><svg class="ic"><use href="assets/icons.svg#i-key"></use></svg>凭据</button>
-        <button class="ghost sm icon-only" id="btn-theme" title="切换明暗" aria-label="切换明暗"><svg class="ic" id="theme-ic"><use href="assets/icons.svg#i-moon"></use></svg></button>
-      </header>
-      <div class="content" id="content"></div>
+<!-- ===== 工作台：对象树 / 多标签 / 数据网格 / 状态栏 ===== -->
+<div class="wb" id="wb-shell">
+  <header class="wb-top">
+    <span class="wb-logo" title="LIDB"><svg class="ic"><use href="assets/icons.svg#i-database"></use></svg><b>LIDB</b></span>
+    <button class="wb-conn" id="wb-conn" title="连接与凭据">
+      <span class="st" id="wb-conn-st"></span><span id="wb-conn-label">127.0.0.1:9712</span>
+    </button>
+    <span class="vsep"></span>
+    <div class="tbar" id="wb-tbar">
+      <button class="tb" data-act="run" title="执行当前 SQL（Ctrl+Enter）"><svg class="ic"><use href="assets/icons.svg#i-play"></use></svg><span>执行</span></button>
+      <button class="tb" data-act="query" title="新建查询"><svg class="ic"><use href="assets/icons.svg#i-terminal"></use></svg><span>查询</span></button>
+      <button class="tb" data-act="newtable" title="新建表"><svg class="ic"><use href="assets/icons.svg#i-plus"></use></svg><span>新建表</span></button>
+      <button class="tb" data-act="refresh" title="刷新对象树与当前网格"><svg class="ic"><use href="assets/icons.svg#i-refresh"></use></svg><span>刷新</span></button>
     </div>
+    <span class="grow"></span>
+    <a class="tb" href="#/ops/backup" id="wb-goto-ops" title="备份 / 复制 / 审计 / 指标"><svg class="ic"><use href="assets/icons.svg#i-archive"></use></svg><span>运维</span></a>
+    <button class="tb icon" id="wb-theme" title="明暗切换"><svg class="ic" id="wb-theme-ic"><use href="assets/icons.svg#i-moon"></use></svg></button>
+    <button class="tb icon" id="wb-cred" title="凭据"><svg class="ic"><use href="assets/icons.svg#i-key"></use></svg></button>
+  </header>
+
+  <div class="wb-body">
+    <aside class="wb-tree" aria-label="对象树">
+      <div class="tree-search"><svg class="ic"><use href="assets/icons.svg#i-search"></use></svg><input id="wb-find" placeholder="筛选表 / 列" autocomplete="off" spellcheck="false"></div>
+      <div class="tree-body" id="wb-tree"></div>
+    </aside>
+    <main class="wb-main">
+      <div class="wb-tabs" id="wb-tabs" role="tablist"></div>
+      <div class="wb-panes" id="wb-panes"></div>
+    </main>
+    <aside class="wb-aside" id="wb-aside" aria-label="属性"></aside>
   </div>
 
-  <dialog id="cred-dlg">
-    <form method="dialog" class="dlg-head">
-      <h2>连接凭据</h2>
-      <button class="plain sm" value="close" aria-label="关闭">关闭</button>
-    </form>
-    <div class="dlg-body">
-      <div class="sub-head">账户登录</div>
-      <div class="bar">
-        <div class="f"><label for="login-user">用户名</label><input id="login-user" placeholder="admin" autocomplete="username"></div>
-        <div class="f"><label for="login-pass">密码</label><input id="login-pass" type="password" autocomplete="current-password"></div>
-        <button id="login-go">登录</button>
-        <button class="ghost" id="login-out">退出</button>
-      </div>
-      <hr class="hr">
-      <div class="sub-head">API Key</div>
-      <div class="bar">
-        <div class="f grow"><label for="token-input">Bearer Key（只存在本机 localStorage）</label><input id="token-input" type="password" placeholder="粘贴 API Key"></div>
-        <button id="token-save">保存</button>
-        <button class="ghost" id="token-clear">清除</button>
-      </div>
-      <p class="muted mt-16" id="cred-detail">凭据只保存在浏览器本地，不由服务端下发。</p>
-    </div>
-  </dialog>
+  <footer class="wb-foot" id="wb-foot"></footer>
+</div>
 
-  <div id="toast-host"></div>
-  <script src="assets/app.js?v=0250"></script>
+<!-- ===== 旧控制台：备份 / 复制 / 审计 / 指标 / 接口 / 密钥 ===== -->
+<div class="shell" id="app-shell" hidden>
+  <aside class="side">
+    <div class="brand"><b>LIDB</b><span id="brand-ver">管理台</span></div>
+    <nav class="nav" id="nav">
+      <div class="nav-group">工作台</div>
+      <a href="#/wb" data-group="wb"><svg class="ic"><use href="assets/icons.svg#i-database"></use></svg>工作台</a>
+      <div class="nav-group">运维</div>
+      <a href="#/ops/backup" data-group="ops"><svg class="ic"><use href="assets/icons.svg#i-archive"></use></svg>备份与恢复</a>
+      <a href="#/ops/repl" data-group="ops"><svg class="ic"><use href="assets/icons.svg#i-git-branch"></use></svg>复制与高可用</a>
+      <a href="#/ops/server" data-group="ops"><svg class="ic"><use href="assets/icons.svg#i-server"></use></svg>服务与集群</a>
+      <a href="#/ops/metrics" data-group="ops"><svg class="ic"><use href="assets/icons.svg#i-gauge"></use></svg>指标</a>
+      <a href="#/ops/audit" data-group="ops"><svg class="ic"><use href="assets/icons.svg#i-history"></use></svg>审计</a>
+      <a href="#/ops/api" data-group="ops"><svg class="ic"><use href="assets/icons.svg#i-file-text"></use></svg>接口</a>
+      <div class="nav-group">治理</div>
+      <a href="#/security/keys" data-group="security"><svg class="ic"><use href="assets/icons.svg#i-key"></use></svg>API 密钥</a>
+      <a href="#/security/users" data-group="security"><svg class="ic"><use href="assets/icons.svg#i-users"></use></svg>账户与角色</a>
+      <a href="#/data/vectors" data-group="data"><svg class="ic"><use href="assets/icons.svg#i-layers"></use></svg>向量集合</a>
+      <a href="#/overview" data-group="overview"><svg class="ic"><use href="assets/icons.svg#i-activity"></use></svg>引擎概览</a>
+    </nav>
+  </aside>
+  <div class="main">
+    <header class="topbar">
+      <span class="where" id="where">运维</span>
+      <span class="sp"></span>
+      <span class="cred" id="cred-state">未登录</span>
+      <button class="ghost sm" id="btn-cred"><svg class="ic"><use href="assets/icons.svg#i-key"></use></svg>凭据</button>
+      <button class="ghost sm icon-only" id="btn-theme" title="切换明暗" aria-label="切换明暗"><svg class="ic" id="theme-ic"><use href="assets/icons.svg#i-moon"></use></svg></button>
+    </header>
+    <div class="content" id="content"></div>
+  </div>
+</div>
+
+<dialog id="cred-dlg">
+  <form method="dialog" class="dlg-head">
+    <h2>连接凭据</h2>
+    <button class="plain sm" value="close" aria-label="关闭">关闭</button>
+  </form>
+  <div class="dlg-body">
+    <div class="sub-head">账户登录</div>
+    <div class="bar">
+      <div class="f"><label for="login-user">用户名</label><input id="login-user" placeholder="admin" autocomplete="username"></div>
+      <div class="f"><label for="login-pass">密码</label><input id="login-pass" type="password" autocomplete="current-password"></div>
+      <button id="login-go">登录</button>
+      <button class="ghost" id="login-out">退出</button>
+    </div>
+    <hr class="hr">
+    <div class="sub-head">API Key</div>
+    <div class="bar">
+      <div class="f grow"><label for="token-input">Bearer Key（只存在本机 localStorage）</label><input id="token-input" type="password" placeholder="粘贴 API Key"></div>
+      <button id="token-save">保存</button>
+      <button class="ghost" id="token-clear">清除</button>
+    </div>
+    <p class="muted mt-16" id="cred-detail">凭据只保存在浏览器本地，不由服务端下发。</p>
+  </div>
+</dialog>
+
+<div id="wb-menu" class="wb-menu" hidden></div>
+<div id="toast-host"></div>
+<script src="assets/app.js?v=0251"></script>
+<script src="assets/workbench.js?v=0251"></script>
 </body>
 </html>

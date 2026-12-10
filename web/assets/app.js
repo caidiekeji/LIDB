@@ -2623,10 +2623,16 @@
     });
   }
 
-  // 侧栏版本徽标：/v2/health 不带版本号，这里只显示能确认的事实，不猜版本
-  fetch('/v2/health').then(function (r) { return r.json(); }).then(function (h) {
+  // 侧栏版本徽标：优先用 /v2/server/info 的 version（进程自报），拿不到再退回 health 的时间戳
+  var verH = { 'Accept': 'application/json' };
+  if (state.token) verH['Authorization'] = 'Bearer ' + state.token;
+  fetch('/v2/server/info', { headers: verH }).then(function (r) { return r.ok ? r.json() : null; }).then(function (i) {
     var el = document.getElementById('brand-ver');
-    if (el && h && h.ts != null) el.textContent = 'ts ' + h.ts;
+    if (el && i && i.version) { el.textContent = 'v' + i.version; return; }
+    return fetch('/v2/health').then(function (r) { return r.json(); }).then(function (h) {
+      var e2 = document.getElementById('brand-ver');
+      if (e2 && h && h.ts != null) e2.textContent = 'ts ' + h.ts;
+    });
   }).catch(function () {
     var el = document.getElementById('brand-ver');
     if (el) el.textContent = '未连接';
