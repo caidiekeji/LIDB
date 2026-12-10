@@ -102,16 +102,33 @@ func (s *Session) createFulltext(x *CreateFulltextStmt) (*Result, error) {
 		return nil, err
 	}
 	n := int64(0)
+	var pending []WriteOp
+	flush := func() error {
+		if len(pending) == 0 {
+			return nil
+		}
+		err := s.ftsApply(pending)
+		pending = pending[:0]
+		return err
+	}
 	for _, r := range rows {
 		vals := sc.typedVals(r.Doc)
 		v, ok := vals[strings.ToLower(x.Col)]
 		if !ok || v.K != KText {
 			continue
 		}
-		if err := s.ftsPut(x.Table, x.Col, r.ID, v.S); err != nil {
-			return nil, err
-		}
+		pending = append(pending, ftsPutOps(x.Table, x.Col, r.ID, v.S)...)
 		n++
+		// 攒够一批就提交：回填是「一次性把历史都扫一遍」，
+		// 攒到内存里等最后一次提交会让 10 万行表吃掉几百 MB。
+		if len(pending) >= ftsMaxOpsPerBatch*4 {
+			if err := flush(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := flush(); err != nil {
+		return nil, err
 	}
 	return &Result{Tag: fmt.Sprintf("CREATE FULLTEXT INDEX %d", n), Affected: n}, nil
 }
@@ -168,26 +185,55 @@ func ftsDocKey(table, col, tok, id string) string {
 	return ftsPrefix(table, col) + tok + ftsSep + id
 }
 
-// ftsPut 把一段文本按词写进倒排索引（主键固定，重复写是幂等的）。
-func (s *Session) ftsPut(table, col, id, text string) error {
-	for _, tok := range tokenize(text) {
-		key := ftsDocKey(table, col, tok, id)
-		if _, err := s.db.store.Put(ftsIndexTable, key, json.RawMessage(`{}`), -1); err != nil {
+// ftsMaxOpsPerBatch 是倒排索引单次提交的操作数上限，留出余量小于 engine.MaxBatchOps。
+const ftsMaxOpsPerBatch = 900
+
+// ftsPutOps 返回「写入这段文本的词条」这一组操作（不提交）。
+func ftsPutOps(table, col, id, text string) []WriteOp {
+	toks := tokenize(text)
+	ops := make([]WriteOp, 0, len(toks))
+	for _, tok := range toks {
+		ops = append(ops, WriteOp{ID: ftsDocKey(table, col, tok, id), Doc: json.RawMessage(`{}`), ExpectTs: -1})
+	}
+	return ops
+}
+
+// ftsDelOps 返回「删除这段文本的词条」这一组操作（不提交）。
+func ftsDelOps(table, col, id, text string) []WriteOp {
+	toks := tokenize(text)
+	ops := make([]WriteOp, 0, len(toks))
+	for _, tok := range toks {
+		ops = append(ops, WriteOp{ID: ftsDocKey(table, col, tok, id), Del: true, ExpectTs: -1})
+	}
+	return ops
+}
+
+// ftsApply 把一组倒排改动分批提交。
+//
+// 为什么必须分批而不是逐条 Put：一行中文文本能切出几十个词条（单字+双字），
+// 逐条提交就是几十次 fsync/行。5 万行建索引时这是 120 万次提交——
+// 真机上直接跑不完（120 秒超时都没结束）。按批提交后是「行数/900」次提交。
+func (s *Session) ftsApply(ops []WriteOp) error {
+	for i := 0; i < len(ops); i += ftsMaxOpsPerBatch {
+		end := i + ftsMaxOpsPerBatch
+		if end > len(ops) {
+			end = len(ops)
+		}
+		if _, err := s.db.store.Batch(ftsIndexTable, ops[i:end]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// ftsPut 把一段文本按词写进倒排索引（主键固定，重复写是幂等的）。
+func (s *Session) ftsPut(table, col, id, text string) error {
+	return s.ftsApply(ftsPutOps(table, col, id, text))
+}
+
 // ftsDel 把一段文本的词条删掉（更新/删除行时用旧值来删）。
 func (s *Session) ftsDel(table, col, id, text string) error {
-	for _, tok := range tokenize(text) {
-		key := ftsDocKey(table, col, tok, id)
-		if _, err := s.db.store.Del(ftsIndexTable, key, -1); err != nil && !errors.Is(err, ErrNotFound) {
-			return err
-		}
-	}
-	return nil
+	return s.ftsApply(ftsDelOps(table, col, id, text))
 }
 
 // ftsSync 按「先删旧词、再写新词」维护某一行的索引。old/new 都是整行文档。
@@ -196,23 +242,24 @@ func (s *Session) ftsSync(table string, sc *Schema, id string, oldDoc, newDoc []
 	if err != nil || len(cols) == 0 {
 		return err
 	}
-	for col := range cols {
-		if oldDoc != nil {
-			if v, ok := sc.typedVals(oldDoc)[col]; ok && v.K == KText {
-				if err := s.ftsDel(table, col, id, v.S); err != nil {
-					return err
-				}
-			}
-		}
-		if newDoc != nil {
-			if v, ok := sc.typedVals(newDoc)[col]; ok && v.K == KText {
-				if err := s.ftsPut(table, col, id, v.S); err != nil {
-					return err
-				}
+	var ops []WriteOp
+	if oldDoc != nil {
+		oldVals := sc.typedVals(oldDoc)
+		for col := range cols {
+			if v, ok := oldVals[col]; ok && v.K == KText {
+				ops = append(ops, ftsDelOps(table, col, id, v.S)...)
 			}
 		}
 	}
-	return nil
+	if newDoc != nil {
+		newVals := sc.typedVals(newDoc)
+		for col := range cols {
+			if v, ok := newVals[col]; ok && v.K == KText {
+				ops = append(ops, ftsPutOps(table, col, id, v.S)...)
+			}
+		}
+	}
+	return s.ftsApply(ops)
 }
 
 // tokenize 切词：拉丁/数字连续段 + 中文单字与双字。返回去重后的词表（已小写）。
