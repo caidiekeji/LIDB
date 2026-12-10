@@ -2,8 +2,8 @@ package shard
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
@@ -67,13 +67,38 @@ func TestCrossShardBatch(t *testing.T) {
 		t.Fatalf("跨片幂等重放不对: %+v vs %+v", res3, res2)
 	}
 
-	// 3) 跨片 + if：明确 400（原子但不隔离，条件无法保证）
+	// 3) 跨片 + if：条件按 key 落到各自分片，在预提交阶段判定。
+	//    a 已经存在（前面写过），这里要求「必须不存在」，整批必须一条都不写。
 	_, err = s.Batch("t", []engine.Op{
 		{ID: a, Doc: json.RawMessage(`{"n":9}`)},
 		{ID: b, Doc: json.RawMessage(`{"n":9}`)},
 	}, []engine.Cond{{ID: a, Ts: 0}}, "cross-if", 0)
-	if !errors.Is(err, engine.ErrInvalid) {
-		t.Fatalf("跨片带 if 应报 invalid，得到 %v", err)
+	if err == nil {
+		t.Fatal("跨片带 if 且条件不满足，应当失败")
+	}
+	if !strings.Contains(err.Error(), "prepare phase") {
+		t.Fatalf("应在预提交阶段失败，得到 %v", err)
+	}
+	for _, id := range []string{a, b} {
+		got, _, gerr := s.GetRecord("t", id)
+		if gerr != nil {
+			t.Fatal(gerr)
+		}
+		if strings.Contains(string(got), `"n":9`) {
+			t.Fatalf("%s 被写进去了，预提交失败必须零落盘: %s", id, got)
+		}
+	}
+
+	// 3b) 条件满足时跨片带 if 应该成功（这条以前被一律拒绝）
+	resIf, err := s.Batch("t", []engine.Op{
+		{ID: "if-1", Doc: json.RawMessage(`{"n":1}`)},
+		{ID: "if-2", Doc: json.RawMessage(`{"n":2}`)},
+	}, []engine.Cond{{ID: "if-1", Ts: 0}, {ID: "if-2", Ts: 0}}, "cross-if-ok", 0)
+	if err != nil {
+		t.Fatalf("条件满足时跨片带 if 应成功: %v", err)
+	}
+	if resIf.Applied != 2 {
+		t.Fatalf("应写 2 条，得到 %+v", resIf)
 	}
 
 	// 4) 崩溃恢复：手工留一条「已写日志、尚未执行」的协调记录，重开后必须补完

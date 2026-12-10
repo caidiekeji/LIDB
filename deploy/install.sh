@@ -78,7 +78,7 @@ else
 fi
 
 ARGS=(
-  -addr ":$PORT" -proto-addr ":$PROTO"
+  -addr ":$PORT"
   -dir "$DATA"
   -enc-key-file "$ETC/enc.key"
   -audit-key-file "$ETC/audit.key"
@@ -89,6 +89,13 @@ ARGS=(
   -tls-cert "$ETC/tls.crt" -tls-key "$ETC/tls.key"
   -require-hardening
 )
+# 多分片部署：SHARDS=4 时按 4 片起（跨片事务、跨片 batch 才有意义）。
+if [ -n "${SHARDS:-}" ] && [ "$SHARDS" -gt 1 ]; then
+  ARGS+=(-shards "$SHARDS")
+  # 分片模式导不出 SCRAM 凭据，带 -proto-addr 会直接退出，所以只给单分片开 PG 线协议。
+else
+  ARGS+=(-proto-addr ":$PROTO")
+fi
 
 say "5/6 守护方式"
 SERVICE_MODE=none

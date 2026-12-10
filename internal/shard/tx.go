@@ -61,11 +61,15 @@ type txGroup struct {
 }
 
 type txRecord struct {
-	ID      string    `json:"id"`
-	Table   string    `json:"table"`
-	Token   string    `json:"token,omitempty"`
-	Groups  []txGroup `json:"groups"`
-	Created int64     `json:"created"`
+	ID     string    `json:"id"`
+	Table  string    `json:"table"`
+	Token  string    `json:"token,omitempty"`
+	Groups []txGroup `json:"groups"`
+	// Conds 是跨片批写的前置条件（CAS / 必须不存在）。扁平存一份、重放时按当前布局
+	// 重新路由：条件的 ID 决定它落在哪片，天然是「片内原子判定」。
+	// 老记录没有这个字段，Unmarshal 成 nil，行为与以前一致（无条件）。
+	Conds   []engine.Cond `json:"conds,omitempty"`
+	Created int64         `json:"created"`
 }
 
 func txKey(id string) string      { return txPrefix + id }
@@ -106,8 +110,12 @@ func (s *Shards) putTxIdem(tok string, ts uint64, applied int) error {
 	return err
 }
 
-// batchCrossShard 执行跨分片批写。调用方保证：至少涉及两个分片、没有 if 条件，且已校验 ops。
-func (s *Shards) batchCrossShard(table string, groups []txGroup, token string) (engine.BatchResult, error) {
+// batchCrossShard 执行跨分片批写。调用方保证：至少涉及两个分片。
+//
+// 前置条件（conds）跟着一起走：每个条件的 ID 决定它落在哪片，由该片的引擎在自己的
+// 事务里判定，所以「片内原子」这个前提没被破坏。跨片之间仍然不隔离——两片的判定之间
+// 有窗口，这是 2PC 之外的已知边界，写进文档。
+func (s *Shards) batchCrossShard(table string, groups []txGroup, conds []engine.Cond, token string) (engine.BatchResult, error) {
 	// 跨片批写强制要求幂等 token：没有它，一次超时重试就会再写一遍，
 	// 「客户端以为失败、其实第一次已经生效」会变成两份数据。
 	// 这个约束不能靠默认值糊过去——服务端自己生成的 token 客户端根本拿不到，
@@ -130,10 +138,10 @@ func (s *Shards) batchCrossShard(table string, groups []txGroup, token string) (
 		all = append(all, g.Ops...)
 	}
 	// 阶段一：预提交校验。任何一片校验不过，整体一条不写，协调记录也不必留。
-	if err := s.prepareCrossShard(table, all); err != nil {
+	if err := s.prepareCrossShard(table, all, conds); err != nil {
 		return engine.BatchResult{}, fmt.Errorf("cross-shard transaction aborted in prepare phase, nothing was written: %w", err)
 	}
-	rec := txRecord{ID: id, Table: table, Token: token, Groups: []txGroup{{Ops: all}}, Created: time.Now().Unix()}
+	rec := txRecord{ID: id, Table: table, Token: token, Groups: []txGroup{{Ops: all}}, Conds: conds, Created: time.Now().Unix()}
 	raw, err := json.Marshal(rec)
 	if err != nil {
 		return engine.BatchResult{}, err
@@ -162,11 +170,12 @@ func (s *Shards) batchCrossShard(table string, groups []txGroup, token string) (
 //
 // 不写任何持久状态是刻意的：预提交通过后崩溃，等价于「这个事务没开始」，
 // 没有需要回滚的东西；预提交失败更简单——直接返回，数据一条没动。
-func (s *Shards) prepareCrossShard(table string, ops []engine.Op) error {
-	if len(ops) == 0 {
+func (s *Shards) prepareCrossShard(table string, ops []engine.Op, conds []engine.Cond) error {
+	if len(ops) == 0 && len(conds) == 0 {
 		return nil
 	}
 	buckets := make(map[int][]engine.Op, len(s.engines))
+	condBuckets := make(map[int][]engine.Cond, len(s.engines))
 	order := make([]int, 0, len(s.engines))
 	for _, op := range ops {
 		i := s.shardIndex(table, op.ID)
@@ -175,9 +184,16 @@ func (s *Shards) prepareCrossShard(table string, ops []engine.Op) error {
 		}
 		buckets[i] = append(buckets[i], op)
 	}
+	for _, c := range conds {
+		i := s.shardIndex(table, c.ID)
+		if _, ok := condBuckets[i]; !ok {
+			order = append(order, i)
+		}
+		condBuckets[i] = append(condBuckets[i], c)
+	}
 	sort.Ints(order)
 	for _, i := range order {
-		if err := s.engines[i].Prepare(table, buckets[i], nil); err != nil {
+		if err := s.engines[i].Prepare(table, buckets[i], condBuckets[i]); err != nil {
 			return fmt.Errorf("shard %d: %w", i, err)
 		}
 	}
@@ -200,10 +216,11 @@ func (s *Shards) applyTxRecord(rec txRecord) (uint64, int, error) {
 	for _, g := range rec.Groups {
 		all = append(all, g.Ops...)
 	}
-	if len(all) == 0 {
+	if len(all) == 0 && len(rec.Conds) == 0 {
 		return 0, 0, nil
 	}
 	buckets := make(map[int][]engine.Op, len(s.engines))
+	condBuckets := make(map[int][]engine.Cond, len(s.engines))
 	order := make([]int, 0, len(s.engines))
 	for _, op := range all {
 		i := s.shardIndex(rec.Table, op.ID)
@@ -212,9 +229,16 @@ func (s *Shards) applyTxRecord(rec txRecord) (uint64, int, error) {
 		}
 		buckets[i] = append(buckets[i], op)
 	}
+	for _, c := range rec.Conds {
+		i := s.shardIndex(rec.Table, c.ID)
+		if _, ok := condBuckets[i]; !ok {
+			order = append(order, i)
+		}
+		condBuckets[i] = append(condBuckets[i], c)
+	}
 	sort.Ints(order)
 	for _, i := range order {
-		res, err := s.engines[i].Batch(rec.Table, buckets[i], nil, rec.ID+"#"+strconv.Itoa(i), txInternalTTL)
+		res, err := s.engines[i].Batch(rec.Table, buckets[i], condBuckets[i], rec.ID+"#"+strconv.Itoa(i), txInternalTTL)
 		if err != nil {
 			return maxTs, applied, err
 		}

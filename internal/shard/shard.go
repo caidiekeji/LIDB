@@ -1022,7 +1022,7 @@ func (s *Shards) DeleteRecordEx(table, id string, expect *int64) (uint64, error)
 //
 // 单分片内的批写直接用引擎事务；涉及多个分片时走「协调记录 + 幂等重放」（见 tx.go），
 // 并在提交期间持写屏障：要么全生效、要么全不生效，且任何单个读操作都看不到半提交状态。
-// 跨分片 + if 前置条件直接报错：条件只能在单分片内原子判定。
+// 跨分片 + if 前置条件：条件按 key 路由到各自分片，在片内原子判定；片间不隔离。
 func (s *Shards) Batch(table string, ops []engine.Op, conds []engine.Cond, idem string, idemTTL int64) (engine.BatchResult, error) {
 	if len(ops) == 0 && len(conds) == 0 {
 		return engine.BatchResult{}, fmt.Errorf("%w: empty batch", engine.ErrInvalid)
@@ -1050,16 +1050,16 @@ func (s *Shards) Batch(table string, ops []engine.Op, conds []engine.Cond, idem 
 		defer s.barrier.RUnlock()
 		return s.engines[order[0]].Batch(table, ops, conds, idem, idemTTL)
 	}
-	if len(conds) > 0 {
-		return engine.BatchResult{}, fmt.Errorf("%w: batch spans %d shards and has %d preconditions; "+
-			"cross-shard batches are atomic but not isolated, so conditions are only allowed within one shard", engine.ErrInvalid, len(order), len(conds))
-	}
 	sort.Ints(order)
 	list := make([]txGroup, 0, len(order))
 	for _, i := range order {
 		list = append(list, txGroup{Shard: i, Ops: groups[i]})
 	}
-	return s.batchCrossShard(table, list, idem)
+	// 前置条件跟着跨片走：每个条件的 ID 决定它落在哪片，由该片引擎在自己的事务里
+	// 判定——「片内原子」这个前提没变。以前这里一律拒绝，等于 SQL 的批量 INSERT
+	// （每行都带「必须不存在」）在 4 分片上必然 400；而放开又不能在
+	// prepare/apply 里丢掉条件，否则跨片写入会静默覆盖已有 key。
+	return s.batchCrossShard(table, list, conds, idem)
 }
 
 // ListPage 扇出到全部分片（各带同一个游标），按 id 归并后截断，More 取各片的并。
