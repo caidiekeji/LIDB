@@ -131,8 +131,9 @@ check "SQL 主键冲突" 400 "$CODE"
 grep -qi "duplicate key" "$OUT" && pass "冲突信息明确" || fail "冲突信息不清楚: $(head -c 200 "$OUT")"
 # 纯 KV 表（没建过 schema）走 REST；0.30.3 起对 SQL 表做 REST 写一律 409，
 # 因为 SQL 行与 KV 文档共用主键空间，整份覆盖会把 schema 的列吃掉。
-api PUT /v2/tables/kvonly/records/dup '{"amount":1}' "$RWKEY"; check "REST 写入（纯 KV 表）" 200 "$CODE"
-api PUT /v2/tables/kvonly/records/dup '{"amount":2}' "$RWKEY"; check "REST 重复写是覆盖（upsert）" 200 "$CODE"
+# kvonly 不在 RWKEY 的表白名单里（那把 Key 只给了 t），这两步用 admin Key
+api PUT /v2/tables/kvonly/records/dup '{"amount":1}' "$ADMINTOK"; check "REST 写入（纯 KV 表）" 200 "$CODE"
+api PUT /v2/tables/kvonly/records/dup '{"amount":2}' "$ADMINTOK"; check "REST 重复写是覆盖（upsert）" 200 "$CODE"
 api PUT /v2/tables/t/records/dup '{"amount":1}' "$RWKEY"; check "REST 写 SQL 表被拒（409）" 409 "$CODE"
 grep -qi "sql_managed_table" "$OUT" && pass "拒绝原因写明 sql_managed_table" || fail "拒绝原因不清楚: $(head -c 200 "$OUT")"
 api POST /v2/sql '{"sql":"SELECT * FROM nope"}' "$ROKEY"
