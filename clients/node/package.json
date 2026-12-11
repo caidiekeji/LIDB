@@ -1,0 +1,28 @@
+{
+  "name": "lidb-client",
+  "version": "0.30.2",
+  "description": "LIDB client for Node.js — zero dependencies: HTTP/REST over /v2 and the LIDBP/1 native protocol",
+  "main": "index.js",
+  "type": "commonjs",
+  "files": [
+    "index.js",
+    "lidb-http.js",
+    "lidbproto.js",
+    "README.md"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./http": "./lidb-http.js",
+    "./proto": "./lidbproto.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "lidb",
+    "database",
+    "sql",
+    "client"
+  ],
+  "license": "Apache-2.0"
+}

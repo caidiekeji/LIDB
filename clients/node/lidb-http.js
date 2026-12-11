@@ -49,7 +49,7 @@ class Lidb {
     return new Lidb({ base: this.base, key: this.key, timeoutMs: this.timeoutMs, retries: this.retries, session });
   }
 
-  async _request(method, path, body, { extraHeaders = {}, noRetry = false } = {}) {
+  async _request(method, path, body, { extraHeaders = {}, noRetry = false, danger } = {}) {
     let attempt = 0;
     for (;;) {
       const ac = new AbortController();
@@ -61,6 +61,10 @@ class Lidb {
           headers: {
             Authorization: `Bearer ${this.key}`,
             ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+            // 危险语句（DROP TABLE / TRUNCATE / ALTER DROP COLUMN）要显式带上表名才放行，
+            // 服务端 -guard 默认开；不传就是 403 guard_blocked。
+            // 注意：`DELETE FROM t` 不带 WHERE 是 SQL 层直接拒绝，带这个头也不放行。
+            ...(danger ? { 'X-LIDB-Danger': danger } : {}),
             ...extraHeaders,
           },
           body: body === undefined ? undefined : JSON.stringify(body),
@@ -93,8 +97,10 @@ class Lidb {
     return this._request('POST', '/v2/sql', { sql, params, session: opts.session || this.session });
   }
 
+  // danger：危险语句（DROP TABLE / TRUNCATE / 无 WHERE 的 DELETE）需要显式给出表名
+  // 才放行，例如 exec('DROP TABLE t', [], { danger: 't' })。
   async exec(sql, params = [], opts = {}) {
-    const r = await this._request('POST', '/v2/sql', { sql, params, session: opts.session || this.session }, { noRetry: true });
+    const r = await this._request('POST', '/v2/sql', { sql, params, session: opts.session || this.session }, { noRetry: true, danger: opts.danger });
     return { tag: r.tag, affected: r.affected };
   }
 

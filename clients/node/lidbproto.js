@@ -107,6 +107,7 @@ class Conn {
     this.capabilities = 0;
     this.maxInflight = 0;
     this.scope = '';
+    this.intsAsNumbers = false;
     this.closed = false;
     sock.on('data', (d) => this._onData(d));
     sock.on('close', () => { this.closed = true; this._failAll(new Error('lidbp: 连接已关闭')); });
@@ -123,6 +124,10 @@ class Conn {
         const c = new Conn(sock);
         try {
           await c._handshake(opts);
+          // INT 默认走 BigInt（i64 全精度）。但 BigInt 不能直接 JSON.stringify，
+          // Web 后端拿到 SELECT COUNT(*) 后一序列化就 TypeError——那不该由每个使用者
+          // 自己撞一次。给一个显式开关：安全范围内的整数转 Number，超范围仍留 BigInt。
+          c.intsAsNumbers = !!opts.intsAsNumbers;
           resolve(c);
         } catch (e) {
           sock.destroy();
@@ -229,13 +234,14 @@ class Conn {
       }
       case OP.ROW_BATCH: {
         if (!p.acc) p.acc = { cursor: 0, cols: [], total: 0n, rows: [] };
-        p.acc.rows.push(...decodeBatch(f.body, p.acc.cols));
+        p.acc.rows.push(...decodeBatch(f.body, p.acc.cols, this.intsAsNumbers));
         return;
       }
       case OP.DONE: {
         const d = new Dec(f.body);
         const tag = d.str();
-        const affected = d.i64();
+        const raw = d.i64();
+        const affected = this.intsAsNumbers ? toSafeNumber(raw) : raw;
         const more = d.u8() !== 0;
         const tx = d.u8();
         this._release(f.stream);
@@ -363,7 +369,12 @@ function writeParams(e, params, skipCount) {
   }
 }
 
-function decodeBatch(body, cols) {
+// 安全范围内的整数转 Number，超出 2^53 保留 BigInt（不静默丢精度）。
+function toSafeNumber(v) {
+  return v <= Number.MAX_SAFE_INTEGER && v >= Number.MIN_SAFE_INTEGER ? Number(v) : v;
+}
+
+function decodeBatch(body, cols, intsAsNumbers) {
   const d = new Dec(body);
   const n = Number(d.varint());
   const rows = new Array(n);
@@ -377,7 +388,11 @@ function decodeBatch(body, cols) {
     for (let r = 0; r < n; r++) {
       if ((bitmap[r >> 3] & (1 << (r & 7))) === 0) continue;
       switch (t) {
-        case T.INT: rows[r][ci] = d.i64(); break;
+        case T.INT: {
+          const v = d.i64();
+          rows[r][ci] = intsAsNumbers ? toSafeNumber(v) : v;
+          break;
+        }
         case T.DECIMAL: rows[r][ci] = Number(d.i64()) / 1e6; break;
         case T.FLOAT: rows[r][ci] = d.f64(); break;
         case T.BOOL: rows[r][ci] = d.u8() !== 0; break;
