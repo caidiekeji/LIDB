@@ -230,6 +230,46 @@ fi
 LOG=$(read_log)
 BOOT=$(printf '%s\n' "$LOG" | grep -a "bootstrap API key (shown once)" | tail -1 || true)
 ADMIN=$(printf '%s\n' "$LOG" | grep -a "bootstrap admin account (shown once)" | tail -1 || true)
+# 从日志行里切出值本身：journal 会在前面加 "Dec 11 07:36:33 host lidb[pid]:"，
+# 所以按最后一个分隔符切，别按行首切。
+KEYVAL=$(printf '%s\n' "$BOOT" | sed -n 's/.*bootstrap API key (shown once):[[:space:]]*//p' | tail -1 | tr -d '[:space:]')
+PWVAL=$(printf '%s\n' "$ADMIN" | sed -n 's/.*bootstrap admin account (shown once):.*password=//p' | tail -1 | tr -d '[:space:]')
+
+# 凭据落盘：只打印在终端的话，nohup/CI/远程会话里滚一圈就没了——「装完拿不到账号密码」
+# 是所有安装路径上的通病，不是某一台机器的问题。这里在打印之外写一份 0600 root 的文件，
+# 并明确告诉用户它是一次性的、存好就删。已装过的库（库里已有账户与 Key）不会重印，
+# 此时不生成新文件，也不覆盖旧的。
+CREDS=$ETC/initial-credentials.txt
+if [ -n "$KEYVAL" ] || [ -n "$PWVAL" ]; then
+  (
+    umask 077
+    {
+      echo "# LIDB 初始凭据 —— 只在首次启动时产生一次，凭据本身无法再次查看"
+      echo "# 存进密码管理器后建议删除本文件：rm -f $CREDS"
+      echo "# 安装时间：$(date -Is 2>/dev/null || date)"
+      echo "# 主机：$(hostname 2>/dev/null || echo unknown)　版本：$("$PREFIX/bin/lidb" -version 2>/dev/null | head -1 || echo unknown)"
+      echo "# 管理面：https://127.0.0.1:$PORT（Bearer Key）　数据面：LIDBP :$PROTO（用户名+密码，无 TLS）"
+      echo
+      if [ -n "$KEYVAL" ]; then
+        echo "# 管理面 API Key（Authorization: Bearer <key>，admin 作用域）"
+        echo "api_key=$KEYVAL"
+        echo "api_key_fingerprint=$(printf %s "$KEYVAL" | sha256sum | cut -c1-12)"
+        echo
+      fi
+      if [ -n "$PWVAL" ]; then
+        echo "# 数据库账号（LIDBP 数据面；也可用来 POST /v2/auth/login 换会话 Key）"
+        echo "admin_username=admin"
+        echo "admin_password=$PWVAL"
+        echo
+      fi
+      echo "# 改密：$PREFIX/bin/lidbctl user passwd -name admin -addr https://127.0.0.1:$PORT -cacert $ETC/tls.crt -key <api_key>"
+      echo "# 忘了密码：停服务后 $PREFIX/bin/lidb -dir $DATA -enc-key-file $ETC/enc.key -reset-admin"
+    } > "$CREDS"
+    chmod 600 "$CREDS"
+    [ "$(id -u)" = "0" ] && chown root:root "$CREDS" 2>/dev/null || true
+  )
+fi
+
 echo
 say "安装完成（守护方式：$SERVICE_MODE）"
 echo "  二进制：$PREFIX/bin/{lidb,lidbctl}"
@@ -242,11 +282,34 @@ if [ "$SERVICE_MODE" = "systemd" ]; then
 else
   echo "  日志：  $PREFIX/logs/lidb.log"
 fi
-[ -n "$BOOT" ] && echo "  $BOOT"
+echo
+say "凭据"
 # 数据库不只有 Key：SQL 数据面（LIDBP）要的是用户名 + 密码，这条只打印一次。
 # 以前只打 Key，装完的人连不上库，还得自己去翻日志。
-[ -n "$ADMIN" ] && echo "  $ADMIN"
+if [ -n "$KEYVAL" ] || [ -n "$PWVAL" ]; then
+  [ -n "$KEYVAL" ] && echo "  API Key：$KEYVAL"
+  [ -n "$PWVAL" ] && echo "  admin　：username=admin password=$PWVAL"
+  echo "  以上同时写入 $CREDS（0600 root，存好到密码管理器后删掉它）"
+else
+  if [ -f "$CREDS" ]; then
+    echo "  库里已有账户与 Key，本次不重置、不重印；已有凭据继续有效，副本在 $CREDS"
+  else
+    echo "  库里已有账户与 Key，本次不重置、不重印（重装/升级不会改变凭据）。"
+    echo "  密码忘了：停服务后 $PREFIX/bin/lidb -dir $DATA -enc-key-file $ETC/enc.key -reset-admin"
+  fi
+fi
+
 echo
-echo "下一步：curl -sk https://127.0.0.1:$PORT/v2/health，再用 /v2/keys 签发业务 Key。"
-echo "连库（LIDBP :$PROTO）：username=admin，password 见上面那条 bootstrap admin account；"
-echo "  忘了密码：停服务后 $PREFIX/bin/lidb -dir $DATA -reset-admin 会重置并打印新密码。"
+say "下一步"
+echo "  探活：curl -sk https://127.0.0.1:$PORT/v2/health"
+echo "  签发业务 Key（别把上面的 admin Key 直接给应用）："
+echo "    $PREFIX/bin/lidbctl key add -name web -scope read -tables <表名> -ttl 720h \\"
+echo "      -addr https://127.0.0.1:$PORT -cacert $ETC/tls.crt -key <api_key>"
+echo "  连库（LIDBP :$PROTO）：username=admin + 上面的密码；Node 客户端见 clients/node/"
+
+echo
+say "安全检查（三步，装完就该做）"
+echo "  1) 改掉 admin 初始密码（它会留在 $CREDS 和系统日志里）："
+echo "     $PREFIX/bin/lidbctl user passwd -name admin -addr https://127.0.0.1:$PORT -cacert $ETC/tls.crt -key <api_key>"
+echo "  2) $PORT/$PROTO 默认监听 0.0.0.0：只给内网用就限防火墙来源；9729 无 TLS，别暴露公网"
+echo "  3) 自签证书：客户端要信任 $ETC/tls.crt（Node: NODE_EXTRA_CA_CERTS=$ETC/tls.crt；curl: --cacert）"
