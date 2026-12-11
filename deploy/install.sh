@@ -236,7 +236,12 @@ echo "  二进制：$PREFIX/bin/{lidb,lidbctl}"
 echo "  数据：  $DATA"
 echo "  密钥：  $ETC/{enc.key,audit.key,audit.anchor}（0600，禁止放回数据目录）"
 echo "  端点：  https://127.0.0.1:$PORT （LIDBP :$PROTO，无 TLS，仅内网）"
-echo "  日志：  $PREFIX/logs/lidb.log"
+# systemd 模式下 stdout 进 journal，$PREFIX/logs 是空的——照旧写文件路径等于给错地址。
+if [ "$SERVICE_MODE" = "systemd" ]; then
+  echo "  日志：  journalctl -u lidb -f（systemd 接管，不进文件）"
+else
+  echo "  日志：  $PREFIX/logs/lidb.log"
+fi
 [ -n "$BOOT" ] && echo "  $BOOT"
 # 数据库不只有 Key：SQL 数据面（LIDBP）要的是用户名 + 密码，这条只打印一次。
 # 以前只打 Key，装完的人连不上库，还得自己去翻日志。
