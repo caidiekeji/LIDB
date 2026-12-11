@@ -527,8 +527,38 @@ func (a *App) metrics(w http.ResponseWriter, _ *http.Request) {
 	_, _ = io.WriteString(w, b.String())
 }
 
+// sqlManagedTable 判断这张表是不是 SQL 建的表（catalog 里有 schema）。
+//
+// 为什么 KV 侧必须拦：SQL 行和 KV 文档共用同一份「表 + 主键」空间，SQL 行是按
+// schema 把列拼成 JSON 存的。对同主键做一次 KV PUT 会整份覆盖，schema 里的列就此
+// 消失，SQL 再查这行全是 NULL —— 数据没删、但内容没了，且没有任何报错。
+// 现在把这条路直接堵掉：SQL 表只能走 SQL 写。纯 KV 用法的表（没建过 schema）不受影响。
+func (a *App) sqlManagedTable(table string) bool {
+	if a.sql == nil {
+		return false
+	}
+	if sqlcore.IsReservedTable(table) {
+		return true
+	}
+	_, ok := a.sql.Columns(table)
+	return ok
+}
+
+// denySQLManaged 对 SQL 表上的 KV 写入给出可执行的错误，而不是静默覆盖。
+func (a *App) denySQLManaged(w http.ResponseWriter, table string) {
+	a.errs.Add(1)
+	writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]string{
+		"code":    "sql_managed_table",
+		"message": fmt.Sprintf("table %q is created by SQL: write it with INSERT/UPDATE via /v2/sql (the KV records API would overwrite whole rows and drop the columns the schema owns)", table),
+	}})
+}
+
 func (a *App) putRecord(w http.ResponseWriter, r *http.Request) {
 	table, id := r.PathValue("table"), r.PathValue("id")
+	if a.sqlManagedTable(table) {
+		a.denySQLManaged(w, table)
+		return
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
 	if err != nil {
 		fail(w, err)
@@ -586,6 +616,10 @@ func (a *App) getRecord(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) deleteRecord(w http.ResponseWriter, r *http.Request) {
 	table, id := r.PathValue("table"), r.PathValue("id")
+	if a.sqlManagedTable(table) {
+		a.denySQLManaged(w, table)
+		return
+	}
 	expect, err := expectOf(r)
 	if err != nil {
 		fail(w, err)
@@ -851,6 +885,10 @@ func (a *App) deleteRange(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	prefix := q.Get("prefix")
 	table := r.PathValue("table")
+	if a.sqlManagedTable(table) {
+		a.denySQLManaged(w, table)
+		return
+	}
 	if prefix == "" && q.Get("all") != "1" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]string{
 			"code": "invalid_argument", "message": "prefix is empty; pass all=1 explicitly to delete every record of the table"}})

@@ -29,12 +29,12 @@ type (
 	}
 
 	CreateTableStmt struct {
-		Name    string
-		IfNotExists bool          // CREATE TABLE IF NOT EXISTS：表在就静默成功，不报错也不改结构
-		IfNotEx map[string]ColDef // 按列名索引，保持声明顺序用 Cols
-		Cols    []ColDef
-		Primary string
-		FKs     []FKDef // 表级外键（支持多列）
+		Name        string
+		IfNotExists bool              // CREATE TABLE IF NOT EXISTS：表在就静默成功，不报错也不改结构
+		IfNotEx     map[string]ColDef // 按列名索引，保持声明顺序用 Cols
+		Cols        []ColDef
+		Primary     string
+		FKs         []FKDef // 表级外键（支持多列）
 	}
 	DropTableStmt struct {
 		Name     string
@@ -57,13 +57,27 @@ type (
 		Table       string
 		IfNotExists bool // CREATE INDEX IF NOT EXISTS：索引已在就静默成功
 		Cols        []string
-		Unique bool // CREATE UNIQUE INDEX：写入时强制唯一
+		Unique      bool // CREATE UNIQUE INDEX：写入时强制唯一
 	}
 	InsertStmt struct {
 		Table string
 		Cols  []string // 为空表示按表结构全部列
 		Rows  [][]Expr
 		Sel   Stmt // INSERT ... SELECT：非空时 Rows 由查询结果填充
+		// OnConflict 是 INSERT ... ON CONFLICT [(cols)] DO NOTHING / DO UPDATE SET ...。
+		// nil 表示没有这个子句（主键冲突照旧报错）。
+		OnConflict *ConflictClause
+	}
+
+	// ConflictClause 描述 UPSERT 的冲突处理。
+	// Cols 为冲突目标（必须是主键或唯一索引的列；为空=任意唯一冲突）。
+	// Do 取值：nothing / update。Do=update 时 Sets 是「冲突那一行怎么改」的赋值表。
+	ConflictClause struct {
+		Cols []string
+		Do   string
+		Sets []Assign
+		// Where 是 DO UPDATE ... WHERE 的过滤（nil 表示无条件更新）。
+		Where Expr
 	}
 	UpdateStmt struct {
 		Table string
@@ -87,6 +101,11 @@ type (
 		OrderBy  []OrderKey
 		Limit    int // -1 表示未指定
 		Offset   int
+		// LimitParam/OffsetParam：LIMIT $1 / OFFSET $2 的参数序号（0 表示没写）。
+		// 参数值在语句执行前解析成 Limit/Offset——这样执行期各条路径（提前截断、
+		// 索引提示、分页切片）都不用改成「可能是参数」，只在入口补一次。
+		LimitParam  int
+		OffsetParam int
 		// Windows 是 WINDOW 子句里定义的命名窗口：OVER w 按名字取这里的定义。
 		Windows map[string]*WindowSpec
 	}
@@ -106,11 +125,13 @@ type (
 	// UnionStmt 是集合运算：SELECT ... UNION [ALL] SELECT ...，可继续链式书写。
 	// Parts 至少两段；All[i] 表示 Parts[i] 与 Parts[i+1] 之间是不是 UNION ALL。
 	UnionStmt struct {
-		Parts   []Stmt
-		All     []bool
-		OrderBy []OrderKey
-		Limit   int
-		Offset  int
+		Parts       []Stmt
+		All         []bool
+		OrderBy     []OrderKey
+		Limit       int
+		Offset      int
+		LimitParam  int
+		OffsetParam int
 	}
 
 	// CTE 是 WITH 子句里的一条公共表表达式。
@@ -215,36 +236,36 @@ type OrderKey struct {
 	Desc bool
 }
 
-func (*CreateTableStmt) stmt()  {}
-func (*DropTableStmt) stmt()    {}
-func (*CreateIndexStmt) stmt()  {}
-func (*InsertStmt) stmt()       {}
-func (*UpdateStmt) stmt()       {}
-func (*DeleteStmt) stmt()       {}
-func (*SelectStmt) stmt()       {}
-func (*BeginStmt) stmt()        {}
-func (*SetIsolationStmt) stmt() {}
-func (*CommitStmt) stmt()       {}
-func (*RollbackStmt) stmt()     {}
-func (*SetStmt) stmt()          {}
-func (*ShowStmt) stmt()         {}
-func (*DescribeStmt) stmt()     {}
-func (*NoopStmt) stmt()         {}
-func (*AnalyzeStmt) stmt()      {}
-func (*ExplainStmt) stmt()      {}
-func (*UnionStmt) stmt()        {}
-func (*WithStmt) stmt()         {}
-func (*AlterStmt) stmt()        {}
-func (*SavepointStmt) stmt()    {}
-func (*CreateDBStmt) stmt()     {}
-func (*DropDBStmt) stmt()       {}
-func (*ShowDBsStmt) stmt()      {}
-func (*UseDBStmt) stmt()        {}
-func (*ShowTablesStmt) stmt()   {}
-func (*CreateRoleStmt) stmt()   {}
-func (*DropRoleStmt) stmt()     {}
-func (*GrantStmt) stmt()        {}
-func (*ShowGrantsStmt) stmt()   {}
+func (*CreateTableStmt) stmt()    {}
+func (*DropTableStmt) stmt()      {}
+func (*CreateIndexStmt) stmt()    {}
+func (*InsertStmt) stmt()         {}
+func (*UpdateStmt) stmt()         {}
+func (*DeleteStmt) stmt()         {}
+func (*SelectStmt) stmt()         {}
+func (*BeginStmt) stmt()          {}
+func (*SetIsolationStmt) stmt()   {}
+func (*CommitStmt) stmt()         {}
+func (*RollbackStmt) stmt()       {}
+func (*SetStmt) stmt()            {}
+func (*ShowStmt) stmt()           {}
+func (*DescribeStmt) stmt()       {}
+func (*NoopStmt) stmt()           {}
+func (*AnalyzeStmt) stmt()        {}
+func (*ExplainStmt) stmt()        {}
+func (*UnionStmt) stmt()          {}
+func (*WithStmt) stmt()           {}
+func (*AlterStmt) stmt()          {}
+func (*SavepointStmt) stmt()      {}
+func (*CreateDBStmt) stmt()       {}
+func (*DropDBStmt) stmt()         {}
+func (*ShowDBsStmt) stmt()        {}
+func (*UseDBStmt) stmt()          {}
+func (*ShowTablesStmt) stmt()     {}
+func (*CreateRoleStmt) stmt()     {}
+func (*DropRoleStmt) stmt()       {}
+func (*GrantStmt) stmt()          {}
+func (*ShowGrantsStmt) stmt()     {}
 func (*CreateFulltextStmt) stmt() {}
 func (*MatchExpr) expr()          {}
 
@@ -271,6 +292,9 @@ type (
 	BinaryExpr struct {
 		Op   string // = <> < <= > >= + - * / % AND OR LIKE
 		L, R Expr
+		// Escape 是 LIKE ... ESCAPE 'c' 里的转义符表达式（仅 like/notlike 有效，nil 表示不转义）。
+		// SQL 标准不给默认转义符，所以这里也不默认反斜杠：有没有转义只看用户写没写 ESCAPE。
+		Escape Expr
 	}
 	InExpr struct {
 		X    Expr
@@ -293,12 +317,18 @@ type (
 		Not bool
 	}
 	FuncExpr struct {
-		Name     string // count / sum / avg / min / max / lag / lead，或 Scalar 为真时的内置标量函数
+		Name     string // count / sum / avg / min / max / group_concat / lag / lead，或 Scalar 为真时的内置标量函数
 		Arg      Expr   // 第一个参数；COUNT(*) 时为 nil
-		Args     []Expr // 全部参数（LAG/LEAD 的 offset、default 也在这里）
+		Args     []Expr // 全部参数（LAG/LEAD 的 offset、default；GROUP_CONCAT 的分隔符也在这里）
 		Star     bool
-		Distinct bool // COUNT(DISTINCT x) / SUM(DISTINCT x)
+		Distinct bool // COUNT(DISTINCT x) / SUM(DISTINCT x) / GROUP_CONCAT(DISTINCT x)
 		Scalar   bool // 标量函数（version/now/current_schema 等）
+		// HasElse：CASE 表达式专用。CASE 在解析期被降成内部函数 __case（Args 是
+		// 「条件, 结果, 条件, 结果, ...」两两成对），HasElse 表示 Args 末尾还挂一个 ELSE 分支。
+		// 降成函数节点而不是新加 AST 类型，是因为这颗引擎里有二十多处按类型遍历表达式的
+		// 代码（列解析、子查询检测、索引选择、危险语句判定）——加新类型要逐个补，
+		// 漏一个的表现是「CASE 里的列解析不到」，而按函数节点走，那些遍历天然就能进去。
+		HasElse bool
 	}
 	// SubqueryExpr 是表达式位置上的 (SELECT ...)，标量语义：取一行一列。
 	SubqueryExpr struct{ Sel Stmt }
@@ -369,7 +399,7 @@ func (*BoundInExpr) expr()  {}
 // AggName 判断函数名是否是聚合函数，解析阶段用它校验位置是否合法。
 func AggName(name string) bool {
 	switch name {
-	case "count", "sum", "avg", "min", "max":
+	case "count", "sum", "avg", "min", "max", "group_concat":
 		return true
 	}
 	return false

@@ -42,7 +42,11 @@ func exprString(e Expr) string {
 	case *UnaryExpr:
 		return x.Op + " " + exprString(x.X)
 	case *BinaryExpr:
-		return exprString(x.L) + " " + strings.ToUpper(x.Op) + " " + exprString(x.R)
+		out := exprString(x.L) + " " + strings.ToUpper(x.Op) + " " + exprString(x.R)
+		if x.Escape != nil {
+			out += " ESCAPE " + exprString(x.Escape)
+		}
+		return out
 	case *InExpr:
 		parts := make([]string, len(x.List))
 		for i, it := range x.List {
@@ -71,6 +75,24 @@ func exprString(e Expr) string {
 		}
 		return exprString(x.X) + " IS NULL"
 	case *FuncExpr:
+		if x.Name == "__case" {
+			// 内部函数名不该漏到用户面前（列名、EXPLAIN、错误信息都走这里）
+			var b strings.Builder
+			b.WriteString("CASE")
+			n := len(x.Args)
+			limit := n
+			if x.HasElse {
+				limit = n - 1
+			}
+			for i := 0; i+1 < limit; i += 2 {
+				b.WriteString(" WHEN " + exprString(x.Args[i]) + " THEN " + exprString(x.Args[i+1]))
+			}
+			if x.HasElse {
+				b.WriteString(" ELSE " + exprString(x.Args[n-1]))
+			}
+			b.WriteString(" END")
+			return b.String()
+		}
 		args := make([]string, 0, len(x.Args))
 		for _, a := range x.Args {
 			args = append(args, exprString(a))

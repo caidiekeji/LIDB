@@ -267,6 +267,11 @@ func isTxControl(st Stmt) bool {
 }
 
 func (s *Session) execStmt(st Stmt, args []Value) (*Result, error) {
+	// LIMIT/OFFSET 允许写参数（分页接口不该把用户输入拼进 SQL）。在分发之前统一换算成
+	// 整数，后面所有执行路径（提前截断、索引提示、切片）都不用知道「这可能是参数」。
+	if err := resolveLimitParams(st, args); err != nil {
+		return nil, err
+	}
 	// 表级权限在分发之前判：拦在「语句开始执行」这一步，不给半执行留窗口。
 	if err := s.authorize(st); err != nil {
 		return nil, err
@@ -666,6 +671,9 @@ func (s *Session) insert(x *InsertStmt, args []Value) (*Result, error) {
 			return nil, &ErrNoColumn{Name: c, Table: x.Table}
 		}
 	}
+	if x.OnConflict != nil {
+		return s.insertUpsert(x, sc, cols, args)
+	}
 
 	// 事务内保持逐行写入：同一语句里后面的行必须能看到前面的行（自引用插入、
 	// 以及「同一事务里重复插同一条要当场报错」都依赖 overlay 里已有的写）。
@@ -719,6 +727,185 @@ func (s *Session) insert(x *InsertStmt, args []Value) (*Result, error) {
 	return s.insertBatch(x.Table, sc, ops)
 }
 
+// insertUpsert 执行 INSERT ... ON CONFLICT DO NOTHING / DO UPDATE。
+//
+// 语义与 PG 对齐（本引擎能表达的部分）：
+//   - DO NOTHING：命中冲突就跳过，不计入 affected；
+//   - DO UPDATE：在「已存在那一行」的基础上按 SET 改，SET 里的列引用指向旧行；
+//     冲突目标只支持主键（多列唯一索引冲突要按索引反查，暂不支持，直接报错而不是猜）。
+//
+// 一行一个写操作（不做批提交）：UPSERT 的每一行都依赖「刚写入的行读得到」，
+// 同一语句里接连两行撞同一个主键时，第二行必须看到第一行的结果。
+func (s *Session) insertUpsert(x *InsertStmt, sc *Schema, cols []string, args []Value) (*Result, error) {
+	cc := x.OnConflict
+	if len(cc.Cols) > 0 {
+		if len(cc.Cols) != 1 || !strings.EqualFold(cc.Cols[0], sc.Primary) {
+			return nil, fmt.Errorf("sql: ON CONFLICT target must be the primary key %q (conflict on other unique indexes is not supported yet)", sc.Primary)
+		}
+	}
+	for _, a := range cc.Sets {
+		if _, ok := sc.colType(a.Col); !ok {
+			return nil, &ErrNoColumn{Name: a.Col, Table: x.Table}
+		}
+	}
+	var written, skipped int64
+	for _, exprs := range x.Rows {
+		vals, err := s.insertValues(sc, cols, exprs, args)
+		if err != nil {
+			return nil, err
+		}
+		id, doc, err := s.buildRow(sc, vals)
+		if err != nil {
+			return nil, err
+		}
+		existing, gerr := s.get(x.Table, id)
+		switch {
+		case errors.Is(gerr, ErrNotFound):
+			if err := s.validateConstraints(sc, vals, ""); err != nil {
+				return nil, err
+			}
+			if err := s.checkForeignKeys(sc, vals); err != nil {
+				return nil, err
+			}
+			if _, err := s.write(x.Table, id, doc, 0); err != nil {
+				return nil, err
+			}
+			written++
+		case gerr != nil:
+			return nil, gerr
+		default: // 已存在
+			if cc.Do == "nothing" {
+				skipped++
+				continue
+			}
+			cur := sc.typedVals(existing.Doc)
+			for _, a := range cc.Sets {
+				v, err := eval(a.Expr, cur, args)
+				if err != nil {
+					return nil, err
+				}
+				cv, err := Coerce(v, mustType(sc, a.Col))
+				if err != nil {
+					return nil, fmt.Errorf("sql: column %q: %v", a.Col, err)
+				}
+				cur[a.Col] = cv
+			}
+			if cc.Where != nil {
+				t, known, err := evalBool(cc.Where, cur, args)
+				if err != nil {
+					return nil, err
+				}
+				if !known || !t {
+					skipped++
+					continue
+				}
+			}
+			if err := s.validateConstraints(sc, cur, id); err != nil {
+				return nil, err
+			}
+			if err := s.checkForeignKeys(sc, cur); err != nil {
+				return nil, err
+			}
+			if err := s.applyDefaults(sc, cur, args); err != nil {
+				return nil, err
+			}
+			_, newDoc, err := s.buildRow(sc, cur)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := s.write(x.Table, id, newDoc, int64(existing.Ts)); err != nil {
+				return nil, err
+			}
+			written++
+		}
+	}
+	return &Result{Tag: fmt.Sprintf("INSERT 0 %d", written), Affected: written}, nil
+}
+
+// paramInt 把一个参数取成非负整数（LIMIT/OFFSET 用）。
+func paramInt(args []Value, n int, what string) (int, error) {
+	if n <= 0 || n > len(args) {
+		return 0, fmt.Errorf("sql: missing value for parameter $%d (%s)", n, what)
+	}
+	v := args[n-1]
+	if v.IsNull() {
+		return 0, fmt.Errorf("sql: %s must not be NULL", what)
+	}
+	if v.K != KInt || v.I < 0 {
+		return 0, fmt.Errorf("sql: %s must be a non-negative integer, got %s", what, v.Text())
+	}
+	return int(v.I), nil
+}
+
+// resolveLimitParams 把语句树里 LIMIT $n / OFFSET $n 解析成具体整数。
+func resolveLimitParams(st Stmt, args []Value) error {
+	switch x := st.(type) {
+	case *SelectStmt:
+		if x.LimitParam > 0 {
+			n, err := paramInt(args, x.LimitParam, "LIMIT")
+			if err != nil {
+				return err
+			}
+			x.Limit, x.LimitParam = n, 0
+		}
+		if x.OffsetParam > 0 {
+			n, err := paramInt(args, x.OffsetParam, "OFFSET")
+			if err != nil {
+				return err
+			}
+			x.Offset, x.OffsetParam = n, 0
+		}
+		if x.FromSub != nil {
+			if err := resolveLimitParams(x.FromSub, args); err != nil {
+				return err
+			}
+		}
+		for _, j := range x.Joins {
+			if j.Sub != nil {
+				if err := resolveLimitParams(j.Sub, args); err != nil {
+					return err
+				}
+			}
+		}
+	case *UnionStmt:
+		for _, part := range x.Parts {
+			if err := resolveLimitParams(part, args); err != nil {
+				return err
+			}
+		}
+		if x.LimitParam > 0 {
+			n, err := paramInt(args, x.LimitParam, "LIMIT")
+			if err != nil {
+				return err
+			}
+			x.Limit, x.LimitParam = n, 0
+		}
+		if x.OffsetParam > 0 {
+			n, err := paramInt(args, x.OffsetParam, "OFFSET")
+			if err != nil {
+				return err
+			}
+			x.Offset, x.OffsetParam = n, 0
+		}
+	case *WithStmt:
+		for _, c := range x.CTEs {
+			if err := resolveLimitParams(c.Sel, args); err != nil {
+				return err
+			}
+		}
+		if x.Body != nil {
+			return resolveLimitParams(x.Body, args)
+		}
+	case *ExplainStmt:
+		return resolveLimitParams(x.Inner, args)
+	case *InsertStmt:
+		if x.Sel != nil {
+			return resolveLimitParams(x.Sel, args)
+		}
+	}
+	return nil
+}
+
 // insertChunk 是引擎单批的上限（engine.MaxBatchOps）。超过就分批发，并在错误里
 // 如实报告「已经提交了多少行」——分批之间不原子，不能让调用方以为整条语句回滚了。
 const insertChunk = 1000
@@ -758,24 +945,34 @@ func (s *Session) insertBatch(table string, sc *Schema, ops []WriteOp) (*Result,
 
 // buildInsertRow 把一行 VALUES 变成 (主键, 文档)，并跑完那条行要过的所有校验：
 // 列值/DEFAULT、类型、NOT NULL/UNIQUE/CHECK、外键、以及「主键是否已存在」。
-func (s *Session) buildInsertRow(x *InsertStmt, sc *Schema, cols []string, exprs []Expr, args []Value) (string, json.RawMessage, error) {
+// insertValues 把一条 VALUES 行算成「列 -> 值」，补 DEFAULT，但不落盘也不查重。
+// INSERT 与 UPSERT 共用这一段：两者的区别只在「主键已存在时怎么办」。
+func (s *Session) insertValues(sc *Schema, cols []string, exprs []Expr, args []Value) (map[string]Value, error) {
 	if len(exprs) != len(cols) {
-		return "", nil, fmt.Errorf("sql: INSERT has %d columns but %d values", len(cols), len(exprs))
+		return nil, fmt.Errorf("sql: INSERT has %d columns but %d values", len(cols), len(exprs))
 	}
 	vals := make(map[string]Value, len(cols))
 	for i, e := range exprs {
 		v, err := eval(e, nil, args)
 		if err != nil {
-			return "", nil, err
+			return nil, err
 		}
 		cv, err := Coerce(v, mustType(sc, cols[i]))
 		if err != nil {
-			return "", nil, fmt.Errorf("sql: column %q: %v", cols[i], err)
+			return nil, fmt.Errorf("sql: column %q: %v", cols[i], err)
 		}
 		vals[cols[i]] = cv
 	}
 	// 没写的列如果有 DEFAULT，就按默认值补上（不是留 NULL）
 	if err := s.applyDefaults(sc, vals, args); err != nil {
+		return nil, err
+	}
+	return vals, nil
+}
+
+func (s *Session) buildInsertRow(x *InsertStmt, sc *Schema, cols []string, exprs []Expr, args []Value) (string, json.RawMessage, error) {
+	vals, err := s.insertValues(sc, cols, exprs, args)
+	if err != nil {
 		return "", nil, err
 	}
 	id, doc, err := s.buildRow(sc, vals)
@@ -1278,6 +1475,10 @@ func selectColumns(sc *Schema, items []SelectItem) []string {
 		case *ColExpr:
 			out = append(out, e.Name)
 		case *FuncExpr:
+			if e.Name == "__case" {
+				out = append(out, "case")
+				continue
+			}
 			out = append(out, e.Name)
 		default:
 			if it.Alias != "" {

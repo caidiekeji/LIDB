@@ -43,6 +43,9 @@ func (s *Session) userTables() ([]string, error) {
 	return out, nil
 }
 
+// IsReservedTable 暴露给上层（KV 侧）判断系统表：这些表一律不许走 KV 写。
+func IsReservedTable(name string) bool { return isReservedTable(name) }
+
 // isReservedTable 判断是不是系统表：当前名和更名前的老名都算。
 func isReservedTable(name string) bool {
 	lower := strings.ToLower(name)

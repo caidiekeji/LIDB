@@ -370,13 +370,14 @@ curl -s -X POST http://127.0.0.1:9712/v2/sql \
 | 能力 | 说明 |
 |---|---|
 | 类型系统 | `int`、`float`、`text`、`bool`、`json`、**`decimal`**（定点，1e6 标度，加减乘除与 SUM/AVG 精确到 6 位）、**`date` / `timestamp`**（真校验：`2026-02-30` 直接报错，值规范化成 ISO 文本） |
-| 表达式 | 算术与比较、`LIKE` / `IN` / `BETWEEN` / `IS [NOT] NULL`、**`||` 字符串连接**（任一侧为 NULL 结果为 NULL，与 SQL 标准一致）、`$1` 参数占位 |
+| 表达式 | 算术与比较、`LIKE` / `IN` / `BETWEEN` / `IS [NOT] NULL`、**`||` 字符串连接**（任一侧为 NULL 结果为 NULL，与 SQL 标准一致）、**`CASE WHEN … THEN … [ELSE] END`（搜索形与 `CASE x WHEN v` 简易形，只求值命中分支）**、**`LIKE … ESCAPE 'c'`**（转义符须单字符；不写则反斜杠不是转义符，与标准一致）、`$1` 参数占位，**`LIMIT $1 OFFSET $1` 参数化分页** |
 | 约束 | `PRIMARY KEY`、`NOT NULL`、**`DEFAULT`**（INSERT 缺列时补值，`ALTER ADD COLUMN` 回填存量行）、`UNIQUE`、**`CREATE UNIQUE INDEX`（含复合，写入时真判重）**、`CHECK (expr)`（按行求值）、`REFERENCES 父表(列)` 与**表级多列外键 `FOREIGN KEY (a,b) REFERENCES t(x,y)`**，`ON DELETE RESTRICT / CASCADE / SET NULL / SET DEFAULT` 都会真的沿外键图传播（默认值指回被删行时当场报错，不会写出悬空引用）、**`DEFERRABLE INITIALLY DEFERRED`**（延迟到 `COMMIT` 统一验，先插子行后插父行能过；自动提交下仍立即检查，与 PG 一致） |
 | 连接 | `INNER` / `LEFT` / **`RIGHT` / `FULL` / `CROSS`** JOIN，可连续多表；`ON` 为等值条件的 `AND` 组合；**外连接按书写顺序执行**（换序会改变语义，EXPLAIN 里会写明） |
 | 子查询 | `IN` / `EXISTS` / 标量子查询，**非关联的一次算完，关联的逐行绑定外层值**（按外层键值缓存，重复键不重算；内外层同名列不会串味） |
 | CTE / 集合 | `WITH a AS (...), b AS (...)`（物化成会话内临时表，被引用两次也只算一次）、**`WITH RECURSIVE`**（`base UNION [ALL] 递归段`，工作表现在 + 迭代求值，`UNION` 去重可终止环，轮次上限 1000、行数上限 20 万，超了明确报错而不是卡死）、**`WITH … INSERT/UPDATE/DELETE`**（CTE 在 DML 的子查询里可见）、`UNION` / `UNION ALL`（列数校验、链上出现一次非 `ALL` 就整体去重、末尾 `ORDER BY` 可用序号） |
 | 窗口函数 | `ROW_NUMBER / RANK / DENSE_RANK / COUNT / SUM / AVG / MIN / MAX / LAG / LEAD`，支持 `PARTITION BY`、**命名窗口 `WINDOW w AS (...)` + `OVER w`**、**`ROWS` / `RANGE` 帧**（`RANGE` 支持带偏移的值域帧：`RANGE BETWEEN 5000 PRECEDING AND CURRENT ROW`，降序时偏移方向跟着翻转；多列/文本排序键没有可定义的加减，明确报错），累计帧走前缀和 |
-| 分组 | `GROUP BY` + `HAVING`（可含聚合）、`COUNT(DISTINCT col)`，`ORDER BY` 支持别名、限定名与数字序号 |
+| 分组 | `GROUP BY <列>` + `HAVING`（可含聚合）、`COUNT(DISTINCT col)`、**`GROUP_CONCAT(col[, 'sep'])` 与 `GROUP_CONCAT(DISTINCT col)`（空集返回 NULL）**，`ORDER BY` 支持别名、限定名与数字序号。`GROUP BY` 只接受列名——表达式/别名/序号明确不支持 |
+| 写入冲突 | `INSERT … ON CONFLICT [(主键)] DO NOTHING` / `DO UPDATE SET …[WHERE …]`（`SET`/`WHERE` 里的列引用指向旧行）；冲突目标只支持主键，写别的唯一索引直接报错。**KV 接口不能写 SQL 表**：对建过 schema 的表 `PUT/DELETE /v2/tables/{t}/records/{id}` 返回 409 `sql_managed_table`（两边共用主键空间，KV 整份覆盖会把 schema 的列吃掉，0.30.3 起直接拦掉） |
 | 隔离级别 | `BEGIN ISOLATION LEVEL READ COMMITTED / REPEATABLE READ / SERIALIZABLE`、`SET TRANSACTION ISOLATION LEVEL …`。`REPEATABLE READ` / `SERIALIZABLE` 在 `BEGIN` 时定格一个提交序号，事务内所有读（点查、全表扫、索引扫、TTL 判定）都看这个视图；写冲突靠提交时的前置版本校验发现。`READ UNCOMMITTED` 明确拒绝——本引擎从不暴露未提交行，假装支持才是骗人 |
 | 计数与扫描 | `COUNT(*)` 按前缀数键（不解码文档）；`COUNT(列)` / `COUNT(DISTINCT 列)` 在记录原始字节里精确取列（覆盖索引式计数）；翻页、索引查询、计数都在**分片间并行**。单分片内仍是单线程顺序扫，这是 LSM 的读路径决定的 |
 | 优化器 | 真有一个**基于代价的连接顺序搜索**：`joinplan.go` 把 WHERE 拆成合取项、按引用表算可达边，`n ≤ 8` 时用子集 DP 枚举连接顺序，代价模型是「行处理次数」（全表扫=行数、主键点查=1/行、索引等值、哈希建表+探测+输出，选择率取两侧 distinct 倒数较大者，无统计时按 1000 行 / 10%）；>8 张表退回书写顺序；**含外连接时锁死书写顺序**；`ANALYZE` 采到的行数与 distinct 数会进入代价 |
@@ -729,6 +730,7 @@ tools/legacyfixture/      造一个更名前的库目录，用来验 `-migrate`
 | 文件 | 内容 |
 |---|---|
 | `USAGE.md` | 安装、启动、HTTP 接口、SQL 用法（面向使用者） |
+| [`docs/SQL-SUPPORT.md`](docs/SQL-SUPPORT.md) | **SQL 支持矩阵**：逐条写清能跑 / 不能跑、报什么错、以及 KV 与 SQL 的边界 |
 | `docs/PLAN.md` / `docs/DATABASE-DEV.md` | 目标与取舍、完整开发过程（需求演变、磁盘格式、踩过的坑） |
 | `docs/PROTOCOL.md` | LIDBP/1 线协议规范；`docs/PROTOCOL-BENCH.md` 是与 PG 线协议的实测对照 |
 | `docs/COMPARISON.md` | 与成熟数据库的逐项对照，含「明确未达项与原因」 |

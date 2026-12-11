@@ -129,7 +129,22 @@ func eval(e Expr, row map[string]Value, args []Value) (Value, error) {
 			if l.IsNull() || r.IsNull() {
 				return NullVal(), nil
 			}
-			m := likeMatch(l.Text(), r.Text())
+			var esc byte
+			if x.Escape != nil {
+				ev, err := eval(x.Escape, row, args)
+				if err != nil {
+					return NullVal(), err
+				}
+				if ev.IsNull() {
+					return NullVal(), nil
+				}
+				et := ev.Text()
+				if utf8.RuneCountInString(et) != 1 {
+					return NullVal(), fmt.Errorf("sql: ESCAPE must be a single character, got %q", et)
+				}
+				esc = et[0]
+			}
+			m := likeMatchEsc(l.Text(), r.Text(), esc)
 			if x.Op == "notlike" {
 				m = !m
 			}
@@ -239,6 +254,9 @@ func eval(e Expr, row map[string]Value, args []Value) (Value, error) {
 		}
 		return BoolVal(is), nil
 	case *FuncExpr:
+		if x.Name == "__case" {
+			return evalCase(x, row, args)
+		}
 		if x.Scalar {
 			return evalFunc(x, row, args)
 		}
@@ -250,6 +268,51 @@ func eval(e Expr, row map[string]Value, args []Value) (Value, error) {
 		return x.Fn(row)
 	}
 	return NullVal(), fmt.Errorf("sql: cannot evaluate expression")
+}
+
+// evalCase 求值 CASE（内部函数 __case）：Args 两两成对（条件, 结果），HasElse 时末尾是 ELSE。
+// 只求值命中的那个 THEN——CASE 的意义就在这里：没走到的分支不该报错（例如除以零）。
+func evalCase(f *FuncExpr, row map[string]Value, args []Value) (Value, error) {
+	n := len(f.Args)
+	limit := n
+	if f.HasElse {
+		limit = n - 1
+	}
+	for i := 0; i+1 < limit; i += 2 {
+		t, known, err := evalBool(f.Args[i], row, args)
+		if err != nil {
+			return NullVal(), err
+		}
+		if known && t {
+			return eval(f.Args[i+1], row, args)
+		}
+	}
+	if f.HasElse {
+		return eval(f.Args[n-1], row, args)
+	}
+	return NullVal(), nil
+}
+
+// evalCaseGroup 是 CASE 在聚合/分组上下文里的版本：分支里可以再套聚合（SUM(CASE ...)）。
+func evalCaseGroup(f *FuncExpr, rows []Row, sc *Schema, first map[string]Value, args []Value) (Value, error) {
+	n := len(f.Args)
+	limit := n
+	if f.HasElse {
+		limit = n - 1
+	}
+	for i := 0; i+1 < limit; i += 2 {
+		t, known, err := evalGroupBool(f.Args[i], rows, sc, first, args)
+		if err != nil {
+			return NullVal(), err
+		}
+		if known && t {
+			return evalGroupExpr(f.Args[i+1], rows, sc, first, args)
+		}
+	}
+	if f.HasElse {
+		return evalGroupExpr(f.Args[n-1], rows, sc, first, args)
+	}
+	return NullVal(), nil
 }
 
 // Version 是 version() 返回的字符串，启动时由 cmd 注入真实版本号。
@@ -597,10 +660,29 @@ func roundDiv(a, b int64) int64 {
 }
 
 // likeMatch 实现 LIKE：% 任意长，_ 单字符。大小写敏感，与 MySQL 默认相反、与 PG 一致。
-func likeMatch(s, pat string) bool {
+func likeMatch(s, pat string) bool { return likeMatchEsc(s, pat, 0) }
+
+// likeMatchEsc 是带转义符的 LIKE。esc=0 表示不转义（SQL 标准没有默认转义符）。
+// 转义符后面那个字符按字面比较，所以能搜到 _ / % 本身。
+func likeMatchEsc(s, pat string, esc byte) bool {
 	// 双指针回溯，避免把 pattern 转正则（正则元字符会带来转义问题）
 	si, pi, star, mark := 0, 0, -1, 0
 	for si < len(s) {
+		if esc != 0 && pi < len(pat) && pat[pi] == esc && pi+1 < len(pat) {
+			// 转义符 + 下一个字符：按字面比较这两个字符里的后一个
+			if pat[pi+1] == s[si] {
+				si++
+				pi += 2
+				continue
+			}
+			if star >= 0 {
+				pi = star + 1
+				mark++
+				si = mark
+				continue
+			}
+			return false
+		}
 		if pi < len(pat) && (pat[pi] == '_' || pat[pi] == s[si]) {
 			si++
 			pi++
@@ -803,6 +885,9 @@ func containsFold(list []string, s string) bool {
 func evalGroupExpr(e Expr, rows []Row, sc *Schema, first map[string]Value, args []Value) (Value, error) {
 	switch x := e.(type) {
 	case *FuncExpr:
+		if x.Name == "__case" {
+			return evalCaseGroup(x, rows, sc, first, args)
+		}
 		if !x.Scalar {
 			return evalAgg(x, rows, sc)
 		}
@@ -927,6 +1012,27 @@ func evalAgg(e Expr, rows []Row, sc *Schema) (Value, error) {
 		}
 		if x.Distinct {
 			vals = dedupeValues(vals)
+		}
+		if x.Name == "group_concat" {
+			// 第二参数是分隔符（常量），不写默认逗号；空集返回 NULL，跟 MySQL/SQLite 一致。
+			sep := ","
+			if len(x.Args) > 1 {
+				sv, err := eval(x.Args[1], nil, nil)
+				if err != nil {
+					return NullVal(), err
+				}
+				if !sv.IsNull() {
+					sep = sv.Text()
+				}
+			}
+			if len(vals) == 0 {
+				return NullVal(), nil
+			}
+			parts := make([]string, len(vals))
+			for i, v := range vals {
+				parts[i] = v.Text()
+			}
+			return TextVal(strings.Join(parts, sep)), nil
 		}
 		return aggregateValues(x.Name, vals, len(rows), x.Star)
 	}

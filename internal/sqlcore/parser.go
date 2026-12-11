@@ -1078,6 +1078,9 @@ func (p *Parser) parseInsert() (Stmt, error) {
 			return nil, err
 		}
 		st.Sel = sel
+		if err := p.parseOnConflict(st); err != nil {
+			return nil, err
+		}
 		return st, nil
 	case "values":
 	default:
@@ -1111,7 +1114,85 @@ func (p *Parser) parseInsert() (Stmt, error) {
 		}
 		break
 	}
+	if err := p.parseOnConflict(st); err != nil {
+		return nil, err
+	}
 	return st, nil
+}
+
+// parseOnConflict 解析 UPSERT 子句：
+//
+//	ON CONFLICT [(col, ...)] DO NOTHING
+//	ON CONFLICT [(col, ...)] DO UPDATE SET c = expr [, ...] [WHERE ...]
+//
+// 没有这个子句时主键冲突照旧报错；有了它，冲突行按 DO 的动作处理（同一语句内原子）。
+func (p *Parser) parseOnConflict(st *InsertStmt) error {
+	if !p.acceptKw("on") {
+		return nil
+	}
+	if err := p.expectKw("conflict"); err != nil {
+		return err
+	}
+	cc := &ConflictClause{}
+	if p.acceptPunct("(") {
+		for {
+			col, err := p.ident()
+			if err != nil {
+				return err
+			}
+			cc.Cols = append(cc.Cols, col)
+			if p.acceptPunct(",") {
+				continue
+			}
+			break
+		}
+		if err := p.expectPunct(")"); err != nil {
+			return err
+		}
+	}
+	if err := p.expectKw("do"); err != nil {
+		return err
+	}
+	switch {
+	case p.acceptKw("nothing"):
+		cc.Do = "nothing"
+	case p.isKw("update"):
+		p.i++
+		if err := p.expectKw("set"); err != nil {
+			return err
+		}
+		for {
+			col, err := p.ident()
+			if err != nil {
+				return err
+			}
+			if p.peek().Kind != TokOp || p.peek().Text != "=" {
+				return p.errf("expected = in SET")
+			}
+			p.i++
+			e, err := p.parseExpr()
+			if err != nil {
+				return err
+			}
+			cc.Sets = append(cc.Sets, Assign{Col: col, Expr: e})
+			if p.acceptPunct(",") {
+				continue
+			}
+			break
+		}
+		cc.Do = "update"
+		if p.acceptKw("where") {
+			w, err := p.parseExpr()
+			if err != nil {
+				return err
+			}
+			cc.Where = w
+		}
+	default:
+		return p.errf("expected NOTHING or UPDATE after DO")
+	}
+	st.OnConflict = cc
+	return nil
 }
 
 func (p *Parser) parseUpdate() (Stmt, error) {
@@ -1678,24 +1759,48 @@ func (p *Parser) parseSelectTail(st *SelectStmt) error {
 		}
 	}
 	if p.acceptKw("limit") {
-		n, err := p.intLit()
-		if err != nil {
-			return err
+		if p.peek().Kind == TokParam {
+			n, err := p.paramRef()
+			if err != nil {
+				return err
+			}
+			st.LimitParam = n
+		} else {
+			n, err := p.intLit()
+			if err != nil {
+				return err
+			}
+			st.Limit = n
 		}
-		st.Limit = n
 		if p.acceptKw("offset") {
+			if p.peek().Kind == TokParam {
+				o, err := p.paramRef()
+				if err != nil {
+					return err
+				}
+				st.OffsetParam = o
+			} else {
+				o, err := p.intLit()
+				if err != nil {
+					return err
+				}
+				st.Offset = o
+			}
+		}
+	} else if p.acceptKw("offset") {
+		if p.peek().Kind == TokParam {
+			o, err := p.paramRef()
+			if err != nil {
+				return err
+			}
+			st.OffsetParam = o
+		} else {
 			o, err := p.intLit()
 			if err != nil {
 				return err
 			}
 			st.Offset = o
 		}
-	} else if p.acceptKw("offset") {
-		o, err := p.intLit()
-		if err != nil {
-			return err
-		}
-		st.Offset = o
 	}
 	return nil
 }
@@ -1772,6 +1877,26 @@ func (p *Parser) intLit() (int, error) {
 
 // ---------- 表达式 ----------
 
+// paramRef 吃掉一个参数占位符（$n 或 ?）并返回它的 1 起序号。
+// LIMIT/OFFSET 这类「只收整数」的位置也要支持参数化——分页接口把用户输入
+// 直接拼进 SQL 是注入面，这里让调用方老老实实走参数。
+func (p *Parser) paramRef() (int, error) {
+	t := p.peek()
+	if t.Kind != TokParam {
+		return 0, p.errf("expected a number or a parameter here")
+	}
+	p.i++
+	if t.Text == "?" {
+		p.nparam++
+		return p.nparam, nil
+	}
+	v, err := strconv.Atoi(t.Text)
+	if err != nil || v <= 0 {
+		return 0, p.errf("bad parameter %q", t.Text)
+	}
+	return v, nil
+}
+
 func (p *Parser) parseExpr() (Expr, error) { return p.parseOr() }
 
 func (p *Parser) parseOr() (Expr, error) {
@@ -1847,7 +1972,15 @@ func (p *Parser) parseCmp() (Expr, error) {
 			if err != nil {
 				return nil, err
 			}
-			return &BinaryExpr{Op: "notlike", L: l, R: r}, nil
+			be := &BinaryExpr{Op: "notlike", L: l, R: r}
+			if p.acceptKw("escape") {
+				esc, err := p.parseAdd()
+				if err != nil {
+					return nil, err
+				}
+				be.Escape = esc
+			}
+			return be, nil
 		}
 		p.i = save
 	}
@@ -1866,7 +1999,15 @@ func (p *Parser) parseCmp() (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &BinaryExpr{Op: "like", L: l, R: r}, nil
+		be := &BinaryExpr{Op: "like", L: l, R: r}
+		if p.acceptKw("escape") {
+			esc, err := p.parseAdd()
+			if err != nil {
+				return nil, err
+			}
+			be.Escape = esc
+		}
+		return be, nil
 	}
 	t := p.peek()
 	if t.Kind == TokOp {
@@ -2014,6 +2155,57 @@ func (p *Parser) parseUnary() (Expr, error) {
 
 // parseCasts 吃掉跟在表达式后面的 ::type [ (n[,m]) ]，可连写（a::int::text）。
 // 优先级按 PG：比算术、比较都高，所以挂在 parsePrimary 之上、parseMul 之下。
+// parseCase 解析 CASE 表达式（CASE 关键字已被吃掉）：
+//
+//	CASE x WHEN v THEN r [WHEN ...] [ELSE e] END     简易形式
+//	CASE WHEN cond THEN r [WHEN ...] [ELSE e] END    搜索形式
+//
+// 两种形式都降成内部函数 __case（Args 两两成对：条件, 结果；HasElse 表示末尾挂着 ELSE），
+// 简易形式把 "x WHEN v" 改写成 "x = v"。见 ast.go 里 FuncExpr.HasElse 的注释。
+func (p *Parser) parseCase() (Expr, error) {
+	var operand Expr
+	var err error
+	if !p.isKw("when") {
+		operand, err = p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+	}
+	fe := &FuncExpr{Name: "__case", Scalar: true}
+	for p.acceptKw("when") {
+		cond, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		if err := p.expectKw("then"); err != nil {
+			return nil, err
+		}
+		val, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		if operand != nil {
+			cond = &BinaryExpr{Op: "=", L: operand, R: cond}
+		}
+		fe.Args = append(fe.Args, cond, val)
+	}
+	if len(fe.Args) == 0 {
+		return nil, p.errf("CASE needs at least one WHEN ... THEN branch")
+	}
+	if p.acceptKw("else") {
+		e, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		fe.Args = append(fe.Args, e)
+		fe.HasElse = true
+	}
+	if err := p.expectKw("end"); err != nil {
+		return nil, err
+	}
+	return fe, nil
+}
+
 func (p *Parser) parseCasts(x Expr) (Expr, error) {
 	for p.acceptPunct("::") {
 		name, err := p.ident()
@@ -2100,6 +2292,9 @@ func (p *Parser) parsePrimary() (Expr, error) {
 		}
 	case TokKeyword:
 		switch strings.ToLower(t.Text) {
+		case "case":
+			p.i++
+			return p.parseCase()
 		case "true":
 			p.i++
 			return &LitExpr{V: BoolVal(true)}, nil
@@ -2122,6 +2317,14 @@ func (p *Parser) parsePrimary() (Expr, error) {
 		fallthrough
 	case TokIdent:
 		name := t.Text
+		// CASE 不在关键字表里（历史上有当列名用的），这里按语句形状认它：只要后面不是
+		// "." 限定（t.case）就当 CASE 表达式。列名真叫 case 的请加引号——主流库同理。
+		if strings.EqualFold(name, "case") {
+			if n := p.peekAt(1); !(n.Kind == TokPunct && n.Text == ".") {
+				p.i++
+				return p.parseCase()
+			}
+		}
 		// MATCH(col) AGAINST('词')：全文检索谓词
 		if strings.EqualFold(name, "match") && p.peekAt(1).Kind == TokPunct && p.peekAt(1).Text == "(" {
 			p.i++
