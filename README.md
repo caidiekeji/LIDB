@@ -18,8 +18,10 @@
 三种方式，从易到难：
 
 ```bash
-# 1) 下载发行包（Windows / Linux / macOS × amd64 / arm64，另有 linux/armv7 给 32 位 ARM 设备；解压即用，不需要 Go）
+# 1) 下载发行包（linux/darwin/windows × amd64/arm64，另有 linux/armv7 给 32 位 ARM 设备；解压即用，不需要 Go）
 #    https://github.com/caidiekeji/LIDB/releases
+#    一条命令装成服务（在解压出来的目录里跑，脚本认包内的二进制）：
+#    sudo PREFIX=/opt/lidb DATA=/var/lib/lidb ETC=/etc/lidb PORT=9712 PROTO=9729 bash ./install.sh
 
 # 2) 用 Go 直接装（需要 Go 1.23+）
 go install github.com/caidiekeji/LIDB/cmd/lidb@latest
@@ -31,7 +33,7 @@ git clone https://github.com/caidiekeji/LIDB.git && cd LIDB && go build ./... &&
 
 装完的验证：`lidb -version` 打印 `LIDB <版本> <os>/<arch>`，`lidbctl version` 打印 `LIDB ctl ...`。
 
-### 首次启动会打印两套凭据（都只打印一次，务必当场记下）
+### 首次启动会打印两套凭据（都只打印一次）
 
 ```
 bootstrap API key (shown once): <控制台 / HTTP 用的 API Key>
@@ -41,15 +43,39 @@ bootstrap admin account (shown once): username=admin password=<数据库账号�
 这两套不是一回事，别混：
 
 - `/v2/*`（建表、读写记录、发 Key、跑 SQL）用 **API Key**，请求头 `Authorization: Bearer <key>`；
-- 数据面 LIDBP（`-proto-addr`，默认不开）用**用户名 + 密码**，认证是 SCRAM，口令不上线。
+- 数据面 LIDBP（`-proto-addr`，install.sh 默认给 `:9729`）用**用户名 + 密码**，认证是 SCRAM，口令不上线。
 
-三种安装方式分别在哪看：
+在哪看，三种安装方式分别应对：
 
-- 发行包 / `deploy/install.sh`：安装结束会把这两条直接列出来；也可以在 `journalctl -u lidb` 或 `$PREFIX/logs/lidb.log` 里查。
-- 发行包解压直接跑、`go install`、从仓库构建：就在当前终端输出里。
+- `deploy/install.sh`：安装结束把两条直接列出来，**同时写到 `<ETC>/initial-credentials.txt`（0600 root）**——
+  终端滚没了、CI 里装的、远程会话断了的，都能从文件里捞回来；存进密码管理器后删掉它。
+- 发行包解压直接跑、`go install`、从仓库构建：就在当前终端输出里（也可 `grep -a bootstrap` 日志）。
+- **重装/升级不会重印、也不会重置**：库里已有账户和 Key 时只提示"本次不重印"，凭据文件不被覆盖。
 
 忘了也不要紧——能碰到数据目录就有权恢复：停掉服务后
 `lidb -dir <数据目录> -reset-admin` 会生成新密码并打印，同时撤销该账号所有会话（只改密码用 `-passwd <用户名>`）。
+
+### 装完五步就能用
+
+```bash
+CTL="/opt/lidb/bin/lidbctl -addr https://127.0.0.1:9712 -cacert /etc/lidb/tls.crt -key <API Key>"
+
+# 1) 探活
+curl -sk https://127.0.0.1:9712/v2/health
+
+# 2) 给业务单独签一把只读限表 Key（别把 admin Key 直接塞给应用）
+$CTL key add -name web -scope read -tables orders -ttl 720h
+
+# 3) 跑一条 SQL（建表必须声明主键）
+$CTL sql -c "CREATE TABLE orders (id TEXT PRIMARY KEY, amount INT)"
+$CTL sql -c "INSERT INTO orders (id, amount) VALUES ('o1', 100)"
+$CTL sql -c "SELECT * FROM orders"
+
+# 4) 改掉 admin 初始密码（它以明文留在凭据文件和系统日志里）
+$CTL user passwd -name admin
+
+# 5) 客户端：Node 见 clients/node/README.md；其它语言实现 LIDBP/1，或直接打 /v2/sql
+```
 
 ## 快速开始
 
@@ -60,13 +86,14 @@ go run ./cmd/lidb -addr :9712 -dir data/lidb -web web
 go run ./cmd/lidb -addr :9712 -dir data/lidb -shards 4 -web web
 ```
 
-**数据库只开一个口：`-proto-addr`（LIDBP，协议版本 2），一个地址 + 用户名 + 密码。** 与 PostgreSQL（5432）、
-MySQL（3306）同一个形状：TCP 线协议、连接内认证、不靠 HTTP 传 SQL。0.29.0 删掉了 `-pg-addr`
-（PG 线协议）与默认开启的 `POST /v2/sql`，同一件事不再有第二条路。
+**程序连库有两条路**，都要求凭据，没有匿名入口：
 
-9712 上的 HTTP 只服务一件事：**给人用的网页控制台**（浏览器 + 登录态 + 管理命令），
-它不是数据库连接方式。控制台里的 SQL 台要后端代跑 SQL，所以 `-sql`（默认开）留着一个
-控制台内部接口；给程序连库，只有 `-proto-addr` 这一条路。
+- **LIDBP 线协议**（`-proto-addr`，如 `:9729`）：一个地址 + 用户名 + 密码，SCRAM 认证，口令不上线，
+  单连接多路复用（默认 64 条并发）。高吞吐、长连接场景走这条。
+- **HTTPS 上的 `POST /v2/sql`**（9712，默认开，`-sql=false` 可关）：API Key + JSON，
+  适合能过网关、不方便开裸 TCP 的场合，也是网页控制台 SQL 台的底座。
+
+9712 的其它 `/v2/*` 是管理面：建表、按 id 读写记录、发 Key、管账户、审计。
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
@@ -81,8 +108,8 @@ MySQL（3306）同一个形状：TCP 线协议、连接内认证、不靠 HTTP �
 | `-cluster-token` | 空 | 集群端点（投票/心跳/状态）的共享密钥，配了 `-peers` 就必须给 |
 | `-election-timeout` | `2s` | 多久没收到主的心跳就开始竞选 |
 | `-heartbeat-interval` | `300ms` | 主发心跳的间隔 |
-| `-proto-addr` | 空 | **唯一的数据库端口**，LIDBP 线协议（v2）（用户名 + 密码，SCRAM），空=不开 |
-| `-sql` | 开 | 只给网页控制台的 SQL 台用（控制台内部接口，不是对外连接方式）；`-sql=false` 连它一起关 |
+| `-proto-addr` | 空 | LIDBP 线协议端口（v2，用户名 + 密码，SCRAM）；`deploy/install.sh` 默认给 `:9729`，空=不开 |
+| `-sql` | 开 | 服务 9712 上的 `POST /v2/sql`（Key 鉴权）；`-sql=false` 关闭，只留 LIDBP |
 | `-migrate` | — | 只做一件事：把旧名的系统表搬成 `__lidb_schema` 后退出（不监听端口） |
 | `-web` | `web` | 管理台静态目录，空字符串则只提供接口 |
 | `LIDB_FSYNC=0` | 开 | 每次提交都 fsync；设为 `0` 关闭（压测/一次性导入），断电会丢最后一段提交 |
@@ -104,6 +131,20 @@ curl -X POST localhost:9712/v2/collections/demo/search \
   -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
   -d '{"vector":[0.1,0.2,0.3],"k":5}'
 ```
+
+### 常见坑（都来自真机实测，装之前先扫一眼）
+
+- **建表必须有主键**：`CREATE TABLE t (a INT, b TEXT)` 报 `primary key "id" is not a declared column`，
+  要写成 `a INT PRIMARY KEY`（不声明时它默认找 `id` 列）。
+- **`scope` 只接受 `read` / `write` / `admin`**：写 `ro`、`rw` 会 400 `bad scope`。
+- **危险语句要显式确认**：`DROP TABLE` / `TRUNCATE` / `ALTER ... DROP COLUMN` 默认 403 `guard_blocked`，
+  加请求头 `X-LIDB-Danger: <表名>` 才放行；`DELETE FROM t`（不带 WHERE）是 SQL 层直接拒绝，带这个头也不行。
+- **`rows` 是数组的数组**（按 `columns` 顺序对齐），不是对象数组——和 pg/mysql2 不一样。
+- **9712 默认是自签证书**：`curl -k`、`lidbctl -cacert /etc/lidb/tls.crt`、Node 用 `NODE_EXTRA_CA_CERTS`。
+- **Node 原生协议里 INT 是 BigInt**，不能直接 `JSON.stringify`；`Conn.dial({ intsAsNumbers: true })`
+  会在安全范围内转 Number（超 2^53 仍保留 BigInt）。见 [clients/node/README.md](clients/node/README.md)。
+- **9729 没有 TLS**：只在内网/本机开，对外只暴露 9712。
+- **`-reset-admin` 是离线命令**：必须先停服务，否则打不开数据目录。
 
 同步写默认开启（每次提交都 fsync）。`LIDB_FSYNC=0` 关闭它，吞吐略升但断电/内核崩溃会丢最后一段已确认的提交；启动时会打印安全基线告警。
 
